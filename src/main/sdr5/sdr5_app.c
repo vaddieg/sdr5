@@ -575,6 +575,8 @@ static void menu_text(void) {
             case ITEM_GAIN:
                 if (app->agc)
                     snprintf(item, sizeof(item), "GAIN: AGC");
+                else if (app->gain_idx >= GAIN_STEPS)
+                    snprintf(item, sizeof(item), "GAIN: %u MAX", sdr_gain_max());
                 else
                     snprintf(item, sizeof(item), "GAIN: %u", gain_steps[app->gain_idx]);
                 break;
@@ -609,6 +611,8 @@ static void build_text(void) {
     text_add(104, 2, 1, c_text, b);
     if (app->agc)
         snprintf(b, sizeof(b), "GAIN AGC");
+    else if (app->gain_idx >= GAIN_STEPS)
+        snprintf(b, sizeof(b), "GAIN %u", sdr_gain_max());
     else
         snprintf(b, sizeof(b), "GAIN %u", gain_steps[app->gain_idx]);
     text_add(104, 11, 1, c_accent, b);
@@ -717,8 +721,11 @@ void sdr5_early_init(void) {
 
 /* ---------- control ---------- */
 
+/* gain_idx == GAIN_STEPS is a sentinel meaning "board's max fixed gain" (it
+ * resolves to sdr_gain_max(), which is the calibrated max the PHY accepts and
+ * clamps anyway). */
 static void apply_gain(void) {
-    unsigned code = gain_steps[app->gain_idx];
+    unsigned code = (app->gain_idx >= GAIN_STEPS) ? sdr_gain_max() : gain_steps[app->gain_idx];
     if (!app->agc && code > sdr_gain_max()) code = sdr_gain_max();
     if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
 }
@@ -731,6 +738,13 @@ static unsigned gain_step_count(void) {
     for (unsigned i = 0; i < GAIN_STEPS; i++)
         if (gain_steps[i] <= max) n = i + 1;
     return n;
+}
+
+/* True when the board's max is above the top fixed step, so a MAX option adds
+ * a real value (e.g. 88 when the fixed steps top out at 80). */
+static bool gain_has_max(void) {
+    unsigned count = gain_step_count();
+    return sdr_gain_max() > gain_steps[count - 1];
 }
 
 static void set_target(int mhz) {
@@ -820,16 +834,21 @@ static void handle_menu(encoder_t *e) {
                 wf_clear();
                 break;
             case ITEM_GAIN: {
-                /* Cycle the supported fixed steps, then AGC, then wrap to the
-                 * lowest step (so you can always reach the lower gains back). */
+                /* Cycle: fixed steps (up to the board's max), then a MAX option
+                 * (= sdr_gain_max(), only when it's above the top step), then
+                 * AGC, then wrap to the lowest step. */
                 unsigned count = gain_step_count();
                 if (app->agc) {
                     app->agc = false;
                     app->gain_idx = 0;
-                } else if (app->gain_idx + 1 < count) {
-                    app->gain_idx++;
+                } else if (app->gain_idx >= GAIN_STEPS) {
+                    app->agc = true; /* was at MAX */
+                } else if (app->gain_idx < count - 1) {
+                    app->gain_idx++; /* next fixed step */
+                } else if (gain_has_max()) {
+                    app->gain_idx = GAIN_STEPS; /* top step -> board MAX */
                 } else {
-                    app->agc = true;
+                    app->agc = true; /* top step, no separate max */
                 }
                 apply_gain();
                 wf_clear();
