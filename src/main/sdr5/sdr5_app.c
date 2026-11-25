@@ -94,6 +94,8 @@ static const preset_t presets[] = {
     {2332, 1, "SIRIUSXM", "SAT RADIO, US"},
     {2492, 3, "GLOBALSTAR", "SAT PHONE DL"},
     {2405, 3, "QO-100 UP", "HAM SAT"},
+    /* FM broadcast (87.5-108 MHz) — below the 100 MHz default, RX unverified. */
+    {98, 2, "FM BCAST", "87.5-108 MHZ"},
     /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
     {434, 2, "LORA 433", "EU 433 MHZ"},
     {868, 2, "LORA 868", "EU 868 MHZ"},
@@ -748,7 +750,7 @@ static bool gain_has_max(void) {
 }
 
 static void set_target(int mhz) {
-    if (mhz < 100) mhz = 100;
+    if (mhz < 60) mhz = 60;
     if (mhz > 6000) mhz = 6000;
     if ((unsigned)mhz != app->target_mhz) {
         app->target_mhz = (unsigned)mhz;

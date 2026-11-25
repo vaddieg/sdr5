@@ -11,6 +11,9 @@ officially supports the ESP32-C5 (80/40/20/10 MS/s, 100–6000 MHz tuning,
 - a 2.4" ST7789V 240x320 display (landscape 320x240)
 - **EC11 rotary encoder + push button** instead of gamepad buttons
 - **5 GHz band presets** (Wi-Fi UNII-2/3, 5.8 GHz ISM, n77/n78)
+- **FM broadcast + sub-GHz (LoRa) presets** — the tuning floor is lowered from
+  esp-sdr's 100 MHz to **60 MHz** to reach the FM band (below 100 MHz the C5
+  RX chain is unverified; it's an experiment, may not demodulate cleanly)
 - **screen brightness control** (BL pin, PWM)
 - **data streaming over serial** (USB Serial/JTAG, documented below)
 - SD card / screenshot features dropped
