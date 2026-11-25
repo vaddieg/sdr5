@@ -37,6 +37,12 @@ git -C "$IDF_DIR" submodule update --init --recursive
 # shellcheck disable=SC1091
 . "$IDF_DIR/export.sh" >/dev/null
 
+echo "==> sync sdr5 sources (src/main/sdr5 -> esp-sdr/main/sdr5)"
+# The project compiles from esp-sdr/main/sdr5, a copy of the source of truth in
+# src/main/sdr5. Keep them in sync so edits never go stale (this bit us once).
+mkdir -p esp-sdr/main/sdr5
+cp -f src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/
+
 echo "==> build"
 cd esp-sdr
 idf.py -B build -DIDF_TARGET=esp32c5 \

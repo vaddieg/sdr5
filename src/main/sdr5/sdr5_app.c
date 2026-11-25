@@ -94,6 +94,10 @@ static const preset_t presets[] = {
     {2332, 1, "SIRIUSXM", "SAT RADIO, US"},
     {2492, 3, "GLOBALSTAR", "SAT PHONE DL"},
     {2405, 3, "QO-100 UP", "HAM SAT"},
+    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
+    {434, 2, "LORA 433", "EU 433 MHZ"},
+    {868, 2, "LORA 868", "EU 868 MHZ"},
+    {915, 1, "LORA 915", "US 902-928"},
     {1890, 1, "DECT", "CORDLESS, EU"},
     {1960, 0, "PCS 1900", "US TOWERS"},
     {2140, 0, "LTE B1", "2100 DL"},
@@ -142,6 +146,7 @@ typedef struct {
     int ref_idx;
     int bright_idx;
     bool peak_hold, paused;
+    bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
     int menu_sel, menu_top;
@@ -396,14 +401,9 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
             power64[k] += r * r + ii * ii;
         }
     }
-    /* The residual DC/LO-leakage spike would dominate the scale: notch it.
-     * Reference is taken a few bins out (bins 6-10, clear of the leakage
-     * skirt) and the nearest 6 bins on each side of DC and Nyquist are set
-     * to it. */
-    int64_t ref = 0;
-    for (int k = 6; k <= 10; k++) ref += power64[k] + power64[NFFT - k];
-    ref /= 10;
-    for (int k = 0; k < 6; k++) power64[k] = power64[NFFT - k] = ref;
+    /* The residual DC/LO-leakage spike would dominate the scale: notch it. */
+    int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
+    power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
 
     /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
      * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
@@ -443,7 +443,7 @@ static int db_to_px(float db) {
     return h < 0 ? 0 : h > SPEC_H ? SPEC_H : h;
 }
 
-static void update_traces(void) {
+static bool update_traces(void) {
     for (int x = 0; x < W; x++) {
         if (app->peak_hold && app->col_db[x] > app->peak_db[x]) app->peak_db[x] = app->col_db[x];
         app->fill_h[x] = db_to_px(app->col_db[x]);
@@ -457,7 +457,7 @@ static void update_traces(void) {
     /* One snapshot is only a fraction of a millisecond of air time, so a
      * single frame per row flickers with every packet. Average a few. */
     for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
-    if (++app->wf_nacc < WF_AVG) return;
+    if (++app->wf_nacc < WF_AVG) return false;
     app->wf_head = (app->wf_head + 1) % WF_H;
     uint8_t *row = app->wf + app->wf_head * W;
     for (int x = 0; x < W; x++) {
@@ -467,12 +467,14 @@ static void update_traces(void) {
         app->wf_acc[x] = 0;
     }
     app->wf_nacc = 0;
+    return true;
 }
 
 static void wf_clear(void) {
     memset(app->wf, 0, WF_H * W);
     memset(app->wf_acc, 0, sizeof(app->wf_acc));
     app->wf_nacc = 0;
+    app->redraw_full = true;
 }
 
 /* ---------- menu geometry ---------- */
@@ -565,13 +567,16 @@ static void menu_text(void) {
         for (int i = 0; i < ITEM_COUNT; i++) {
             switch (i) {
             case ITEM_PRESETS:
-                snprintf(item, sizeof(item), "PRESETS (2.4 + 5 GHZ)");
+                snprintf(item, sizeof(item), "PRESETS");
                 break;
             case ITEM_SPAN:
                 snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].msps);
                 break;
             case ITEM_GAIN:
-                snprintf(item, sizeof(item), "GAIN: %s", app->agc ? "AGC" : "FIXED");
+                if (app->agc)
+                    snprintf(item, sizeof(item), "GAIN: AGC");
+                else
+                    snprintf(item, sizeof(item), "GAIN: %u", gain_steps[app->gain_idx]);
                 break;
             case ITEM_PEAK:
                 snprintf(item, sizeof(item), "PEAK HOLD: %s", app->peak_hold ? "ON" : "OFF");
@@ -652,10 +657,20 @@ static void build_text(void) {
     }
 }
 
-static void draw_frame(void) {
+static void draw_frame(bool wf_new) {
     build_text();
     build_wf_lut();
-    lcd_draw_rows(0, H, render_row, NULL);
+    /* The waterfall is half the screen but only gains a row every WF_AVG
+     * frames, so redraw it only when a row is committed (or on a forced full
+     * redraw / while the menu is open). Everything above the waterfall
+     * (status, spectrum, axis) changes every frame and is always redrawn. */
+    if (app->redraw_full || app->menu_open) {
+        lcd_draw_rows(0, H, render_row, NULL);
+        app->redraw_full = false;
+    } else {
+        lcd_draw_rows(0, WF_Y, render_row, NULL);
+        if (wf_new) lcd_draw_rows(WF_Y, WF_H, render_row, NULL);
+    }
 }
 
 static void show_message(const char *m) {
@@ -687,7 +702,7 @@ void sdr5_early_init(void) {
         "TURN    TUNE 1 MHZ PER DETENT",
         "PRESS   MENU (SPAN, GAIN, 5 GHZ...)",
         "HOLD    PAUSE / CLOSE MENU",
-        "PRESETS 2.4 GHZ + 5 GHZ BANDS",
+        "PRESETS 2.4 + 5 GHZ + SUB-GHZ",
         "STREAM  SPECTRUM TO USB SERIAL",
     };
     app->ntext = 0;
@@ -706,6 +721,16 @@ static void apply_gain(void) {
     unsigned code = gain_steps[app->gain_idx];
     if (!app->agc && code > sdr_gain_max()) code = sdr_gain_max();
     if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
+}
+
+/* Number of fixed gain steps this board actually supports (up to the
+ * calibrated max), so the menu never offers a step the PHY will clamp. */
+static unsigned gain_step_count(void) {
+    unsigned max = sdr_gain_max();
+    unsigned n = 1;
+    for (unsigned i = 0; i < GAIN_STEPS; i++)
+        if (gain_steps[i] <= max) n = i + 1;
+    return n;
 }
 
 static void set_target(int mhz) {
@@ -762,6 +787,7 @@ static void menu_move(int delta) {
 
 static void menu_open_as(bool presets) {
     app->menu_open = true;
+    app->redraw_full = true;
     app->menu_presets = presets;
     app->menu_sel = presets ? app->preset_idx : ITEM_PRESETS;
     app->menu_top = 0;
@@ -775,6 +801,7 @@ static void handle_menu(encoder_t *e) {
     if (!e->released) return;
     if (e->held_ms >= HOLD_LONG_MS) {
         app->menu_open = false;
+        app->redraw_full = true;
         return;
     }
     {
@@ -793,10 +820,13 @@ static void handle_menu(encoder_t *e) {
                 wf_clear();
                 break;
             case ITEM_GAIN: {
-                unsigned idx = app->gain_idx;
+                /* Cycle the supported fixed steps, then AGC, then wrap to the
+                 * lowest step (so you can always reach the lower gains back). */
+                unsigned count = gain_step_count();
                 if (app->agc) {
                     app->agc = false;
-                } else if (idx + 1 < GAIN_STEPS && gain_steps[idx + 1] <= sdr_gain_max()) {
+                    app->gain_idx = 0;
+                } else if (app->gain_idx + 1 < count) {
                     app->gain_idx++;
                 } else {
                     app->agc = true;
@@ -808,9 +838,11 @@ static void handle_menu(encoder_t *e) {
             case ITEM_PEAK:
                 app->peak_hold = !app->peak_hold;
                 for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+                app->redraw_full = true;
                 break;
             case ITEM_REF:
                 app->ref_idx = (app->ref_idx + 1) % REF_STEPS;
+                app->redraw_full = true;
                 break;
             case ITEM_BRIGHT:
                 app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
@@ -858,6 +890,7 @@ void sdr5_app_run(void) {
     app->ref_idx = DEFAULT_REF_IDX;
     app->bright_idx = DEFAULT_BRIGHT_IDX;
     app->floor_db = -1000.0f;
+    app->redraw_full = true;
     app->tuned_mhz = app->target_mhz = presets[0].mhz;
     app->preset_idx = 0;
     sdr_bandwidth(0); /* widest analog filter */
@@ -879,6 +912,7 @@ void sdr5_app_run(void) {
         else
             handle_encoder(&e);
         retune_if_due(e.net != 0);
+        bool wf_new = false;
         if (!app->paused) {
             const uint32_t *s = NULL;
             uint32_t us = 0;
@@ -887,7 +921,7 @@ void sdr5_app_run(void) {
                 app->capture_us = us;
                 spectrum_from_samples(s, SAMPLES);
                 update_scale();
-                update_traces();
+                wf_new = update_traces();
                 sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
             } else {
                 app->capture_errors++;
@@ -900,7 +934,7 @@ void sdr5_app_run(void) {
                 app->peak_px[x] = app->peak_hold ? db_to_px(app->peak_db[x]) : -1;
             }
         }
-        draw_frame();
+        draw_frame(wf_new);
         int64_t t = esp_timer_get_time();
         float inst = 1e6f / (float)(t - last);
         app->fps = app->fps ? app->fps + 0.1f * (inst - app->fps) : inst;
