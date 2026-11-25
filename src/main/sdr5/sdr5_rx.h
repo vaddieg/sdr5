@@ -21,8 +21,11 @@ unsigned sdr_frequency(void);
 bool sdr_gain_set(bool manual, unsigned code);
 unsigned sdr_gain_min(void);
 unsigned sdr_gain_max(void);
-/* Analog filter: <0 automatic (PHY default), 0 widest, else approx. MHz. */
+/* Analog filter (low-pass noise width): <0 automatic (PHY default), 0 widest,
+ * else approx. MHz. On the C5 the usable range is ~11-48 MHz. */
 void sdr_bandwidth(int mhz);
+/* PHY/digital receive filter (C5): -1 automatic, else one of 0/4/8/12. */
+bool sdr_lpf(int code);
 /* One snapshot of n raw 32-bit words: bits 0-9 I, bits 10-19 -Q (both signed
  * 10-bit), bits 20-27 gain index. The buffer is reused by the next capture. */
 sdr_status_t sdr_capture(unsigned n, unsigned rate_code, const uint32_t **samples, uint32_t *elapsed_us);

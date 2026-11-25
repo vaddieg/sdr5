@@ -62,7 +62,7 @@ index 11939ab..a586c36 100644
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
-index e083dfa..d479fbb 100644
+index e083dfa..ef1f8d4 100644
 --- a/main/families/c5_c6_c61/receiver.c
 +++ b/main/families/c5_c6_c61/receiver.c
 @@ -39,6 +39,7 @@
@@ -135,7 +135,7 @@ index e083dfa..d479fbb 100644
  }
  
  static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
-@@ -222,6 +232,65 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
+@@ -222,6 +232,72 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
      return burst_send_capture(n, format, elapsed);
  }
  
@@ -182,6 +182,13 @@ index e083dfa..d479fbb 100644
 +        prepare_rx();
 +    }
 +}
++bool sdr_lpf(int code) {
++    if (code != -1 && code != 0 && code != 4 && code != 8 && code != 12) return false;
++    rx_filter = code;
++    rx_ready = false;
++    prepare_rx();
++    return true;
++}
 +sdr_status_t sdr_capture(unsigned n, unsigned rate_code, const uint32_t **samples, uint32_t *elapsed_us) {
 +    if (n < 256 || n > IQ_WORDS) return SDR_ERR_ARGS;
 +    unsigned us = 0;
@@ -201,7 +208,7 @@ index e083dfa..d479fbb 100644
  #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
  static bool ring_test(const char *line) {
      unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
-@@ -276,6 +345,42 @@ static bool ring_test(const char *line) {
+@@ -276,6 +352,42 @@ static bool ring_test(const char *line) {
  
  static void handle_command(char *line);
  
@@ -244,7 +251,7 @@ index e083dfa..d479fbb 100644
  void app_main(void) {
  
      esp_log_level_set("*", ESP_LOG_NONE);
-@@ -312,6 +417,7 @@ void app_main(void) {
+@@ -312,6 +424,7 @@ void app_main(void) {
      burst_serial_init();
      burst_serial_serve(handle_command);
  }
@@ -254,10 +261,10 @@ index e083dfa..d479fbb 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..bbf7cfe
+index 0000000..369076f
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,1039 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -387,9 +394,19 @@ index 0000000..bbf7cfe
 +};
 +#define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 +
++/* sdr_bandwidth() choices: 0 = widest, then narrower MHz, -1 = PHY auto. */
++static const int bw_values[] = {0, 48, 40, 30, 20, 12, -1};
++#define BW_COUNT (int)(sizeof(bw_values) / sizeof(bw_values[0]))
++/* sdr_lpf() choices: -1 = auto, then the discrete C5 PHY filter codes. */
++static const int lpf_values[] = {-1, 0, 4, 8, 12};
++#define LPF_COUNT (int)(sizeof(lpf_values) / sizeof(lpf_values[0]))
++
 +typedef enum {
 +    ITEM_PRESETS,
 +    ITEM_SPAN,
++    ITEM_BW,
++    ITEM_LPF,
++    ITEM_DC,
 +    ITEM_GAIN,
 +    ITEM_PEAK,
 +    ITEM_REF,
@@ -409,6 +426,8 @@ index 0000000..bbf7cfe
 +    /* radio */
 +    unsigned tuned_mhz, target_mhz;
 +    int rate_idx;
++    int bw_idx, lpf_idx; /* into bw_values[] / lpf_values[] */
++    bool dc_notch;       /* notch the DC/LO-leakage spike in the app DSP */
 +    bool agc;
 +    unsigned gain_idx;
 +    int64_t last_freq_change_ms, last_tune_ms;
@@ -672,9 +691,12 @@ index 0000000..bbf7cfe
 +            power64[k] += r * r + ii * ii;
 +        }
 +    }
-+    /* The residual DC/LO-leakage spike would dominate the scale: notch it. */
-+    int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
-+    power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
++    /* The residual DC/LO-leakage spike would dominate the scale: notch it (off
++     * lets you see the raw DC spike at the centre). */
++    if (app->dc_notch) {
++        int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
++        power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
++    }
 +
 +    /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
 +     * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
@@ -850,6 +872,21 @@ index 0000000..bbf7cfe
 +                break;
 +            case ITEM_SPAN:
 +                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
++                break;
++            case ITEM_BW: {
++                int v = bw_values[app->bw_idx];
++                snprintf(item, sizeof(item), v < 0 ? "BANDWIDTH: AUTO"
++                                                 : v == 0 ? "BANDWIDTH: WIDE"
++                                                          : "BANDWIDTH: %d MHZ", v);
++                break;
++            }
++            case ITEM_LPF: {
++                int v = lpf_values[app->lpf_idx];
++                snprintf(item, sizeof(item), v < 0 ? "LPF: AUTO" : "LPF: %d", v);
++                break;
++            }
++            case ITEM_DC:
++                snprintf(item, sizeof(item), "DC NOTCH: %s", app->dc_notch ? "ON" : "OFF");
 +                break;
 +            case ITEM_GAIN:
 +                if (app->agc)
@@ -1113,6 +1150,19 @@ index 0000000..bbf7cfe
 +                build_markers();
 +                wf_clear();
 +                break;
++            /* Filter-parameter changes keep the waterfall: the old rows stay so
++             * you can see the effect as a transition instead of a blank reset. */
++            case ITEM_BW:
++                app->bw_idx = (app->bw_idx + 1) % BW_COUNT;
++                sdr_bandwidth(bw_values[app->bw_idx]);
++                break;
++            case ITEM_LPF:
++                app->lpf_idx = (app->lpf_idx + 1) % LPF_COUNT;
++                sdr_lpf(lpf_values[app->lpf_idx]);
++                break;
++            case ITEM_DC:
++                app->dc_notch = !app->dc_notch;
++                break;
 +            case ITEM_GAIN: {
 +                /* Cycle: fixed steps (up to the board's max), then a MAX option
 +                 * (= sdr_gain_max(), only when it's above the top step), then
@@ -1182,6 +1232,9 @@ index 0000000..bbf7cfe
 +    }
 +    build_palette();
 +    app->rate_idx = 0;
++    app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
++    app->lpf_idx = 0;   /* AUTO */
++    app->dc_notch = true;
 +    /* Fixed gain by default: the Wi-Fi packet AGC re-gains on nearly every
 +     * snapshot and makes the waterfall streaky. */
 +    app->agc = false;
@@ -1192,7 +1245,8 @@ index 0000000..bbf7cfe
 +    app->redraw_full = true;
 +    app->tuned_mhz = app->target_mhz = presets[0].mhz;
 +    app->preset_idx = 0;
-+    sdr_bandwidth(0); /* widest analog filter */
++    sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
++    sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
 +    sdr_tune(app->tuned_mhz);
 +    apply_gain();
 +    build_markers();
@@ -1746,10 +1800,10 @@ index 0000000..e56db1b
 +const char *font_glyph(char c);
 diff --git a/main/sdr5/sdr5_rx.h b/main/sdr5/sdr5_rx.h
 new file mode 100644
-index 0000000..15abf72
+index 0000000..73779c6
 --- /dev/null
 +++ b/main/sdr5/sdr5_rx.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,35 @@
 +#pragma once
 +/* On-device receiver API for the sdr5 front end. Implemented in
 + * main/families/c5_c6_c61/receiver.c when ESP_SDR_SDR5 is defined. */
@@ -1773,8 +1827,11 @@ index 0000000..15abf72
 +bool sdr_gain_set(bool manual, unsigned code);
 +unsigned sdr_gain_min(void);
 +unsigned sdr_gain_max(void);
-+/* Analog filter: <0 automatic (PHY default), 0 widest, else approx. MHz. */
++/* Analog filter (low-pass noise width): <0 automatic (PHY default), 0 widest,
++ * else approx. MHz. On the C5 the usable range is ~11-48 MHz. */
 +void sdr_bandwidth(int mhz);
++/* PHY/digital receive filter (C5): -1 automatic, else one of 0/4/8/12. */
++bool sdr_lpf(int code);
 +/* One snapshot of n raw 32-bit words: bits 0-9 I, bits 10-19 -Q (both signed
 + * 10-bit), bits 20-27 gain index. The buffer is reused by the next capture. */
 +sdr_status_t sdr_capture(unsigned n, unsigned rate_code, const uint32_t **samples, uint32_t *elapsed_us);

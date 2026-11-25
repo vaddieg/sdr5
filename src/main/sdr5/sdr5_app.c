@@ -127,9 +127,19 @@ static const preset_t presets[] = {
 };
 #define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 
+/* sdr_bandwidth() choices: 0 = widest, then narrower MHz, -1 = PHY auto. */
+static const int bw_values[] = {0, 48, 40, 30, 20, 12, -1};
+#define BW_COUNT (int)(sizeof(bw_values) / sizeof(bw_values[0]))
+/* sdr_lpf() choices: -1 = auto, then the discrete C5 PHY filter codes. */
+static const int lpf_values[] = {-1, 0, 4, 8, 12};
+#define LPF_COUNT (int)(sizeof(lpf_values) / sizeof(lpf_values[0]))
+
 typedef enum {
     ITEM_PRESETS,
     ITEM_SPAN,
+    ITEM_BW,
+    ITEM_LPF,
+    ITEM_DC,
     ITEM_GAIN,
     ITEM_PEAK,
     ITEM_REF,
@@ -149,6 +159,8 @@ typedef struct {
     /* radio */
     unsigned tuned_mhz, target_mhz;
     int rate_idx;
+    int bw_idx, lpf_idx; /* into bw_values[] / lpf_values[] */
+    bool dc_notch;       /* notch the DC/LO-leakage spike in the app DSP */
     bool agc;
     unsigned gain_idx;
     int64_t last_freq_change_ms, last_tune_ms;
@@ -412,9 +424,12 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
             power64[k] += r * r + ii * ii;
         }
     }
-    /* The residual DC/LO-leakage spike would dominate the scale: notch it. */
-    int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
-    power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
+    /* The residual DC/LO-leakage spike would dominate the scale: notch it (off
+     * lets you see the raw DC spike at the centre). */
+    if (app->dc_notch) {
+        int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
+        power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
+    }
 
     /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
      * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
@@ -590,6 +605,21 @@ static void menu_text(void) {
                 break;
             case ITEM_SPAN:
                 snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
+                break;
+            case ITEM_BW: {
+                int v = bw_values[app->bw_idx];
+                snprintf(item, sizeof(item), v < 0 ? "BANDWIDTH: AUTO"
+                                                 : v == 0 ? "BANDWIDTH: WIDE"
+                                                          : "BANDWIDTH: %d MHZ", v);
+                break;
+            }
+            case ITEM_LPF: {
+                int v = lpf_values[app->lpf_idx];
+                snprintf(item, sizeof(item), v < 0 ? "LPF: AUTO" : "LPF: %d", v);
+                break;
+            }
+            case ITEM_DC:
+                snprintf(item, sizeof(item), "DC NOTCH: %s", app->dc_notch ? "ON" : "OFF");
                 break;
             case ITEM_GAIN:
                 if (app->agc)
@@ -853,6 +883,19 @@ static void handle_menu(encoder_t *e) {
                 build_markers();
                 wf_clear();
                 break;
+            /* Filter-parameter changes keep the waterfall: the old rows stay so
+             * you can see the effect as a transition instead of a blank reset. */
+            case ITEM_BW:
+                app->bw_idx = (app->bw_idx + 1) % BW_COUNT;
+                sdr_bandwidth(bw_values[app->bw_idx]);
+                break;
+            case ITEM_LPF:
+                app->lpf_idx = (app->lpf_idx + 1) % LPF_COUNT;
+                sdr_lpf(lpf_values[app->lpf_idx]);
+                break;
+            case ITEM_DC:
+                app->dc_notch = !app->dc_notch;
+                break;
             case ITEM_GAIN: {
                 /* Cycle: fixed steps (up to the board's max), then a MAX option
                  * (= sdr_gain_max(), only when it's above the top step), then
@@ -922,6 +965,9 @@ void sdr5_app_run(void) {
     }
     build_palette();
     app->rate_idx = 0;
+    app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
+    app->lpf_idx = 0;   /* AUTO */
+    app->dc_notch = true;
     /* Fixed gain by default: the Wi-Fi packet AGC re-gains on nearly every
      * snapshot and makes the waterfall streaky. */
     app->agc = false;
@@ -932,7 +978,8 @@ void sdr5_app_run(void) {
     app->redraw_full = true;
     app->tuned_mhz = app->target_mhz = presets[0].mhz;
     app->preset_idx = 0;
-    sdr_bandwidth(0); /* widest analog filter */
+    sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
+    sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
     sdr_tune(app->tuned_mhz);
     apply_gain();
     build_markers();
