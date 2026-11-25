@@ -54,9 +54,19 @@ static const char *TAG = "sdr5";
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
 #define HOLD_LONG_MS   800  /* press this long = "long press" */
 
+/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
+ * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
+ * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 static const struct {
-    unsigned code, msps;
-} rates[] = {{SDR_RATE_80M, 80}, {SDR_RATE_40M, 40}, {SDR_RATE_20M, 20}, {SDR_RATE_10M, 10}};
+    unsigned code, sr, span;
+} rates[] = {
+    {SDR_RATE_80M, 80, 80},
+    {SDR_RATE_40M, 40, 40},
+    {SDR_RATE_20M, 20, 20},
+    {SDR_RATE_10M, 10, 10},
+    {SDR_RATE_10M, 10, 5},
+    {SDR_RATE_10M, 10, 1},
+};
 #define RATE_COUNT (sizeof(rates) / sizeof(rates[0]))
 
 static const unsigned gain_steps[] = {10, 20, 30, 40, 50, 60, 70, 80};
@@ -94,8 +104,6 @@ static const preset_t presets[] = {
     {2332, 1, "SIRIUSXM", "SAT RADIO, US"},
     {2492, 3, "GLOBALSTAR", "SAT PHONE DL"},
     {2405, 3, "QO-100 UP", "HAM SAT"},
-    /* FM broadcast (87.5-108 MHz) — below the 100 MHz default, RX unverified. */
-    {98, 2, "FM BCAST", "87.5-108 MHZ"},
     /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
     {434, 2, "LORA 433", "EU 433 MHZ"},
     {868, 2, "LORA 868", "EU 868 MHZ"},
@@ -267,7 +275,7 @@ static void build_palette(void) {
 /* ---------- frequency layout ---------- */
 
 static unsigned span_mhz(void) {
-    return rates[app->rate_idx].msps;
+    return rates[app->rate_idx].span;
 }
 
 static int freq_to_x(float mhz) {
@@ -288,6 +296,7 @@ static void build_markers(void) {
     app->marker[W / 2] = 3;
     unsigned span = span_mhz();
     unsigned step = span / 4; /* 20, 10, 5 or 2.5 MHz between labels */
+    if (step < 1) step = 1; /* keep step >= 1 (sub-4 MHz spans: no %0 / no spin) */
     unsigned minor = step / 2 ? step / 2 : 1;
     float lo = app->tuned_mhz - span / 2.0f;
     for (unsigned f = ((unsigned)lo / minor + 1) * minor; f < lo + span; f += minor) {
@@ -410,8 +419,16 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
      * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
     double norm = (double)segs * 512.0 * 512.0 * (NFFT / 2.0) * (NFFT / 2.0);
+    /* The FFT spans the sample rate (rates[].sr); show the central `span` MHz
+     * of it. When span == sr this is the whole FFT, as before. */
+    unsigned sr = rates[app->rate_idx].sr;
+    unsigned span = rates[app->rate_idx].span;
+    if (span > sr) span = sr;
+    unsigned vis = (unsigned)((long)NFFT * span / sr); /* visible FFT bins */
+    int base = NFFT / 2 - vis / 2;
     for (int c = 0; c < W; c++) {
-        int b0 = c * NFFT / W, b1 = (c + 1) * NFFT / W;
+        int b0 = base + c * vis / W, b1 = base + (c + 1) * vis / W;
+        if (b1 <= b0) b1 = b0 + 1; /* at least one bin even when vis < W */
         int64_t m = 0;
         for (int b = b0; b < b1; b++) {
             int64_t v = power64[(b + NFFT / 2) % NFFT]; /* fftshift */
@@ -555,7 +572,7 @@ static void menu_text(void) {
         text_add(MENU_X1 - 6 - text_width("TURN BROWSE  PRESS GO", 1), MENU_Y0 + 4, 1, c_dim, "TURN BROWSE  PRESS GO");
         for (int i = 0; i < MENU_LINES && app->menu_top + i < PRESET_COUNT; i++) {
             const preset_t *p = &presets[app->menu_top + i];
-            snprintf(b, sizeof(b), "%-11s %4u %2uM %s", p->name, p->mhz, rates[p->rate_idx].msps, p->note);
+            snprintf(b, sizeof(b), "%-11s %4u %2uM %s", p->name, p->mhz, rates[p->rate_idx].span, p->note);
             bool sel = app->menu_top + i == app->menu_sel;
             text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, b);
         }
@@ -572,7 +589,7 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "PRESETS");
                 break;
             case ITEM_SPAN:
-                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].msps);
+                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
                 break;
             case ITEM_GAIN:
                 if (app->agc)
@@ -649,6 +666,7 @@ static void build_text(void) {
     }
     /* Frequency labels */
     unsigned span = span_mhz(), step = span / 4;
+    if (step < 1) step = 1; /* sub-4 MHz spans: step==0 would never advance (hang) */
     float lo = app->tuned_mhz - span / 2.0f;
     for (unsigned f = ((unsigned)lo / step + 1) * step; f < lo + span; f += step) {
         int x = freq_to_x(f);
@@ -750,7 +768,7 @@ static bool gain_has_max(void) {
 }
 
 static void set_target(int mhz) {
-    if (mhz < 60) mhz = 60;
+    if (mhz < 400) mhz = 400;
     if (mhz > 6000) mhz = 6000;
     if ((unsigned)mhz != app->target_mhz) {
         app->target_mhz = (unsigned)mhz;
@@ -966,7 +984,7 @@ void sdr5_app_run(void) {
             float top = -1000.0f;
             for (int x = 0; x < W; x++) top = app->col_db[x] > top ? app->col_db[x] : top;
             ESP_LOGI(TAG, "%u MHz span %u, gain %s %.0f, %.1f fps, capture %u us, floor %.1f dB, peak %.1f dB, errors %u",
-                     app->tuned_mhz, rates[app->rate_idx].msps, app->agc ? "agc" : "fixed", app->snap_gain, app->fps,
+                     app->tuned_mhz, rates[app->rate_idx].span, app->agc ? "agc" : "fixed", app->snap_gain, app->fps,
                      (unsigned)app->capture_us, app->floor_db, top, (unsigned)app->capture_errors);
         }
         vTaskDelay(1);
