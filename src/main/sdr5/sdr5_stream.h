@@ -1,0 +1,22 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* sdr5 spectrum stream: one binary record per frame on the console (the
+ * native USB Serial/JTAG port):
+ *
+ *   offset  size  field
+ *   ------  ----  ---------------------------------------------------------
+ *   0       4     magic "S5D1"
+ *   4       4     centre frequency, Hz, little-endian u32
+ *   8       4     span, Hz, little-endian u32
+ *   12      2     number of bins, little-endian u16
+ *   14      2*n   bins, little-endian i16, dBFS (uncalibrated)
+ *   ...     4     CRC32 (esp_rom_crc32_le, init 0) over all preceding bytes
+ *
+ * The desktop app should resync on the magic after any garbage (boot log,
+ * reconnection). No host->device traffic is defined in Phase 1.
+ */
+void sdr_stream_enable(bool on);
+bool sdr_stream_enabled(void);
+void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, unsigned span_mhz);

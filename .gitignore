@@ -1,0 +1,6 @@
+esp-sdr/
+build.log
+install.log
+build/
+__pycache__/
+*.pyc

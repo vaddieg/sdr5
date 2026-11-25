@@ -1,0 +1,163 @@
+# 2.4–5 GHz spectrum analyzer based on ESP32-C5
+
+Pocket spectrum analyzer + waterfall for the **Seeed Studio XIAO-ESP32-C5**,
+using the chip's own Wi-Fi radio as the receiver (no extra RF hardware).
+Built on [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr), which
+officially supports the ESP32-C5 (80/40/20/10 MS/s, 100–6000 MHz tuning,
+5 GHz receive). The UI pattern follows
+[dieron/esp-sdr-lilka](https://github.com/dieron/esp-sdr-lilka)
+(referenced in the original notes), adapted for:
+
+- a 2.4" ST7789V 240x320 display (landscape 320x240)
+- **EC11 rotary encoder + push button** instead of gamepad buttons
+- **5 GHz band presets** (Wi-Fi UNII-2/3, 5.8 GHz ISM, n77/n78)
+- **screen brightness control** (BL pin, PWM)
+- **data streaming over serial** (USB Serial/JTAG, documented below)
+- SD card / screenshot features dropped
+
+Phase 1 (this repo) = firmware + hardware bring-up. Phase 2 = desktop app for
+displaying/analyzing the streamed data.
+
+## Hardware
+
+| Part | Notes |
+| --- | --- |
+| XIAO-ESP32-C5 | [Seeed](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html), 8 MB flash |
+| TFT SPI ST7789V 240x320 2.4" (8-pin) | DC/CS/SCK/MOSI/RST/BL |
+| Rotary encoder EC11 with push button (5-pin) | A/B/SW + VCC/GND |
+| 2x 10 kΩ resistors | external pull-ups for the encoder (optional – the firmware also enables the C5's internal pull-ups; use the external ones if A/B lines are open-drain or noisy) |
+
+## Component interconnection
+
+XIAO-C5 edge pins: `D0=GPIO1 D1=GPIO0 D2=GPIO25 D3=GPIO7 D4=GPIO23
+D5=GPIO24 D6=GPIO11 D7=GPIO12 D8=GPIO8 D9=GPIO9 D10=GPIO10`.
+`D1 (GPIO0)` is a boot-strap pin and is deliberately left unused.
+
+| Signal | XIAO pin | GPIO | Other side |
+| --- | --- | --- | --- |
+| SPI SCK | D4 | GPIO23 | Display SCK |
+| SPI MOSI | D3 | GPIO7 | Display SDI/MOSI |
+| LCD CS | D5 | GPIO24 | Display CS |
+| LCD DC | D8 | GPIO8 | Display DC (RS) |
+| LCD RST | D9 | GPIO9 | Display RES |
+| Backlight | D10 | GPIO10 | BL anode (cathode to GND) |
+| Encoder A | D6 | GPIO11 | EC11 A |
+| Encoder B | D7 | GPIO12 | EC11 B |
+| Encoder SW | D2 | GPIO25 | EC11 SW (to GND) |
+| — | 3V3 | 3.3 V | Display VCC, Encoder VCC |
+| — | GND | GND | Display GND, Encoder GND |
+
+The encoder A/B/SW lines rely on internal pull-ups in the firmware (the 10 kΩ
+resistors are a safety net for open-drain encoders). USB-C is the C5's native
+USB (Serial/JTAG): flashing **and** the data stream both go over it.
+
+## Source of truth
+
+- `src/main/sdr5/` — the sdr5 front end (display, encoder, font, stream, app).
+- `patches/sdr5-c5.patch` — the generated integration diff: the files above **plus**
+  the small `CMakeLists.txt` / `receiver.c` changes that wire them into esp-sdr.
+- `build.sh` — applies the patch to a fresh, pinned esp-sdr clone and builds.
+
+`src/` is authoritative; the patch is a generated artifact. To regenerate the
+patch after editing `src/` (or the receiver/CMake integration), sync the tree
+and re-diff against the pinned esp-sdr:
+
+```sh
+cp src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/
+cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch
+# verify it still applies cleanly to a fresh clone at the pinned commit:
+rm -rf /tmp/es && git clone -q https://github.com/ESPARGOS/esp-sdr /tmp/es \
+  && git -C /tmp/es checkout -q 3ab3b65bb62f2d9427ee33c2c3b627427e729294 \
+  && git -C /tmp/es apply --check ../patches/sdr5-c5.patch && echo "patch OK"
+```
+
+## Build & flash (Phase 1 firmware)
+
+Requires: git, python 3.10+. The script clones everything else.
+
+```sh
+./build.sh            # clones esp-sdr (pinned), applies the patch,
+                      # installs ESP-IDF (pinned commit) into ~/esp/esp-idf,
+                      # builds -> esp-sdr/build/esp_sdr.bin
+./build.sh flash      # also flashes + opens the monitor
+```
+
+Flash manually (any port the board shows):
+
+```sh
+cd esp-sdr
+source ~/esp/esp-idf/export.sh
+idf.py -B build -p /dev/cu.usbmodemXXX flash
+```
+
+## Using it
+
+| Control | Action |
+| --- | --- |
+| Turn | tune ±1 MHz per detent |
+| Press (short) | open menu / activate item |
+| Press (hold ≥ 0.8 s) | close menu, or pause/resume |
+
+Menu: **Presets** (2.4 GHz + 5 GHz list), **Span** 80/40/20/10 MHz,
+**Gain** 10–80 fixed → AGC, **Peak hold**, **Ref level**, **Brightness**,
+**Stream** on/off.
+
+Notes:
+
+- Levels are uncalibrated dBFS — compare signals, don't measure them.
+- The spike at the centre of the span (DC/LO leakage) is notched out.
+- The C5 PLL locks best around 2.4 GHz and 5 GHz; expect weak or no
+  reception far from those windows.
+- Good first tests: Wi-Fi channels, a microwave on the 2.4 GHz ISM preset,
+  a 5 GHz Wi-Fi channel (5745/5765/5785/5805 presets).
+
+## Serial stream (Phase 2 interface)
+
+One binary record per frame on the USB port (console + stream share the
+port; the desktop app resyncs on the magic):
+
+```
+offset  size  field
+------  ----  ---------------------------------------------------------
+0       4     magic "S5D1"
+4       4     centre frequency, Hz, little-endian u32
+8       4     span, Hz, little-endian u32
+12      2     number of bins (320), little-endian u16
+14      2*n   bins, little-endian i16, dBFS (uncalibrated)
+...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
+```
+
+Phase 1 test tool (prints live readout, optionally saves frames):
+
+```sh
+pip install pyserial
+python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
+```
+
+## Layout
+
+```
+sdr5/
+├── README.md
+├── build.sh                    # one-shot build (IDF + esp-sdr + patch)
+├── sdkconfig.defaults.sdr5     # 8 MB flash for the XIAO-C5
+├── patches/
+│   └── sdr5-c5.patch           # generated diff (src/ + CMake/receiver wiring)
+├── src/main/sdr5/              # sdr5 front end (source of truth)
+│   ├── sdr5_board.h            # pin map + panel geometry
+│   ├── sdr5_display.c/h        # polling-SPI ST7789 + backlight PWM
+│   ├── sdr5_encoder.c/h        # EC11 quadrature + button polling
+│   ├── sdr5_font.c/h           # 5x7 bitmap font
+│   ├── sdr5_rx.h               # on-device receiver API (implemented in esp-sdr)
+│   ├── sdr5_stream.c/h         # "S5D1" serial frame
+│   └── sdr5_app.c              # UI, DSP (Welch FFT), controls, presets
+├── tools/
+│   └── sdr5_sniff.py           # Phase 1 stream checker / Phase 2 reference
+└── esp-sdr/                    # cloned by build.sh (pinned commit)
+```
+
+## License
+
+esp-sdr is GPL-3.0-or-later; the code in `src/` builds on it and is
+therefore released under **GPL-3.0-or-later** as well. The capture
+mechanism itself is not covered by copyright.

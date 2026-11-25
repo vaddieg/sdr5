@@ -1,0 +1,919 @@
+/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
+ *
+ * Each frame takes one ESP-SDR snapshot (16380 samples), averages
+ * Hann-windowed FFTs over it (Welch), draws the spectrum line, pushes one
+ * new row onto the waterfall and (when enabled) streams the frame to a
+ * desktop app over USB. Controls: one rotary encoder + push button.
+ *
+ *   turn        tune +-1 MHz per detent
+ *   press       open / activate menu
+ *   press hold  close menu / pause (hold >= 0.8 s)
+ *
+ * Levels are uncalibrated dBFS: compare signals, don't measure them. The
+ * spike at the centre of the span (DC offset / LO leakage) is notched out. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dsps_fft2r.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_private/esp_clk.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "sdr5_board.h"
+#include "sdr5_display.h"
+#include "sdr5_encoder.h"
+#include "sdr5_font.h"
+#include "sdr5_rx.h"
+#include "sdr5_stream.h"
+
+static const char *TAG = "sdr5";
+
+#define NFFT 1024
+#define W    LCD_WIDTH
+#define H    LCD_HEIGHT
+
+#define STATUS_H 20
+#define SPEC_Y   20
+#define SPEC_H   90
+#define AXIS_Y   (SPEC_Y + SPEC_H)
+#define AXIS_H   10
+#define WF_Y     (AXIS_Y + AXIS_H)
+#define WF_H     (H - WF_Y)
+
+#define RANGE_DB      65.0f /* vertical span of the spectrum and the colour map */
+#define WF_AVG        3     /* frames averaged into one waterfall row */
+#define FLOOR_BELOW   10.0f /* noise floor sits this far above the bottom */
+#define SAMPLES       SDR_MAX_SAMPLES
+#define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
+#define TUNE_EVERY_MS  400  /* ...or this often while turning */
+#define HOLD_LONG_MS   800  /* press this long = "long press" */
+
+static const struct {
+    unsigned code, msps;
+} rates[] = {{SDR_RATE_80M, 80}, {SDR_RATE_40M, 40}, {SDR_RATE_20M, 20}, {SDR_RATE_10M, 10}};
+#define RATE_COUNT (sizeof(rates) / sizeof(rates[0]))
+
+static const unsigned gain_steps[] = {10, 20, 30, 40, 50, 60, 70, 80};
+#define GAIN_STEPS (sizeof(gain_steps) / sizeof(gain_steps[0]))
+#define DEFAULT_GAIN_IDX 5 /* 60: clear of the floor without clipping nearby Wi-Fi */
+
+static const int ref_steps[] = {-30, -20, -10, -5, 0, 5, 10, 20, 30};
+#define REF_STEPS (sizeof(ref_steps) / sizeof(ref_steps[0]))
+#define DEFAULT_REF_IDX 4
+
+static const int bright_steps[] = {0, 32, 64, 96, 128, 160, 192, 224, 255};
+#define BRIGHT_STEPS (sizeof(bright_steps) / sizeof(bright_steps[0]))
+#define DEFAULT_BRIGHT_IDX 5
+
+typedef struct {
+    unsigned mhz;
+    int rate_idx;     /* span index into rates[] */
+    const char *name; /* <= 11 characters */
+    const char *note; /* <= 15 characters */
+} preset_t;
+/* The first entry is where the app starts. The C5 PLL locks best near
+ * 2.4 GHz and 5 GHz; cellular bands work where the radio allows. */
+static const preset_t presets[] = {
+    {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND"},
+    {2412, 1, "WIFI CH 1", ""},
+    {2437, 1, "WIFI CH 6", ""},
+    {2462, 1, "WIFI CH 11", ""},
+    {2472, 1, "WIFI CH 13", "EU/JAPAN"},
+    {2402, 3, "BLE ADV 37", "ADVERTISING"},
+    {2426, 3, "BLE ADV 38", "ADVERTISING"},
+    {2480, 3, "BLE ADV 39", "ADVERTISING"},
+    {2425, 3, "ZIGBEE 15", "SMART HOME"},
+    {2450, 3, "ZIGBEE 20", "SMART HOME"},
+    {2475, 3, "ZIGBEE 25", "SMART HOME"},
+    {2332, 1, "SIRIUSXM", "SAT RADIO, US"},
+    {2492, 3, "GLOBALSTAR", "SAT PHONE DL"},
+    {2405, 3, "QO-100 UP", "HAM SAT"},
+    {1890, 1, "DECT", "CORDLESS, EU"},
+    {1960, 0, "PCS 1900", "US TOWERS"},
+    {2140, 0, "LTE B1", "2100 DL"},
+    {2655, 0, "LTE B7", "2600 DL"},
+    {5787, 0, "ISM 5.8 GHZ", "UNII-3"},
+    {5180, 1, "WIFI 36", "5 GHZ"},
+    {5200, 1, "WIFI 40", "5 GHZ"},
+    {5220, 1, "WIFI 44", "5 GHZ"},
+    {5240, 1, "WIFI 48", "5 GHZ"},
+    {5745, 1, "WIFI 149", "UNII-3"},
+    {5765, 1, "WIFI 153", "UNII-3"},
+    {5785, 1, "WIFI 157", "UNII-3"},
+    {5805, 1, "WIFI 161", "UNII-3"},
+    {3700, 0, "5G N77", "3.5-3.8 GHZ"},
+    {3550, 0, "5G N78", "3.4-3.8 GHZ"},
+    {4640, 0, "LTE B42", "4.5-4.7 GHZ"},
+};
+#define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
+
+typedef enum {
+    ITEM_PRESETS,
+    ITEM_SPAN,
+    ITEM_GAIN,
+    ITEM_PEAK,
+    ITEM_REF,
+    ITEM_BRIGHT,
+    ITEM_STREAM,
+    ITEM_COUNT
+} menu_item_t;
+
+typedef struct {
+    int16_t x, y;
+    uint8_t scale;
+    uint16_t color;
+    char s[40];
+} text_t;
+
+typedef struct {
+    /* radio */
+    unsigned tuned_mhz, target_mhz;
+    int rate_idx;
+    bool agc;
+    unsigned gain_idx;
+    int64_t last_freq_change_ms, last_tune_ms;
+    /* view */
+    int ref_idx;
+    int bright_idx;
+    bool peak_hold, paused;
+    int preset_idx;
+    bool menu_open, menu_presets; /* presets = preset list overlay */
+    int menu_sel, menu_top;
+    float floor_db, bottom_db, top_db;
+    float col_db[W], peak_db[W];
+    int16_t fill_h[W], line_lo[W], line_hi[W], peak_px[W];
+    /* Waterfall: WF_H rows of W absolute levels, ring buffer. A level code c
+     * is c/2 - 128 dBFS, so colours follow REF for the whole history. */
+    uint8_t *wf;
+    int wf_head;
+    float wf_acc[W];
+    int wf_nacc;
+    uint16_t wf_lut[256];
+    float snap_gain;
+    bool grid_row[SPEC_H];
+    uint8_t marker[W]; /* 1 minor (Wi-Fi channel), 2 major (1/6/11), 3 centre */
+    uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
+    uint16_t palette[256];
+    /* stats */
+    float fps;
+    uint32_t capture_us;
+    unsigned capture_errors;
+    char msg[40];
+    int64_t msg_until_ms;
+    text_t text[56];
+    int ntext;
+} app_t;
+
+static app_t *app;
+static int32_t *iq16;    /* FFT work buffer, 2*NFFT int32 */
+static int16_t *win16;   /* Q15 Hann window */
+static int64_t *power64; /* Welch power accumulator */
+
+static int64_t now_ms(void) {
+    return esp_timer_get_time() / 1000;
+}
+
+/* ---------- text ---------- */
+
+static void text_add(int x, int y, int scale, uint16_t color, const char *s) {
+    if (app->ntext >= (int)(sizeof(app->text) / sizeof(app->text[0]))) return;
+    text_t *t = &app->text[app->ntext++];
+    t->x = x;
+    t->y = y;
+    t->scale = scale;
+    t->color = color;
+    snprintf(t->s, sizeof(t->s), "%.*s", (int)sizeof(t->s) - 1, s);
+}
+
+static int text_width(const char *s, int scale) {
+    return (int)strlen(s) * FONT_ADVANCE * scale - scale;
+}
+
+static void text_render_row(int y, uint16_t *row) {
+    for (int i = 0; i < app->ntext; i++) {
+        const text_t *t = &app->text[i];
+        int gy = (y - t->y);
+        if (gy < 0 || gy >= FONT_H * t->scale) continue;
+        gy /= t->scale;
+        int x = t->x;
+        for (const char *p = t->s; *p; p++, x += FONT_ADVANCE * t->scale) {
+            const char *g = font_glyph(*p);
+            if (!g) continue;
+            for (int c = 0; c < FONT_W; c++) {
+                if (g[gy * FONT_W + c] != '#') continue;
+                for (int s = 0; s < t->scale; s++) {
+                    int px = x + c * t->scale + s;
+                    if (px >= 0 && px < W) row[px] = t->color;
+                }
+            }
+        }
+    }
+}
+
+/* ---------- colours ---------- */
+
+static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim,
+    c_warn, c_accent, c_chan, c_menu, c_menu_sel;
+
+static void colours_init(void) {
+    c_bg = lcd_rgb(0, 0, 0);
+    c_status = lcd_rgb(16, 20, 32);
+    c_grid = lcd_rgb(28, 36, 44);
+    c_marker = lcd_rgb(40, 40, 70);
+    c_major = lcd_rgb(70, 70, 130);
+    c_centre = lcd_rgb(90, 50, 50);
+    c_fill = lcd_rgb(0, 70, 50);
+    c_line = lcd_rgb(90, 255, 140);
+    c_peak = lcd_rgb(255, 190, 0);
+    c_text = lcd_rgb(230, 230, 230);
+    c_dim = lcd_rgb(130, 140, 150);
+    c_warn = lcd_rgb(255, 90, 60);
+    c_accent = lcd_rgb(120, 200, 255);
+    c_chan = lcd_rgb(140, 140, 220);
+    c_menu = lcd_rgb(12, 16, 26);
+    c_menu_sel = lcd_rgb(30, 60, 110);
+}
+
+static void build_palette(void) {
+    /* black -> blue -> cyan -> green -> yellow -> red -> white */
+    static const uint8_t stops[][3] = {{0, 0, 0},     {0, 0, 140},   {0, 150, 220}, {0, 220, 80},
+                                       {250, 230, 0}, {255, 60, 0},  {255, 255, 255}};
+    const int nstops = sizeof(stops) / sizeof(stops[0]);
+    for (int i = 0; i < 256; i++) {
+        float f = i / 255.0f * (nstops - 1);
+        int k = (int)f;
+        if (k >= nstops - 1) k = nstops - 2;
+        float t = f - k;
+        uint8_t r = stops[k][0] + (stops[k + 1][0] - stops[k][0]) * t;
+        uint8_t g = stops[k][1] + (stops[k + 1][1] - stops[k][1]) * t;
+        uint8_t b = stops[k][2] + (stops[k + 1][2] - stops[k][2]) * t;
+        app->palette[i] = lcd_rgb(r, g, b);
+    }
+}
+
+/* ---------- frequency layout ---------- */
+
+static unsigned span_mhz(void) {
+    return rates[app->rate_idx].msps;
+}
+
+static int freq_to_x(float mhz) {
+    float x = (mhz - (float)app->tuned_mhz) / span_mhz() * W + W / 2.0f;
+    return x < 0 || x >= W ? -1 : (int)x;
+}
+
+static void build_markers(void) {
+    memset(app->marker, 0, sizeof(app->marker));
+    memset(app->tick, 0, sizeof(app->tick));
+    if (app->tuned_mhz < 3000) {
+        /* Wi-Fi channel marks only make sense in the 2.4 GHz band. */
+        for (int ch = 1; ch <= 13; ch++) {
+            int x = freq_to_x(2407.0f + 5.0f * ch);
+            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
+        }
+    }
+    app->marker[W / 2] = 3;
+    unsigned span = span_mhz();
+    unsigned step = span / 4; /* 20, 10, 5 or 2.5 MHz between labels */
+    unsigned minor = step / 2 ? step / 2 : 1;
+    float lo = app->tuned_mhz - span / 2.0f;
+    for (unsigned f = ((unsigned)lo / minor + 1) * minor; f < lo + span; f += minor) {
+        int x = freq_to_x(f);
+        if (x >= 0) app->tick[x] = f % step == 0 ? 2 : 1;
+    }
+}
+
+/* ---------- DSP ----------
+ *
+ * The ESP32-C5 has no floating point unit: every float op is a soft-float
+ * library call, so the reference float FFT ran ~7 ms each (16 = 280 ms/frame).
+ * We therefore do the pipeline in int32 fixed point. Twiddles are Q15 and are
+ * looked up directly (no recurrence, so no drift). The FFT is NOT normalized
+ * per stage (a per-stage /2 costs ~1 bit of precision each = ~30 dB SFDR loss
+ * and a spurious DC pedestal); instead values are bounded because 10-bit
+ * input * N stays in int32, and only the twiddle products use int64. Power is
+ * accumulated in int64. Only the final per-column dB conversion touches float.
+ */
+
+static int32_t *tw_re, *tw_im; /* Q15 twiddle table, N/2+1 entries */
+
+static bool dsp_init(void) {
+    iq16 = heap_caps_aligned_alloc(16, NFFT * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL);
+    win16 = heap_caps_malloc(NFFT * sizeof(int16_t), MALLOC_CAP_INTERNAL);
+    power64 = heap_caps_malloc(NFFT * sizeof(int64_t), MALLOC_CAP_INTERNAL);
+    tw_re = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
+    tw_im = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
+    if (!iq16 || !win16 || !power64 || !tw_re || !tw_im) return false;
+    for (int i = 0; i <= NFFT / 2; i++) {
+        double a = -2.0 * M_PI * i / NFFT;
+        tw_re[i] = (int32_t)llrint(cos(a) * 32767.0);
+        tw_im[i] = (int32_t)llrint(sin(a) * 32767.0);
+    }
+    for (int i = 0; i < NFFT; i++)
+        win16[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT)) * 32767.0);
+    return true;
+}
+
+/* Iterative radix-2 complex FFT, in-place. d = 2*N int32 (re,im interleaved).
+ * Q15 twiddles looked up directly (tw[j*step]); result is the raw DFT (no 1/N).
+ * int64 used only for the twiddle products to avoid overflow. */
+static void fft32(int32_t *d, int N) {
+    /* bit-reversal permutation */
+    int bits = 0;
+    for (int t = N; t > 1; t >>= 1) bits++;
+    for (int i = 1, j = 0; i < N; i++) {
+        int m = N;
+        while (j & (m >>= 1)) j ^= m;
+        j |= m;
+        if (i < j) {
+            int32_t tr = d[2 * i], ti = d[2 * i + 1];
+            d[2 * i] = d[2 * j]; d[2 * i + 1] = d[2 * j + 1];
+            d[2 * j] = tr; d[2 * j + 1] = ti;
+        }
+    }
+    for (int len = 2; len <= N; len <<= 1) {
+        int half = len >> 1;
+        int step = N / len;
+        for (int i = 0; i < N; i += len) {
+            for (int j = 0; j < half; j++) {
+                int a = i + j, b = a + half;
+                int32_t ar = d[2 * a], ai = d[2 * a + 1];
+                int32_t br = d[2 * b], bi = d[2 * b + 1];
+                int32_t wre = tw_re[j * step], wim = tw_im[j * step];
+                /* Q15 twiddle; int64 product so full-scale 10-bit input can't
+                 * overflow (max bin ~ N*512, product ~ 32767*that). */
+                int32_t tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
+                int32_t ti = (int32_t)(((int64_t)wre * bi + (int64_t)wim * br) >> 15);
+                d[2 * a] = ar + tr;
+                d[2 * a + 1] = ai + ti;
+                d[2 * b] = ar - tr;
+                d[2 * b + 1] = ai - ti;
+            }
+        }
+    }
+}
+
+static inline int sext10(uint32_t v) {
+    return (int)((v & 0x3ffu) ^ 0x200u) - 0x200;
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+/* Welch-average the snapshot into power[] (natural FFT order, DC at 0). */
+static void spectrum_from_samples(const uint32_t *s, unsigned n) {
+    int64_t si = 0, sq = 0;
+    unsigned gsum = 0;
+    for (unsigned j = 0; j < n; j++) {
+        si += sext10(s[j]);
+        sq += sext10(s[j] >> 10);
+        gsum += (s[j] >> 20) & 0x7f;
+    }
+    app->snap_gain = gsum / (float)n;
+    int32_t mi = (int32_t)(si / n);
+    int32_t mq = (int32_t)(sq / n);
+    memset(power64, 0, NFFT * sizeof(int64_t));
+    unsigned segs = n / NFFT;
+    for (unsigned g = 0; g < segs; g++) {
+        const uint32_t *p = s + g * NFFT;
+        for (int k = 0; k < NFFT; k++) {
+            int32_t re = (sext10(p[k]) - mi) * win16[k];
+            int32_t im = (mq - (int32_t)sext10(p[k] >> 10)) * win16[k];
+            iq16[2 * k] = re >> 15;
+            iq16[2 * k + 1] = im >> 15;
+        }
+        fft32(iq16, NFFT);
+        for (int k = 0; k < NFFT; k++) {
+            int64_t r = iq16[2 * k], ii = iq16[2 * k + 1];
+            power64[k] += r * r + ii * ii;
+        }
+    }
+    /* The residual DC/LO-leakage spike would dominate the scale: notch it.
+     * Reference is taken a few bins out (bins 6-10, clear of the leakage
+     * skirt) and the nearest 6 bins on each side of DC and Nyquist are set
+     * to it. */
+    int64_t ref = 0;
+    for (int k = 6; k <= 10; k++) ref += power64[k] + power64[NFFT - k];
+    ref /= 10;
+    for (int k = 0; k < 6; k++) power64[k] = power64[NFFT - k] = ref;
+
+    /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
+     * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
+    double norm = (double)segs * 512.0 * 512.0 * (NFFT / 2.0) * (NFFT / 2.0);
+    for (int c = 0; c < W; c++) {
+        int b0 = c * NFFT / W, b1 = (c + 1) * NFFT / W;
+        int64_t m = 0;
+        for (int b = b0; b < b1; b++) {
+            int64_t v = power64[(b + NFFT / 2) % NFFT]; /* fftshift */
+            if (v > m) m = v;
+        }
+        app->col_db[c] = 10.0f * log10f((float)((double)m / norm + 1e-9));
+    }
+}
+
+
+static void update_scale(void) {
+    float sorted[W];
+    memcpy(sorted, app->col_db, sizeof(sorted));
+    qsort(sorted, W, sizeof(float), cmp_float);
+    float floor_now = sorted[W / 4];
+    if (app->floor_db < -500.0f)
+        app->floor_db = floor_now;
+    else
+        app->floor_db += 0.08f * (floor_now - app->floor_db);
+    app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
+    app->top_db = app->bottom_db + RANGE_DB;
+    memset(app->grid_row, 0, sizeof(app->grid_row));
+    for (float db = ceilf(app->bottom_db / 10.0f) * 10.0f; db < app->top_db; db += 10.0f) {
+        int r = SPEC_H - 1 - (int)((db - app->bottom_db) / RANGE_DB * SPEC_H);
+        if (r >= 0 && r < SPEC_H) app->grid_row[r] = true;
+    }
+}
+
+static int db_to_px(float db) {
+    int h = (int)((db - app->bottom_db) / RANGE_DB * SPEC_H);
+    return h < 0 ? 0 : h > SPEC_H ? SPEC_H : h;
+}
+
+static void update_traces(void) {
+    for (int x = 0; x < W; x++) {
+        if (app->peak_hold && app->col_db[x] > app->peak_db[x]) app->peak_db[x] = app->col_db[x];
+        app->fill_h[x] = db_to_px(app->col_db[x]);
+        app->peak_px[x] = app->peak_hold ? db_to_px(app->peak_db[x]) : -1;
+    }
+    for (int x = 0; x < W; x++) {
+        int a = app->fill_h[x], b = x ? app->fill_h[x - 1] : a;
+        app->line_lo[x] = (a < b ? a : b) - 1;
+        app->line_hi[x] = a > b ? a : b;
+    }
+    /* One snapshot is only a fraction of a millisecond of air time, so a
+     * single frame per row flickers with every packet. Average a few. */
+    for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
+    if (++app->wf_nacc < WF_AVG) return;
+    app->wf_head = (app->wf_head + 1) % WF_H;
+    uint8_t *row = app->wf + app->wf_head * W;
+    for (int x = 0; x < W; x++) {
+        float db = 10.0f * log10f(app->wf_acc[x] / app->wf_nacc + 1e-13f);
+        float c = (db + 128.0f) * 2.0f;
+        row[x] = c < 1 ? 1 : c > 255 ? 255 : (uint8_t)c; /* 0 is reserved */
+        app->wf_acc[x] = 0;
+    }
+    app->wf_nacc = 0;
+}
+
+static void wf_clear(void) {
+    memset(app->wf, 0, WF_H * W);
+    memset(app->wf_acc, 0, sizeof(app->wf_acc));
+    app->wf_nacc = 0;
+}
+
+/* ---------- menu geometry ---------- */
+
+#define MENU_X0    16
+#define MENU_X1    (W - 16)
+#define MENU_Y0    (STATUS_H + 2)
+#define MENU_LIST_Y (MENU_Y0 + 16)
+#define MENU_LINE  11
+#define MENU_LINES ((H - 4 - MENU_LIST_Y) / MENU_LINE)
+#define MENU_Y1    (MENU_LIST_Y + MENU_LINES * MENU_LINE + 4)
+
+static void build_wf_lut(void) {
+    app->wf_lut[0] = c_bg;
+    for (int c = 1; c < 256; c++) {
+        float db = c * 0.5f - 128.0f;
+        float f = (db - app->bottom_db) / RANGE_DB * 255.0f;
+        app->wf_lut[c] = app->palette[f < 0 ? 0 : f > 255 ? 255 : (int)f];
+    }
+}
+
+static void render_row(int y, uint16_t *row, void *ctx) {
+    (void)ctx;
+    if (y < STATUS_H) {
+        uint16_t bg = y == STATUS_H - 1 ? c_grid : c_status;
+        for (int x = 0; x < W; x++) row[x] = bg;
+    } else if (y < AXIS_Y) {
+        int r = y - SPEC_Y;
+        int h = SPEC_H - r; /* pixel height above the bottom, 1..SPEC_H */
+        bool grid = app->grid_row[r];
+        for (int x = 0; x < W; x++) {
+            uint16_t c = c_bg;
+            uint8_t m = app->marker[x];
+            if (m == 3 && (r & 2))
+                c = c_centre;
+            else if (m == 2)
+                c = c_major;
+            else if (m == 1 && (r & 1))
+                c = c_marker;
+            else if (grid)
+                c = c_grid;
+            if (h <= app->fill_h[x]) c = c_fill;
+            if (h > app->line_lo[x] && h <= app->line_hi[x]) c = c_line;
+            if (h == app->peak_px[x] || h == app->peak_px[x] + 1) c = c_peak;
+            row[x] = c;
+        }
+    } else if (y < WF_Y) {
+        int r = y - AXIS_Y;
+        for (int x = 0; x < W; x++) {
+            uint8_t t = app->tick[x];
+            row[x] = (t == 2 && r < 3) || (t == 1 && r < 2) ? c_dim : c_bg;
+        }
+    } else {
+        int r = y - WF_Y; /* 0 = newest */
+        const uint8_t *src = app->wf + ((app->wf_head - r + WF_H) % WF_H) * W;
+        for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
+    }
+    if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
+        uint16_t bg = c_menu;
+        int line = (y - MENU_LIST_Y + 2) / MENU_LINE;
+        if (y >= MENU_LIST_Y - 2 && line >= 0 && line < MENU_LINES && app->menu_top + line == app->menu_sel)
+            bg = c_menu_sel;
+        else if (y == MENU_Y0 || y == MENU_Y1 - 1)
+            bg = c_grid;
+        for (int x = MENU_X0; x < MENU_X1; x++) row[x] = bg;
+        row[MENU_X0] = row[MENU_X1 - 1] = c_grid;
+    }
+    text_render_row(y, row);
+}
+
+static void menu_text(void) {
+    char b[48];
+    if (app->menu_presets) {
+        snprintf(b, sizeof(b), "PRESETS %d/%d", app->menu_sel + 1, PRESET_COUNT);
+        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, b);
+        text_add(MENU_X1 - 6 - text_width("TURN BROWSE  PRESS GO", 1), MENU_Y0 + 4, 1, c_dim, "TURN BROWSE  PRESS GO");
+        for (int i = 0; i < MENU_LINES && app->menu_top + i < PRESET_COUNT; i++) {
+            const preset_t *p = &presets[app->menu_top + i];
+            snprintf(b, sizeof(b), "%-11s %4u %2uM %s", p->name, p->mhz, rates[p->rate_idx].msps, p->note);
+            bool sel = app->menu_top + i == app->menu_sel;
+            text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, b);
+        }
+        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
+        if (app->menu_top + MENU_LINES < PRESET_COUNT)
+            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
+    } else {
+        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
+        text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
+        char item[48];
+        for (int i = 0; i < ITEM_COUNT; i++) {
+            switch (i) {
+            case ITEM_PRESETS:
+                snprintf(item, sizeof(item), "PRESETS (2.4 + 5 GHZ)");
+                break;
+            case ITEM_SPAN:
+                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].msps);
+                break;
+            case ITEM_GAIN:
+                snprintf(item, sizeof(item), "GAIN: %s", app->agc ? "AGC" : "FIXED");
+                break;
+            case ITEM_PEAK:
+                snprintf(item, sizeof(item), "PEAK HOLD: %s", app->peak_hold ? "ON" : "OFF");
+                break;
+            case ITEM_REF:
+                snprintf(item, sizeof(item), "REF LEVEL: %+d DB", ref_steps[app->ref_idx]);
+                break;
+            case ITEM_BRIGHT:
+                snprintf(item, sizeof(item), "BRIGHTNESS: %u", bright_steps[app->bright_idx]);
+                break;
+            default:
+                snprintf(item, sizeof(item), "STREAM: %s", sdr_stream_enabled() ? "ON" : "OFF");
+                break;
+            }
+            bool sel = i == app->menu_sel;
+            text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
+        }
+    }
+}
+
+static void build_text(void) {
+    char b[24];
+    app->ntext = 0;
+    bool tuning = app->target_mhz != app->tuned_mhz;
+    snprintf(b, sizeof(b), "%u", app->target_mhz);
+    text_add(4, 3, 2, tuning ? c_peak : c_text, b);
+    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+
+    snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
+    text_add(104, 2, 1, c_text, b);
+    if (app->agc)
+        snprintf(b, sizeof(b), "GAIN AGC");
+    else
+        snprintf(b, sizeof(b), "GAIN %u", gain_steps[app->gain_idx]);
+    text_add(104, 11, 1, c_accent, b);
+
+    snprintf(b, sizeof(b), "REF %+d", ref_steps[app->ref_idx]);
+    text_add(164, 2, 1, c_text, b);
+    if (app->paused)
+        text_add(164, 11, 1, c_warn, "PAUSED");
+    else if (app->peak_hold)
+        text_add(164, 11, 1, c_peak, "PEAK");
+    if (sdr_stream_enabled())
+        text_add(216, 11, 1, c_chan, "STREAM");
+
+    if (app->msg_until_ms > now_ms())
+        text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
+    snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
+    text_add(W - 10 - text_width(b, 1), 2, 1, c_dim, b);
+
+    if (app->menu_open) {
+        menu_text();
+        return;
+    }
+    /* Wi-Fi channel numbers along the top of the spectrum */
+    if (app->tuned_mhz < 3000) {
+        static const int major[] = {1, 6, 11};
+        for (int i = 0; i < 3; i++) {
+            int x = freq_to_x(2407.0f + 5.0f * major[i]);
+            if (x < 0) continue;
+            snprintf(b, sizeof(b), "%d", major[i]);
+            text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
+        }
+    }
+    /* Frequency labels */
+    unsigned span = span_mhz(), step = span / 4;
+    float lo = app->tuned_mhz - span / 2.0f;
+    for (unsigned f = ((unsigned)lo / step + 1) * step; f < lo + span; f += step) {
+        int x = freq_to_x(f);
+        snprintf(b, sizeof(b), "%u", f);
+        int w = text_width(b, 1);
+        if (x - w / 2 < 0 || x + w / 2 >= W) continue;
+        text_add(x - w / 2, AXIS_Y + 3, 1, c_dim, b);
+    }
+    if (app->capture_errors) {
+        snprintf(b, sizeof(b), "CAPTURE ERR %u", app->capture_errors);
+        text_add(4, SPEC_Y + 12, 1, c_warn, b);
+    }
+}
+
+static void draw_frame(void) {
+    build_text();
+    build_wf_lut();
+    lcd_draw_rows(0, H, render_row, NULL);
+}
+
+static void show_message(const char *m) {
+    snprintf(app->msg, sizeof(app->msg), "%s", m);
+    app->msg_until_ms = now_ms() + 1500;
+}
+
+/* ---------- splash ---------- */
+
+static int64_t splash_ms;
+
+static void splash_row(int y, uint16_t *row, void *ctx) {
+    (void)ctx;
+    for (int x = 0; x < W; x++) row[x] = c_status;
+    text_render_row(y, row);
+}
+
+void sdr5_early_init(void) {
+    app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
+    assert(app);
+    app->wf = heap_caps_calloc(WF_H, W, MALLOC_CAP_INTERNAL);
+    assert(app->wf);
+    colours_init();
+    encoder_init();
+    lcd_backlight_init();
+    lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
+    lcd_init();
+    static const char *help[] = {
+        "TURN    TUNE 1 MHZ PER DETENT",
+        "PRESS   MENU (SPAN, GAIN, 5 GHZ...)",
+        "HOLD    PAUSE / CLOSE MENU",
+        "PRESETS 2.4 GHZ + 5 GHZ BANDS",
+        "STREAM  SPECTRUM TO USB SERIAL",
+    };
+    app->ntext = 0;
+    text_add(20, 14, 3, c_accent, "SDR5");
+    text_add(20, 42, 1, c_dim, "SPECTRUM ANALYZER ON THE ESP32-C5 WI-FI RADIO");
+    const int nhelp = (int)(sizeof(help) / sizeof(help[0]));
+    for (int i = 0; i < nhelp; i++) text_add(20, 66 + i * 13, 1, c_text, help[i]);
+    text_add(20, 66 + nhelp * 13 + 8, 1, c_dim, "STARTING RADIO...");
+    lcd_draw_rows(0, H, splash_row, NULL);
+    splash_ms = now_ms();
+}
+
+/* ---------- control ---------- */
+
+static void apply_gain(void) {
+    unsigned code = gain_steps[app->gain_idx];
+    if (!app->agc && code > sdr_gain_max()) code = sdr_gain_max();
+    if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
+}
+
+static void set_target(int mhz) {
+    if (mhz < 100) mhz = 100;
+    if (mhz > 6000) mhz = 6000;
+    if ((unsigned)mhz != app->target_mhz) {
+        app->target_mhz = (unsigned)mhz;
+        app->last_freq_change_ms = now_ms();
+    }
+}
+
+static void retune_if_due(bool turning) {
+    if (app->target_mhz == app->tuned_mhz) return;
+    int64_t t = now_ms();
+    if (t - app->last_freq_change_ms < TUNE_SETTLE_MS && !(turning && t - app->last_tune_ms >= TUNE_EVERY_MS))
+        return;
+    int64_t t0 = esp_timer_get_time();
+    if (!sdr_tune(app->target_mhz)) {
+        show_message("OUT OF RANGE");
+        app->target_mhz = app->tuned_mhz;
+        return;
+    }
+    ESP_LOGI(TAG, "tuned %u MHz in %lld us", app->target_mhz, (long long)(esp_timer_get_time() - t0));
+    app->tuned_mhz = app->target_mhz;
+    app->last_tune_ms = now_ms();
+    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+    build_markers();
+    wf_clear();
+}
+
+static void apply_preset(int idx) {
+    const preset_t *p = &presets[idx];
+    app->preset_idx = idx;
+    if (p->rate_idx != app->rate_idx) {
+        app->rate_idx = p->rate_idx;
+        for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+        build_markers();
+        wf_clear();
+    }
+    set_target((int)p->mhz);
+    app->last_freq_change_ms = 0; /* tune now */
+    show_message(p->name);
+}
+
+static void menu_move(int delta) {
+    int count = app->menu_presets ? PRESET_COUNT : ITEM_COUNT;
+    int s = app->menu_sel + delta;
+    if (s < 0) s = delta < -1 ? 0 : count - 1;
+    if (s >= count) s = delta > 1 ? count - 1 : 0;
+    app->menu_sel = s;
+    if (s < app->menu_top) app->menu_top = s;
+    if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
+}
+
+static void menu_open_as(bool presets) {
+    app->menu_open = true;
+    app->menu_presets = presets;
+    app->menu_sel = presets ? app->preset_idx : ITEM_PRESETS;
+    app->menu_top = 0;
+    menu_move(0);
+}
+
+static void handle_menu(encoder_t *e) {
+    if (e->net > 0) menu_move(e->net > 2 ? 1 : e->net);
+    if (e->net < 0) menu_move(e->net < -2 ? -1 : e->net);
+    /* Act only on key-up. Long press = close/go back; short press = click. */
+    if (!e->released) return;
+    if (e->held_ms >= HOLD_LONG_MS) {
+        app->menu_open = false;
+        return;
+    }
+    {
+        if (app->menu_presets) {
+            app->menu_open = false;
+            apply_preset(app->menu_sel);
+        } else {
+            switch (app->menu_sel) {
+            case ITEM_PRESETS:
+                menu_open_as(true);
+                break;
+            case ITEM_SPAN:
+                app->rate_idx = (app->rate_idx + 1) % RATE_COUNT;
+                for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+                build_markers();
+                wf_clear();
+                break;
+            case ITEM_GAIN: {
+                unsigned idx = app->gain_idx;
+                if (app->agc) {
+                    app->agc = false;
+                } else if (idx + 1 < GAIN_STEPS && gain_steps[idx + 1] <= sdr_gain_max()) {
+                    app->gain_idx++;
+                } else {
+                    app->agc = true;
+                }
+                apply_gain();
+                wf_clear();
+                break;
+            }
+            case ITEM_PEAK:
+                app->peak_hold = !app->peak_hold;
+                for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+                break;
+            case ITEM_REF:
+                app->ref_idx = (app->ref_idx + 1) % REF_STEPS;
+                break;
+            case ITEM_BRIGHT:
+                app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
+                lcd_backlight_set(bright_steps[app->bright_idx]);
+                break;
+            case ITEM_STREAM:
+                sdr_stream_enable(!sdr_stream_enabled());
+                show_message(sdr_stream_enabled() ? "STREAM ON" : "STREAM OFF");
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
+
+static void handle_encoder(encoder_t *e) {
+    if (e->net) {
+        /* One detent = 1 MHz. Fast multi-detent turns add up naturally. */
+        set_target((int)app->target_mhz + e->net * 1);
+    }
+    /* Act only on key-up. Long press = pause/resume; short press = open menu. */
+    if (!e->released) return;
+    if (e->held_ms >= HOLD_LONG_MS) {
+        app->paused = !app->paused;
+        show_message(app->paused ? "PAUSED" : "RUNNING");
+        return;
+    }
+    if (!app->menu_open) {
+        menu_open_as(false);
+    }
+}
+
+void sdr5_app_run(void) {
+    if (!dsp_init()) {
+        ESP_LOGE(TAG, "out of memory for DSP buffers");
+        abort();
+    }
+    build_palette();
+    app->rate_idx = 0;
+    /* Fixed gain by default: the Wi-Fi packet AGC re-gains on nearly every
+     * snapshot and makes the waterfall streaky. */
+    app->agc = false;
+    app->gain_idx = DEFAULT_GAIN_IDX;
+    app->ref_idx = DEFAULT_REF_IDX;
+    app->bright_idx = DEFAULT_BRIGHT_IDX;
+    app->floor_db = -1000.0f;
+    app->tuned_mhz = app->target_mhz = presets[0].mhz;
+    app->preset_idx = 0;
+    sdr_bandwidth(0); /* widest analog filter */
+    sdr_tune(app->tuned_mhz);
+    apply_gain();
+    build_markers();
+    sdr_stream_enable(true); /* streaming on by default; harmless without a host */
+    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+    ESP_LOGI(TAG, "heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    while (now_ms() - splash_ms < 2500) vTaskDelay(pdMS_TO_TICKS(20));
+
+    encoder_t e;
+    int64_t last = esp_timer_get_time();
+    for (;;) {
+        encoder_poll(&e);
+        if (app->menu_open)
+            handle_menu(&e);
+        else
+            handle_encoder(&e);
+        retune_if_due(e.net != 0);
+        if (!app->paused) {
+            const uint32_t *s = NULL;
+            uint32_t us = 0;
+            sdr_status_t st = sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us);
+            if (st == SDR_OK) {
+                app->capture_us = us;
+                spectrum_from_samples(s, SAMPLES);
+                update_scale();
+                update_traces();
+                sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
+            } else {
+                app->capture_errors++;
+                ESP_LOGW(TAG, "capture failed: %d", (int)st);
+            }
+        } else {
+            update_scale();
+            for (int x = 0; x < W; x++) {
+                app->fill_h[x] = db_to_px(app->col_db[x]);
+                app->peak_px[x] = app->peak_hold ? db_to_px(app->peak_db[x]) : -1;
+            }
+        }
+        draw_frame();
+        int64_t t = esp_timer_get_time();
+        float inst = 1e6f / (float)(t - last);
+        app->fps = app->fps ? app->fps + 0.1f * (inst - app->fps) : inst;
+        last = t;
+        static int64_t last_stats;
+        if (t - last_stats >= 5000000) {
+            last_stats = t;
+            float top = -1000.0f;
+            for (int x = 0; x < W; x++) top = app->col_db[x] > top ? app->col_db[x] : top;
+            ESP_LOGI(TAG, "%u MHz span %u, gain %s %.0f, %.1f fps, capture %u us, floor %.1f dB, peak %.1f dB, errors %u",
+                     app->tuned_mhz, rates[app->rate_idx].msps, app->agc ? "agc" : "fixed", app->snap_gain, app->fps,
+                     (unsigned)app->capture_us, app->floor_db, top, (unsigned)app->capture_errors);
+        }
+        vTaskDelay(1);
+    }
+}
