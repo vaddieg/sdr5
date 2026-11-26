@@ -48,10 +48,8 @@ static const char *TAG = "sdr5";
 #define AXIS_Y   (SPEC_Y + SPEC_H)
 #define AXIS_H   10
 #define WF_Y     (AXIS_Y + AXIS_H)
-#define WF_H     (H - WF_Y)     /* waterfall display height in rows */
-#define WF_STORED 100          /* stored history rows (scaled up to fill WF_H); kept
-                                 modest so a small reader task still fits in the tight
-                                 internal heap */
+#define WF_H     (H - WF_Y)
+#define WF_STORED WF_H         /* stored history rows = full 120-row waterfall */
 
 #define RANGE_DB      65.0f /* vertical span of the spectrum and the colour map */
 #define WF_AVG        3     /* frames averaged into one waterfall row */
@@ -166,7 +164,7 @@ typedef enum {
     ITEM_PEAK,
     ITEM_REF,
     ITEM_BRIGHT,
-    ITEM_STREAM,
+    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_COUNT
@@ -188,10 +186,17 @@ typedef struct {
     bool agc;
     unsigned gain_idx;
     int64_t last_freq_change_ms, last_tune_ms;
+    /* pending host-driven capture (ACQUIRE): set by apply_host_cmd, run by the main loop */
+    bool pending_capture;
+    unsigned pending_n;         /* number of spectrum frames to capture + stream */
+    unsigned pending_freq;      /* centre MHz */
+    unsigned pending_span_idx;  /* index into rates[] */
+    unsigned pending_gain;      /* 0..80 or 255=AGC */
     /* view */
     int ref_idx;
     int bright_idx;
     bool peak_hold, paused;
+    bool usb_mode;               /* USB mode: DSP stopped, listening for host commands */
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
@@ -590,8 +595,7 @@ static void render_row(int y, uint16_t *row, void *ctx) {
         }
     } else {
         int r = y - WF_Y; /* 0 = newest */
-        int rs = (WF_STORED == WF_H) ? r : (r * WF_STORED) / WF_H; /* scale display->stored */
-        const uint8_t *src = app->wf + ((app->wf_head - rs + WF_STORED) % WF_STORED) * W;
+        const uint8_t *src = app->wf + ((app->wf_head - r + WF_STORED) % WF_STORED) * W;
         for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
     }
     if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
@@ -694,8 +698,8 @@ static void menu_text(void) {
             case ITEM_BRIGHT:
                 snprintf(item, sizeof(item), "BRIGHTNESS: %u", bright_steps[app->bright_idx]);
                 break;
-            default:
-                snprintf(item, sizeof(item), "STREAM: %s", sdr_stream_enabled() ? "ON" : "OFF");
+            case ITEM_USB:
+                snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
                 break;
             }
             bool sel = i == app->menu_sel;
@@ -950,54 +954,141 @@ static void apply_preset(int idx) {
 /* Apply a host->device control command (Phase 2). Runs in the main loop so all
  * radio access stays on one task. Returns an S5A1 status: 0 ok, 1 unknown,
  * 2 out of range. */
+static void show_usb_screen(void); /* fwd-decl (defined below) */
+
+/* Enter/exit USB mode (stop the live DSP, show the static listening screen,
+ * and poll the RX on a light loop). Shared by the menu and the host command. */
+static void set_usb_mode(bool on) {
+    if (app->usb_mode == on) return;
+    app->usb_mode = on;
+    app->redraw_full = true;
+    if (on) show_usb_screen();
+}
+
+static unsigned hcmd_u8(const sdr5_cmd_t *c, int i) { return (i < c->len) ? c->arg[i] : 0; }
+static unsigned hcmd_u16(const sdr5_cmd_t *c, int i) {
+    return (unsigned)hcmd_u8(c, i) | ((unsigned)hcmd_u8(c, i + 1) << 8);
+}
+static unsigned hcmd_u32(const sdr5_cmd_t *c, int i) {
+    return (unsigned)hcmd_u8(c, i) | ((unsigned)hcmd_u8(c, i + 1) << 8) |
+           ((unsigned)hcmd_u8(c, i + 2) << 16) | ((unsigned)hcmd_u8(c, i + 3) << 24);
+}
+
+static void set_gain_val(unsigned v) {
+    if (v == 255u) { app->agc = true; }
+    else {
+        app->agc = false;
+        if (v >= gain_steps[GAIN_STEPS - 1] && gain_has_max())
+            app->gain_idx = GAIN_STEPS; /* MAX sentinel */
+        else {
+            int best = 0; unsigned bestd = ~0u;
+            for (unsigned i = 0; i < GAIN_STEPS; i++) {
+                unsigned d = (gain_steps[i] > v) ? gain_steps[i] - v : v - gain_steps[i];
+                if (d < bestd) { bestd = d; best = (int)i; }
+            }
+            app->gain_idx = best;
+        }
+    }
+    apply_gain();
+}
+
+/* Static screen shown while in USB mode (no DSP running). */
+static void show_usb_screen(void) {
+    app->ntext = 0;
+    text_add(16, 12, 3, c_accent, "USB MODE");
+    text_add(16, 50, 1, c_text, "DSP STOPPED - LISTENING FOR COMMANDS");
+    text_add(16, 66, 1, c_dim, "HOST SENDS: ACQUIRE n FREQ SPAN GAIN");
+    text_add(16, 80, 1, c_dim, "DEVICE CAPTURES N FRAMES + STREAMS");
+    text_add(16, 100, 1, c_dim, "PRESS BUTTON TO EXIT USB MODE");
+    lcd_draw_rows(0, H, splash_row, NULL);
+}
+
+/* Host-driven capture: retune to the requested params, show a static screen,
+ * then capture exactly n spectrum frames and stream each as an S5D1 record.
+ * No live DSP/render during the loop (static picture, minimal CPU). */
+static void do_capture(void) {
+    unsigned n = app->pending_n;
+    unsigned freq = app->pending_freq;
+    unsigned span_idx = app->pending_span_idx;
+    unsigned gain_val = app->pending_gain;
+
+    if (n < 1) n = 1;
+    if (n > 1024) n = 1024;
+    if (freq < 400) freq = 400;
+    if (freq > 6000) freq = 6000;
+    if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
+
+    app->rate_idx = (int)span_idx;
+    set_gain_val(gain_val);
+    set_target((int)freq);
+    app->last_freq_change_ms = 0; /* tune now */
+    retune_if_due(false);
+    vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
+
+    /* static screen (rendered once; not touched again during capture) */
+    app->ntext = 0;
+    char b[40];
+    text_add(20, 12, 3, c_accent, "STREAMING");
+    snprintf(b, sizeof(b), "%u FRAMES", n);
+    text_add(20, 52, 2, c_text, b);
+    snprintf(b, sizeof(b), "FREQ %u MHZ   SPAN %u MHZ", freq, rates[app->rate_idx].span);
+    text_add(20, 74, 1, c_dim, b);
+    text_add(20, 88, 1, c_dim, "SENDING TO USB...");
+    lcd_draw_rows(0, H, splash_row, NULL);
+
+    sdr_stream_enable(true);
+    const uint32_t *s = NULL; uint32_t us = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+            spectrum_from_samples(s, SAMPLES);
+            sdr_stream_frame(app->col_db, W, app->tuned_mhz, rates[app->rate_idx].span);
+        }
+        vTaskDelay(pdMS_TO_TICKS(3)); /* let the USB TX ring drain between frames */
+    }
+    app->redraw_full = true; /* back to live display */
+}
+
 static int apply_host_cmd(const sdr5_cmd_t *c) {
-    ESP_LOGI(TAG, "D: host cmd id=%d a=%d b=%d c=%u", c->id, c->a, c->b, (unsigned)c->c);
+    ESP_LOGI(TAG, "D: host cmd id=0x%02x len=%u", c->id, c->len);
     switch (c->id) {
     case SDR5_CMD_SET_FREQ: {
-        unsigned mhz = c->c; /* u32 MHz */
-        if (mhz < 400u || mhz > 6000u) return 2;
+        unsigned mhz = hcmd_u32(c, 0);
+        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
         set_target((int)mhz);
-        return 0;
+        return SDR5_ACK_OK;
     }
     case SDR5_CMD_SET_SPAN: {
-        unsigned idx = c->a; /* u8 index into rates[] */
-        if (idx >= (unsigned)RATE_COUNT) return 2;
+        unsigned idx = hcmd_u8(c, 0);
+        if (idx >= (unsigned)RATE_COUNT) return SDR5_ACK_ERR_RANGE;
         if (app->rate_idx != (int)idx) {
             app->rate_idx = (int)idx;
             for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
             build_markers();
             wf_clear();
         }
-        return 0;
+        return SDR5_ACK_OK;
     }
-    case SDR5_CMD_SET_GAIN: {
-        unsigned v = c->a; /* 0..80 fixed, or 255 for AGC */
-        if (v == 255u) { app->agc = true; }
-        else {
-            app->agc = false;
-            if (v >= gain_steps[GAIN_STEPS - 1] && gain_has_max())
-                app->gain_idx = GAIN_STEPS; /* MAX sentinel */
-            else {
-                int best = 0; unsigned bestd = ~0u;
-                for (unsigned i = 0; i < GAIN_STEPS; i++) {
-                    unsigned d = (gain_steps[i] > v) ? gain_steps[i] - v : v - gain_steps[i];
-                    if (d < bestd) { bestd = d; best = (int)i; }
-                }
-                app->gain_idx = best;
-            }
-        }
-        apply_gain();
-        return 0;
-    }
+    case SDR5_CMD_SET_GAIN:
+        set_gain_val(hcmd_u8(c, 0));
+        return SDR5_ACK_OK;
     case SDR5_CMD_SET_RUN:
-        app->paused = (c->a == 0);
+        app->paused = (hcmd_u8(c, 0) == 0);
         app->redraw_full = true;
-        return 0;
-    case SDR5_CMD_SET_STREAM:
-        sdr_stream_enable(c->a != 0);
-        return 0;
+        return SDR5_ACK_OK;
+    case SDR5_CMD_SET_USB:
+        set_usb_mode(hcmd_u8(c, 0) != 0);
+        return SDR5_ACK_OK;
+    case SDR5_CMD_ACQUIRE: {
+        if (c->len < 8) return SDR5_ACK_ERR_PARAM;
+        app->pending_n = hcmd_u16(c, 0);
+        app->pending_freq = hcmd_u32(c, 2);
+        app->pending_span_idx = hcmd_u8(c, 6);
+        app->pending_gain = hcmd_u8(c, 7);
+        app->pending_capture = true;
+        return SDR5_ACK_OK;
+    }
     default:
-        return 1;
+        return SDR5_ACK_ERR_PARAM;
     }
 }
 
@@ -1128,9 +1219,9 @@ static void handle_menu(encoder_t *e) {
                 app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
                 lcd_backlight_set(bright_steps[app->bright_idx]);
                 break;
-            case ITEM_STREAM:
-                sdr_stream_enable(!sdr_stream_enabled());
-                show_message(sdr_stream_enabled() ? "STREAM ON" : "STREAM OFF");
+            case ITEM_USB:
+                set_usb_mode(!app->usb_mode);
+                app->menu_open = false;
                 break;
             default:
                 break;
@@ -1182,8 +1273,8 @@ void sdr5_app_run(void) {
     sdr_tune(app->tuned_mhz);
     apply_gain();
     build_markers();
-    sdr_stream_enable(true); /* streaming on by default; harmless without a host */
-    sdr5_control_start();    /* host->device control reader task (Phase 2) */
+    sdr_stream_enable(false); /* streaming is off by default; only ACQUIRE starts it */
+    sdr5_control_start();    /* host->device control reader (poll) */
     for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
     ESP_LOGI(TAG, "heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -1191,15 +1282,35 @@ void sdr5_app_run(void) {
 
     encoder_t e;
     int64_t last = esp_timer_get_time();
-    int stream_tick = 0;
     for (;;) {
         encoder_poll(&e);
         if (app->menu_open)
             handle_menu(&e);
-        else
+        else if (!app->usb_mode)
             handle_encoder(&e);
+        else if (e.released && e.held_ms < HOLD_LONG_MS)
+            menu_open_as(false); /* USB mode: button opens the menu (to exit) */
+
+        sdr5_control_poll(); /* read the USB RX into the ring (no-op if nothing pending) */
         sdr5_cmd_t hcmd;
         while (sdr5_control_take(&hcmd)) sdr5_control_ack(hcmd.id, (uint8_t)apply_host_cmd(&hcmd));
+
+        /* Host-driven capture: run the pending ACQUIRE now (blocking), then
+         * return to the listening screen (or the live display if USB mode was off). */
+        if (app->pending_capture) {
+            app->pending_capture = false;
+            do_capture();
+            if (app->usb_mode) show_usb_screen();
+            continue;
+        }
+
+        /* USB mode: DSP is stopped; poll the RX on a light loop so the reads
+         * land in clean windows (no continuous TX or DSP to contend with). */
+        if (app->usb_mode) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+
         retune_if_due(e.net != 0);
         bool wf_new = false;
         if (!app->paused) {
@@ -1211,10 +1322,6 @@ void sdr5_app_run(void) {
                 spectrum_from_samples(s, SAMPLES);
                 update_scale();
                 wf_new = update_traces();
-                /* Throttle the USB stream to ~5 fps: fewer TX bytes leave bigger
-                   RX windows so the host->device control reader can deliver. */
-                if ((++stream_tick % 3) == 0)
-                    sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
             } else {
                 app->capture_errors++;
                 ESP_LOGW(TAG, "capture failed: %d", (int)st);

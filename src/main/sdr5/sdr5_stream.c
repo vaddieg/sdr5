@@ -51,5 +51,5 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
     buf[len - 2] = (crc >> 16) & 255;
     buf[len - 1] = (crc >> 24) & 255;
     ssize_t w = write(STDOUT_FILENO, buf, len);
-    (void)w; /* backpressure/timeout is handled by the console driver */
+    (void)w; /* backpressure/timeout handled by the console driver */
 }
