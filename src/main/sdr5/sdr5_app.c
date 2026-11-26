@@ -22,6 +22,8 @@
 #include "esp_system.h"
 #include "esp_private/esp_clk.h"
 #include "esp_timer.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -127,6 +129,21 @@ static const preset_t presets[] = {
 };
 #define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 
+/* User presets: save the current signal-chain settings into a slot. Two
+ * reserved fields keep the on-flash (NVS) layout stable for future fields. */
+#define USER_SLOTS 8
+typedef struct {
+    unsigned mhz;      /* tuned frequency */
+    int rate_idx;      /* span */
+    int bw_idx;        /* bandwidth */
+    int lpf_idx;       /* LPF */
+    bool dc_notch;     /* DC/LO-leak notch */
+    bool agc;          /* gain mode */
+    unsigned gain_idx; /* gain step (or MAX sentinel) */
+    bool used;         /* slot populated */
+    uint32_t reserved[2]; /* reserved for future fields (NVS layout) */
+} user_preset_t;
+
 /* sdr_bandwidth() choices: 0 = widest, then narrower MHz, -1 = PHY auto. */
 static const int bw_values[] = {0, 48, 40, 30, 20, 12, -1};
 #define BW_COUNT (int)(sizeof(bw_values) / sizeof(bw_values[0]))
@@ -145,6 +162,8 @@ typedef enum {
     ITEM_REF,
     ITEM_BRIGHT,
     ITEM_STREAM,
+    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
+    ITEM_SAVE, /* save current settings to a slot */
     ITEM_COUNT
 } menu_item_t;
 
@@ -171,6 +190,9 @@ typedef struct {
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
+    bool menu_user;              /* user-preset slot overlay (recall or save) */
+    bool user_save;              /* user overlay in save mode (else recall) */
+    user_preset_t up[USER_SLOTS];
     int menu_sel, menu_top;
     float floor_db, bottom_db, top_db;
     float col_db[W], peak_db[W];
@@ -581,7 +603,26 @@ static void render_row(int y, uint16_t *row, void *ctx) {
 
 static void menu_text(void) {
     char b[48];
-    if (app->menu_presets) {
+    if (app->menu_user) {
+        snprintf(b, sizeof(b), app->user_save ? "SAVE TO SLOT" : "USER SLOTS %d/%d", app->menu_sel + 1, USER_SLOTS);
+        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, b);
+        text_add(MENU_X1 - 6 - text_width("TURN PICK  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN PICK  HOLD BACK");
+        for (int i = 0; i < MENU_LINES && app->menu_top + i < USER_SLOTS; i++) {
+            int slot = app->menu_top + i;
+            const user_preset_t *p = &app->up[slot];
+            if (app->user_save)
+                snprintf(b, sizeof(b), "SAVE %d%s", slot + 1, p->used ? " (OVERWRITE)" : "");
+            else if (p->used)
+                snprintf(b, sizeof(b), "%d: %4u %2uM %s%s", slot + 1, p->mhz, rates[p->rate_idx].span, p->agc ? "AGC" : "FIX", p->dc_notch ? "" : " noDC");
+            else
+                snprintf(b, sizeof(b), "%d: EMPTY", slot + 1);
+            bool sel = slot == app->menu_sel;
+            text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, b);
+        }
+        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
+        if (app->menu_top + MENU_LINES < USER_SLOTS)
+            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
+    } else if (app->menu_presets) {
         snprintf(b, sizeof(b), "PRESETS %d/%d", app->menu_sel + 1, PRESET_COUNT);
         text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, b);
         text_add(MENU_X1 - 6 - text_width("TURN BROWSE  PRESS GO", 1), MENU_Y0 + 4, 1, c_dim, "TURN BROWSE  PRESS GO");
@@ -602,6 +643,15 @@ static void menu_text(void) {
             switch (i) {
             case ITEM_PRESETS:
                 snprintf(item, sizeof(item), "PRESETS");
+                break;
+            case ITEM_USER: {
+                int n = 0;
+                for (int i = 0; i < USER_SLOTS; i++) n += app->up[i].used;
+                snprintf(item, sizeof(item), "USER PRESETS: %d/8", n);
+                break;
+            }
+            case ITEM_SAVE:
+                snprintf(item, sizeof(item), "SAVE PRESET");
                 break;
             case ITEM_SPAN:
                 snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
@@ -780,6 +830,58 @@ static void apply_gain(void) {
     if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
 }
 
+/* ---------- user presets (8 slots, persisted in NVS) ---------- */
+
+static void upres_load(void) {
+    if (nvs_flash_init() != ESP_OK) return;
+    nvs_handle_t h;
+    if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
+    size_t len = sizeof(app->up);
+    if (nvs_get_blob(h, "upresets", app->up, &len) != ESP_OK) memset(app->up, 0, sizeof(app->up));
+    nvs_close(h);
+}
+
+static void upres_save(void) {
+    nvs_handle_t h;
+    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
+        show_message("NVS ERR");
+        return;
+    }
+    nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void capture_current(user_preset_t *p) {
+    p->mhz = app->tuned_mhz;
+    p->rate_idx = app->rate_idx;
+    p->bw_idx = app->bw_idx;
+    p->lpf_idx = app->lpf_idx;
+    p->dc_notch = app->dc_notch;
+    p->agc = app->agc;
+    p->gain_idx = app->gain_idx;
+    p->used = true;
+    p->reserved[0] = p->reserved[1] = 0;
+}
+
+static void apply_user_preset(const user_preset_t *p) {
+    app->rate_idx = p->rate_idx;
+    app->bw_idx = p->bw_idx;
+    app->lpf_idx = p->lpf_idx;
+    app->dc_notch = p->dc_notch;
+    app->agc = p->agc;
+    app->gain_idx = p->gain_idx;
+    sdr_bandwidth(bw_values[app->bw_idx]);
+    sdr_lpf(lpf_values[app->lpf_idx]);
+    apply_gain();
+    app->tuned_mhz = app->target_mhz = p->mhz;
+    if (!sdr_tune(p->mhz)) show_message("OUT OF RANGE");
+    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+    build_markers();
+    wf_clear();
+    app->redraw_full = true;
+}
+
 /* Number of fixed gain steps this board actually supports (up to the
  * calibrated max), so the menu never offers a step the PHY will clamp. */
 static unsigned gain_step_count(void) {
@@ -840,7 +942,7 @@ static void apply_preset(int idx) {
 }
 
 static void menu_move(int delta) {
-    int count = app->menu_presets ? PRESET_COUNT : ITEM_COUNT;
+    int count = app->menu_presets ? PRESET_COUNT : app->menu_user ? USER_SLOTS : ITEM_COUNT;
     int s = app->menu_sel + delta;
     if (s < 0) s = delta < -1 ? 0 : count - 1;
     if (s >= count) s = delta > 1 ? count - 1 : 0;
@@ -853,7 +955,20 @@ static void menu_open_as(bool presets) {
     app->menu_open = true;
     app->redraw_full = true;
     app->menu_presets = presets;
+    app->menu_user = false;
+    app->user_save = false;
     app->menu_sel = presets ? app->preset_idx : ITEM_PRESETS;
+    app->menu_top = 0;
+    menu_move(0);
+}
+
+static void user_open(bool save) {
+    app->menu_open = true;
+    app->redraw_full = true;
+    app->menu_presets = false;
+    app->menu_user = true;
+    app->user_save = save;
+    app->menu_sel = 0;
     app->menu_top = 0;
     menu_move(0);
 }
@@ -868,6 +983,23 @@ static void handle_menu(encoder_t *e) {
         app->redraw_full = true;
         return;
     }
+    if (app->menu_user) {
+        int slot = app->menu_sel;
+        if (app->user_save) {
+            capture_current(&app->up[slot]);
+            upres_save();
+            show_message("SAVED");
+        } else if (app->up[slot].used) {
+            apply_user_preset(&app->up[slot]);
+            show_message("RECALLED");
+        } else {
+            show_message("EMPTY SLOT");
+        }
+        app->menu_user = false;
+        app->menu_presets = false;
+        app->redraw_full = true;
+        return;
+    }
     {
         if (app->menu_presets) {
             app->menu_open = false;
@@ -876,6 +1008,12 @@ static void handle_menu(encoder_t *e) {
             switch (app->menu_sel) {
             case ITEM_PRESETS:
                 menu_open_as(true);
+                break;
+            case ITEM_USER:
+                user_open(false);
+                break;
+            case ITEM_SAVE:
+                user_open(true);
                 break;
             case ITEM_SPAN:
                 app->rate_idx = (app->rate_idx + 1) % RATE_COUNT;
@@ -964,6 +1102,7 @@ void sdr5_app_run(void) {
         abort();
     }
     build_palette();
+    upres_load(); /* restore the 8 user preset slots from flash */
     app->rate_idx = 0;
     app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
     app->lpf_idx = 0;   /* AUTO */
