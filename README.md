@@ -102,7 +102,7 @@ idf.py -B build -p /dev/cu.usbmodemXXX flash
 
 Menu: **Presets** (2.4 GHz + 5 GHz list), **Span** 80/40/20/10 MHz,
 **Gain** 10–80 fixed → AGC, **Peak hold**, **Ref level**, **Brightness**,
-**Stream** on/off.
+**Bandwidth/LPF/DC notch**, **USB MODE** on/off, **User presets** 1–8.
 
 Notes:
 
@@ -129,6 +129,26 @@ offset  size  field
 ...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
 ```
 
+Control (host → device) uses a separate magic, `S5C1`, with a matching ack `S5A1`:
+
+```
+command : "S5C1" | cmd u8 | arglen u8 | args[arglen] | crc32 u32 LE
+ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 range)
+
+  cmd   args
+  ----  --------------------------------------------------------------
+  0x01  u32 LE centre frequency, MHz
+  0x02  u8 span index (0=80M 1=40M 2=20M 3=10M 4=5M 5=1M)
+  0x03  u8 gain (0..80, or 255 = AGC)
+  0x04  u8 run (1=run, 0=pause)
+  0x06  u16 LE n_frames, u32 LE centre MHz, u8 span index, u8 gain
+        -> capture exactly n_frames spectra and stream them, then stop
+  0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
+```
+
+The device is idle (streaming off) until an ACQUIRE; it only receives commands
+while idle, so it never has to receive while streaming.
+
 Phase 1 test tool (prints live readout, optionally saves frames):
 
 ```sh
@@ -148,13 +168,28 @@ pip install -r app/requirements.txt
 python app/sdr5_desktop.py /dev/cu.usbmodemXXX
 ```
 
-Controls in the app (center / span / gain / run) send `S5C1` command frames and
-read the `S5A1` ack. Note: this C5's USB‑Serial‑JTAG is only reliably
-full‑duplex in clean windows, so host→device commands are sent with retries; if
-a command doesn't take, tune with the encoder — the host always reads the
-device's spectrum reliably. The device streams **power spectrum only** (dBFS),
-so the app characterises what's present and how strong — it cannot decode
-SSIDs, cell IDs, modulation, or throughput.
+The app drives the device in a **request/response** flow (no continuous
+streaming):
+
+1. On connect it sends `SET_USB` (0x07) to put the device in **USB mode** —
+   the live DSP stops and the device listens for commands. (You can do the same
+   from the device menu: **USB MODE**.)
+2. **Capture** sends `ACQUIRE` (0x06) with the centre/span/gain and a frame
+count; the device retunes, captures that many spectrum frames and streams them
+back as `S5D1` records, then returns to its idle screen. An **auto** checkbox
+re‑captures every couple of seconds to keep the waterfall live.
+
+Because the C5's USB‑Serial‑JTAG only delivers RX reliably when the device is
+not streaming, the device only ever *receives* while idle and *sends* only in
+the bounded ACQUIRE burst — so there's no full‑duplex contention. Commands are
+still sent with a few retries; if a capture comes back short, just Capture
+again. The device streams **power spectrum only** (dBFS), so the app
+characterises what's present and how strong — it cannot decode SSIDs, cell
+IDs, modulation, or throughput.
+
+```sh
+python3 tools/sdr5_ctrl_test.py /dev/cu.usbmodemXXX   # raw protocol test
+```
 
 ## Layout
 

@@ -10,10 +10,11 @@ import sys
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QComboBox, QLabel, QPlainTextEdit, QSplitter, QDoubleSpinBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
+    QComboBox, QLabel, QPlainTextEdit, QSplitter, QDoubleSpinBox, QSpinBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox, QCheckBox,
 )
 
 sys.path.insert(0, ".")
@@ -42,6 +43,8 @@ class MainWindow(QMainWindow):
         self._wf = np.zeros((1, 320), dtype=np.uint8)
         self._center = 400.0
         self._span = SPAN_TABLE[0]
+        self._want = 0
+        self._got = 0
 
         self._build_ui()
         self._color_lut()
@@ -80,10 +83,24 @@ class MainWindow(QMainWindow):
         self.gain_cb.currentTextChanged.connect(self._gain_changed)
         bar.addWidget(self.gain_cb)
 
-        self.run_btn = QPushButton("Pause")
-        self._running = True
-        self.run_btn.clicked.connect(self._toggle_run)
-        bar.addWidget(self.run_btn)
+        self.cap_btn = QPushButton("Capture")
+        self.cap_btn.clicked.connect(self._do_capture)
+        bar.addWidget(self.cap_btn)
+
+        bar.addWidget(QLabel("Frames:"))
+        self.nframes_sp = QSpinBox()
+        self.nframes_sp.setRange(1, 300)
+        self.nframes_sp.setValue(15)
+        bar.addWidget(self.nframes_sp)
+
+        self.auto_cb = QCheckBox("auto")
+        self.auto_cb.setChecked(True)
+        self.auto_cb.stateChanged.connect(self._toggle_auto)
+        bar.addWidget(self.auto_cb)
+
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(2000)
+        self._auto_timer.timeout.connect(self._do_capture)
         bar.addStretch(1)
 
         self.status = QLabel("connecting…")
@@ -162,10 +179,27 @@ class MainWindow(QMainWindow):
     def _gain_changed(self, txt):
         self.link.set_gain(txt if txt == "AGC" else int(txt))
 
-    def _toggle_run(self):
-        self._running = not self._running
-        self.run_btn.setText("Pause" if self._running else "Run")
-        self.link.set_run(self._running)
+    def _current_gain(self):
+        txt = self.gain_cb.currentText()
+        return txt if txt == "AGC" else int(txt)
+
+    def _do_capture(self):
+        """Ask the device to capture N frames at the current settings and
+        stream them (they arrive via on_frame and update the display)."""
+        if not self.link.connected:
+            return
+        n = int(self.nframes_sp.value())
+        idx = self.span_cb.currentIndex()
+        self._want = n
+        self._got = 0
+        self.status.setText(f"capturing {n} frames @ {int(round(self._center))} MHz …")
+        self.link.acquire(n, int(round(self._center)), idx, self._current_gain())
+
+    def _toggle_auto(self, state):
+        if bool(state):
+            self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
 
     # ---------- data ----------
     @Slot(float, float, object)
@@ -195,6 +229,11 @@ class MainWindow(QMainWindow):
         img = self.lut[self._wf]
         self.wf_img.setImage(img)
         self.wf_plot.setXRange(freq_mhz - span_mhz / 2, freq_mhz + span_mhz / 2, padding=0)
+
+        # capture bookkeeping
+        self._got += 1
+        if self._want and self._got >= self._want:
+            self.status.setText(f"{self._got} frames @ {freq_mhz:.0f} MHz / {span_mhz:g} MHz")
 
     def _update_peaks(self):
         spec = self._spec
@@ -264,11 +303,25 @@ class MainWindow(QMainWindow):
     def start(self):
         try:
             self.link.open(self.bridge.frame.emit)
-            self.status.setText(f"connected on {self.link.port}")
+            self.status.setText(f"connected on {self.link.port}; entering USB mode…")
+            # put the device in USB mode (stops its live DSP, listens for commands)
+            import time
+            for _ in range(10):
+                if self.link.set_usb_mode(True) == 0:
+                    break
+                time.sleep(0.2)
+            self.status.setText(f"connected on {self.link.port} (USB mode)")
+            self._do_capture()          # first capture
+            self._toggle_auto(self.auto_cb.isChecked())
         except Exception as e:
             self.status.setText(f"failed to open {self.link.port}: {e}")
 
     def closeEvent(self, e):
+        self._auto_timer.stop()
+        try:
+            self.link.set_usb_mode(False)
+        except Exception:
+            pass
         self.link.close()
         super().closeEvent(e)
 
