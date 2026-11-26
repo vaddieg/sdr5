@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "dsps_fft2r.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -28,6 +29,7 @@
 #include "freertos/task.h"
 
 #include "sdr5_board.h"
+#include "sdr5_control.h"
 #include "sdr5_display.h"
 #include "sdr5_encoder.h"
 #include "sdr5_font.h"
@@ -46,7 +48,10 @@ static const char *TAG = "sdr5";
 #define AXIS_Y   (SPEC_Y + SPEC_H)
 #define AXIS_H   10
 #define WF_Y     (AXIS_Y + AXIS_H)
-#define WF_H     (H - WF_Y)
+#define WF_H     (H - WF_Y)     /* waterfall display height in rows */
+#define WF_STORED 100          /* stored history rows (scaled up to fill WF_H); kept
+                                 modest so a small reader task still fits in the tight
+                                 internal heap */
 
 #define RANGE_DB      65.0f /* vertical span of the spectrum and the colour map */
 #define WF_AVG        3     /* frames averaged into one waterfall row */
@@ -514,7 +519,7 @@ static bool update_traces(void) {
      * single frame per row flickers with every packet. Average a few. */
     for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
     if (++app->wf_nacc < WF_AVG) return false;
-    app->wf_head = (app->wf_head + 1) % WF_H;
+    app->wf_head = (app->wf_head + 1) % WF_STORED;
     uint8_t *row = app->wf + app->wf_head * W;
     for (int x = 0; x < W; x++) {
         float db = 10.0f * log10f(app->wf_acc[x] / app->wf_nacc + 1e-13f);
@@ -527,7 +532,7 @@ static bool update_traces(void) {
 }
 
 static void wf_clear(void) {
-    memset(app->wf, 0, WF_H * W);
+    memset(app->wf, 0, (size_t)WF_STORED * W);
     memset(app->wf_acc, 0, sizeof(app->wf_acc));
     app->wf_nacc = 0;
     app->redraw_full = true;
@@ -585,7 +590,8 @@ static void render_row(int y, uint16_t *row, void *ctx) {
         }
     } else {
         int r = y - WF_Y; /* 0 = newest */
-        const uint8_t *src = app->wf + ((app->wf_head - r + WF_H) % WF_H) * W;
+        int rs = (WF_STORED == WF_H) ? r : (r * WF_STORED) / WF_H; /* scale display->stored */
+        const uint8_t *src = app->wf + ((app->wf_head - rs + WF_STORED) % WF_STORED) * W;
         for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
     }
     if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
@@ -795,7 +801,7 @@ static void splash_row(int y, uint16_t *row, void *ctx) {
 void sdr5_early_init(void) {
     app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
     assert(app);
-    app->wf = heap_caps_calloc(WF_H, W, MALLOC_CAP_INTERNAL);
+    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
     assert(app->wf);
     colours_init();
     encoder_init();
@@ -939,6 +945,60 @@ static void apply_preset(int idx) {
     set_target((int)p->mhz);
     app->last_freq_change_ms = 0; /* tune now */
     show_message(p->name);
+}
+
+/* Apply a host->device control command (Phase 2). Runs in the main loop so all
+ * radio access stays on one task. Returns an S5A1 status: 0 ok, 1 unknown,
+ * 2 out of range. */
+static int apply_host_cmd(const sdr5_cmd_t *c) {
+    ESP_LOGI(TAG, "D: host cmd id=%d a=%d b=%d c=%u", c->id, c->a, c->b, (unsigned)c->c);
+    switch (c->id) {
+    case SDR5_CMD_SET_FREQ: {
+        unsigned mhz = c->c; /* u32 MHz */
+        if (mhz < 400u || mhz > 6000u) return 2;
+        set_target((int)mhz);
+        return 0;
+    }
+    case SDR5_CMD_SET_SPAN: {
+        unsigned idx = c->a; /* u8 index into rates[] */
+        if (idx >= (unsigned)RATE_COUNT) return 2;
+        if (app->rate_idx != (int)idx) {
+            app->rate_idx = (int)idx;
+            for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+            build_markers();
+            wf_clear();
+        }
+        return 0;
+    }
+    case SDR5_CMD_SET_GAIN: {
+        unsigned v = c->a; /* 0..80 fixed, or 255 for AGC */
+        if (v == 255u) { app->agc = true; }
+        else {
+            app->agc = false;
+            if (v >= gain_steps[GAIN_STEPS - 1] && gain_has_max())
+                app->gain_idx = GAIN_STEPS; /* MAX sentinel */
+            else {
+                int best = 0; unsigned bestd = ~0u;
+                for (unsigned i = 0; i < GAIN_STEPS; i++) {
+                    unsigned d = (gain_steps[i] > v) ? gain_steps[i] - v : v - gain_steps[i];
+                    if (d < bestd) { bestd = d; best = (int)i; }
+                }
+                app->gain_idx = best;
+            }
+        }
+        apply_gain();
+        return 0;
+    }
+    case SDR5_CMD_SET_RUN:
+        app->paused = (c->a == 0);
+        app->redraw_full = true;
+        return 0;
+    case SDR5_CMD_SET_STREAM:
+        sdr_stream_enable(c->a != 0);
+        return 0;
+    default:
+        return 1;
+    }
 }
 
 static void menu_move(int delta) {
@@ -1123,6 +1183,7 @@ void sdr5_app_run(void) {
     apply_gain();
     build_markers();
     sdr_stream_enable(true); /* streaming on by default; harmless without a host */
+    sdr5_control_start();    /* host->device control reader task (Phase 2) */
     for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
     ESP_LOGI(TAG, "heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -1130,12 +1191,15 @@ void sdr5_app_run(void) {
 
     encoder_t e;
     int64_t last = esp_timer_get_time();
+    int stream_tick = 0;
     for (;;) {
         encoder_poll(&e);
         if (app->menu_open)
             handle_menu(&e);
         else
             handle_encoder(&e);
+        sdr5_cmd_t hcmd;
+        while (sdr5_control_take(&hcmd)) sdr5_control_ack(hcmd.id, (uint8_t)apply_host_cmd(&hcmd));
         retune_if_due(e.net != 0);
         bool wf_new = false;
         if (!app->paused) {
@@ -1147,7 +1211,10 @@ void sdr5_app_run(void) {
                 spectrum_from_samples(s, SAMPLES);
                 update_scale();
                 wf_new = update_traces();
-                sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
+                /* Throttle the USB stream to ~5 fps: fewer TX bytes leave bigger
+                   RX windows so the host->device control reader can deliver. */
+                if ((++stream_tick % 3) == 0)
+                    sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
             } else {
                 app->capture_errors++;
                 ESP_LOGW(TAG, "capture failed: %d", (int)st);
