@@ -173,8 +173,11 @@ class SdrLink:
                 got = 0
                 cb = getattr(self, "_on_frame", None)
                 deadline = _t.time() + max(2.0, 0.12 * n_frames + 1.5)
-                while _t.time() < deadline and got < n_frames:
-                    d = ser.read(8192)
+                while _t.time() < deadline and got < n_frames and self.connected:
+                    try:
+                        d = ser.read(8192)
+                    except Exception:
+                        break  # port closed (e.g. app shutdown)
                     if d:
                         buf += d
                     while got < n_frames:

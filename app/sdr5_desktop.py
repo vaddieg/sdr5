@@ -40,7 +40,7 @@ class MainWindow(QMainWindow):
 
         self._freqs = np.array([])
         self._spec = np.array([])
-        self._wf = np.zeros((1, 320), dtype=np.uint8)
+        self._wf = np.zeros((120, 320), dtype=np.uint8)  # waterfall, newest on top
         self._center = 400.0
         self._span = SPAN_TABLE[0]
         self._want = 0
