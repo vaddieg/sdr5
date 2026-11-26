@@ -136,6 +136,26 @@ pip install pyserial
 python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
 ```
 
+### Desktop app (Phase 2)
+
+`app/` — Python + PySide6 + pyqtgraph. Reads the USB spectrum stream and
+renders a live spectrum + waterfall, a peak list, and plain-language
+interpretation (which band you're in, Wi‑Fi channel occupancy, cellular / GPS /
+LoRa presence, and a spectral "reading" of the signal shape).
+
+```bash
+pip install -r app/requirements.txt
+python app/sdr5_desktop.py /dev/cu.usbmodemXXX
+```
+
+Controls in the app (center / span / gain / run) send `S5C1` command frames and
+read the `S5A1` ack. Note: this C5's USB‑Serial‑JTAG is only reliably
+full‑duplex in clean windows, so host→device commands are sent with retries; if
+a command doesn't take, tune with the encoder — the host always reads the
+device's spectrum reliably. The device streams **power spectrum only** (dBFS),
+so the app characterises what's present and how strong — it cannot decode
+SSIDs, cell IDs, modulation, or throughput.
+
 ## Layout
 
 ```

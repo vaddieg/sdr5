@@ -1,0 +1,147 @@
+"""Spectral interpretation for non-experts: band database, Wi-Fi channel
+occupancy, cellular coverage, and light signal-type heuristics.
+
+Everything works on the power spectrum (dBFS) — no IQ — so this is
+"what's present and how strong", not decoding.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Band:
+    name: str
+    low_mhz: float
+    high_mhz: float
+    kind: str        # "cellular" | "wifi" | "lora" | "gps" | "other"
+    note: str = ""
+
+
+# Practical band table for 400 MHz .. 6 GHz (the device's RX range).
+BANDS: list[Band] = [
+    Band("850 MHz (B5/B20 cellular)", 824, 894, "cellular"),
+    Band("900 MHz (B8 cellular / GSM)", 880, 960, "cellular"),
+    Band("AWS-1 (B4 cellular)", 1710, 1755, "cellular"),
+    Band("1800/1900 MHz (B3/B2 cellular)", 1850, 1910, "cellular"),
+    Band("AWS-3 (B1 cellular)", 1930, 1990, "cellular"),
+    Band("2300 MHz (B40 4G LTE)", 2300, 2400, "cellular"),
+    Band("2500/2600 MHz (B7/B28 4G)", 2496, 2690, "cellular"),
+    Band("3500/3700 MHz (n78 5G)", 3300, 3800, "cellular"),
+    Band("3900 MHz (n79 5G)", 3800, 4200, "cellular"),
+    Band("4700 MHz (n258 5G mmWave-adjacent)", 4525, 4725, "cellular"),
+    Band("GPS L1", 1573.4, 1577.4, "gps", "satellite navigation"),
+    Band("LoRa 868 (EU)", 863, 870, "lora", "LPWAN"),
+    Band("LoRa 915 (US)", 902, 928, "lora", "LPWAN"),
+    Band("LoRa 433 (EU)", 433, 434, "lora", "LPWAN"),
+    Band("2.4 GHz ISM / Wi-Fi / BLE", 2400, 2483, "wifi"),
+    Band("5 GHz UNII-1 (Wi-Fi)", 5150, 5350, "wifi"),
+    Band("5 GHz UNII-2 (Wi-Fi)", 5470, 5730, "wifi"),
+    Band("5.8 GHz ISM (Wi-Fi/UNII-3)", 5725, 5850, "wifi"),
+    Band("6 GHz Wi-Fi (UNII-4/5/6)", 5925, 7125, "wifi", "Wi-Fi 6E/7"),
+]
+
+# 2.4 GHz Wi-Fi channels (1-14) center frequencies (MHz).
+WIFI_24 = {
+    1: 2412, 2: 2417, 3: 2422, 4: 2427, 5: 2432, 6: 2437, 7: 2442,
+    8: 2447, 9: 2452, 10: 2457, 11: 2462, 12: 2467, 13: 2472, 14: 2484,
+}
+# 5 GHz UNII channels (20 MHz wide), representative subset.
+WIFI_5 = {
+    36: 5170, 40: 5190, 44: 5210, 48: 5230,
+    52: 5250, 56: 5270, 60: 5290, 64: 5310,
+    100: 5510, 104: 5530, 108: 5550, 112: 5570,
+    116: 5590, 120: 5610, 124: 5630, 128: 5650,
+    132: 5670, 136: 5690,
+    149: 5745, 153: 5765, 157: 5785, 161: 5805, 165: 5825,
+}
+
+
+def bands_in_range(low_mhz: float, high_mhz: float) -> list[Band]:
+    return [b for b in BANDS if b.high_mhz > low_mhz and b.low_mhz < high_mhz]
+
+
+def _avg_power(spec, center_mhz, half_width_mhz, freqs_mhz):
+    """Mean of the dBFS spectrum within +/- half_width of center (dB relative
+    to the top of the frame)."""
+    lo = center_mhz - half_width_mhz
+    hi = center_mhz + half_width_mhz
+    mask = (freqs_mhz >= lo) & (freqs_mhz <= hi)
+    if not mask.any():
+        return None
+    v = spec[mask]
+    return float(v.max())  # use peak, more representative of a signal's presence
+
+
+def wifi_analysis(freqs_mhz, spec, center_mhz, span_mhz):
+    """If the view covers 2.4 or 5 GHz, return per-channel occupancy."""
+    low = center_mhz - span_mhz / 2
+    high = center_mhz + span_mhz / 2
+    out = []
+    if high >= 2400 and low <= 2483:
+        for ch, f in WIFI_24.items():
+            p = _avg_power(spec, f, 2.0, freqs_mhz)
+            if p is not None:
+                out.append((2.4, ch, f, p))
+    if high >= 5150 and low <= 5850:
+        for ch, f in WIFI_5.items():
+            p = _avg_power(spec, f, 2.0, freqs_mhz)
+            if p is not None:
+                out.append((5.0, ch, f, p))
+    return out
+
+
+def cellular_analysis(freqs_mhz, spec, center_mhz, span_mhz):
+    """Bands in view that are cellular, with their peak level."""
+    low = center_mhz - span_mhz / 2
+    high = center_mhz + span_mhz / 2
+    out = []
+    for b in BANDS:
+        if b.kind not in ("cellular", "gps", "lora"):
+            continue
+        if b.high_mhz <= low or b.low_mhz >= high:
+            continue
+        mid = (b.low_mhz + b.high_mhz) / 2
+        p = _avg_power(spec, mid, max(2.0, (b.high_mhz - b.low_mhz) / 2), freqs_mhz)
+        if p is not None:
+            out.append((b.name, b.kind, p))
+    return out
+
+
+def signal_heuristics(freqs_mhz, spec, center_mhz, span_mhz):
+    """Light heuristics about what kind of signal dominates the view.
+
+    Returns a short human-readable list of observations. Purely spectral
+    (no decoding): it characterises shape, not identity.
+    """
+    obs = []
+    top = float(spec.max())
+    floor = float(spec.min())
+    span_db = top - floor
+
+    # Find the strongest contiguous "block" above (floor + 10 dB).
+    thresh = floor + 10.0
+    above = spec >= thresh
+    # width of the widest above-threshold run
+    best = run = 0
+    for a in above:
+        run = run + 1 if a else 0
+        best = max(best, run)
+    width_mhz = best * span_mhz / len(spec) if spec.size else 0
+
+    if span_db < 8:
+        obs.append("Flat-ish across the view — looks like broadband noise "
+                   "(no single dominant signal).")
+    elif width_mhz < max(0.2, span_mhz * 0.02):
+        obs.append("Very narrow, strong line — a continuous-wave / narrowband "
+                   "transmitter (beacon, oscillator, or a strong single carrier).")
+    elif width_mhz < max(1.0, span_mhz * 0.10):
+        obs.append("Moderate-width bursty block — consistent with an OFDM "
+                   "data signal (Wi-Fi / LTE / 5G).")
+    else:
+        obs.append("Wide spread energy — could be an OFDM signal, a wideband "
+                   "radar, or overlapping transmitters.")
+
+    if top > -6:
+        obs.append("A very strong signal is present (near full-scale).")
+    return obs
