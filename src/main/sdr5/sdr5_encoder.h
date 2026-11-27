@@ -3,8 +3,9 @@
 #include <stdint.h>
 
 /* One poll of the EC11: quadrature steps since the last poll, plus the push
- * button state. `net` is +n for clockwise detents, -n for counter-clockwise
- * (single detents normally). */
+ * button state. `net` is signed detents (single detents normally); the sign is
+ * inverted from the raw hardware convention so clockwise turns increase the
+ * selection / tune upward. */
 typedef struct {
     int net;          /* signed detents since last poll (0 if none) */
     bool pressed;     /* button went down since last poll */

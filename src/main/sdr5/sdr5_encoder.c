@@ -50,7 +50,7 @@ static void encoder_task(void *arg) {
         bool a = (read_ab() & 2) != 0;
         if (a && !prev_a) {
             bool b = (read_ab() & 1) != 0;
-            int step = b ? +1 : -1; /* B high at A rising = clockwise */
+            int step = b ? -1 : +1; /* inverted: B high at A rising = -1 */
             taskENTER_CRITICAL(&enc_lock);
             net_acc += step;
             taskEXIT_CRITICAL(&enc_lock);
