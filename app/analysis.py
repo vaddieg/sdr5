@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class Band:
@@ -59,6 +61,62 @@ WIFI_5 = {
 
 def bands_in_range(low_mhz: float, high_mhz: float) -> list[Band]:
     return [b for b in BANDS if b.high_mhz > low_mhz and b.low_mhz < high_mhz]
+
+
+def nearest_band_name(f_mhz: float, margin_mhz: float = 30.0) -> str:
+    """Band name containing f, else the closest band within margin, else ''."""
+    for b in BANDS:
+        if b.low_mhz <= f_mhz <= b.high_mhz:
+            return b.name
+    best, bestd = None, float("inf")
+    for b in BANDS:
+        d = min(abs(f_mhz - b.low_mhz), abs(f_mhz - b.high_mhz))
+        if d < bestd:
+            bestd, best = d, b
+    if best is not None and bestd <= margin_mhz:
+        return best.name
+    return ""
+
+
+def band_summary(freqs, peak) -> dict | None:
+    """Summarise a full-band max-hold map: occupancy + strongest regions.
+
+    Returns None if nothing has been captured yet. Otherwise a dict with
+    occupancy (%), peak/floor dBFS, and a list of (freq_mhz, level_db, band).
+    """
+    peak = np.asarray(peak)
+    freqs = np.asarray(freqs)
+    valid = peak > -900
+    if not valid.any():
+        return None
+    floor = int(peak[valid].min())
+    top = int(peak[valid].max())
+    thresh = floor + 15.0
+    above = (peak >= thresh) & valid
+    occ = float(above.sum() / max(1, valid.sum()) * 100.0)
+    # local maxima among above-threshold points
+    peaks = []
+    i = 0
+    n = len(peak)
+    while i < n:
+        if above[i]:
+            j = i
+            while j + 1 < n and above[j + 1]:
+                j += 1
+            k = i + int(np.argmax(peak[i:j + 1]))
+            peaks.append((int(peak[k]), float(freqs[k])))
+            i = j + 1
+        else:
+            i += 1
+    peaks.sort(key=lambda x: x[0], reverse=True)
+    regions = []
+    for lvl, f in peaks:
+        if len(regions) >= 12:
+            break
+        if all(abs(f - r[0]) > 25 for r in regions):
+            regions.append((f, lvl, nearest_band_name(f)))
+    regions.sort(key=lambda r: r[1], reverse=True)
+    return {"occupancy": occ, "peak_db": top, "floor_db": floor, "regions": regions}
 
 
 def _avg_power(spec, center_mhz, half_width_mhz, freqs_mhz):

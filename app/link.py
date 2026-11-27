@@ -141,70 +141,79 @@ class SdrLink:
         return self._send_command(CMD_SET_RUN, bytes([1 if run else 0]))
 
     # ---- capture ----
-    def acquire(self, n_frames: int, mhz: int, span_index: int, gain) -> bool:
+    def acquire_burst(self, n_frames: int, mhz: int, span_index: int, gain,
+                      timeout: float | None = None) -> list:
         """Capture n_frames spectrum frames at the given centre/span/gain.
-        gain = int 0..80 or 'AGC'. Non-blocking: runs a worker thread that
-        sends the ACQUIRE, reads until N valid frames (or timeout), and emits
-        each via the on_frame callback. Returns False if already busy."""
+        Synchronous: blocks until N valid frames arrive (or a timeout). Returns
+        a list of (freq_mhz, span_mhz, spec_i16). gain = int 0..80 or 'AGC'."""
         import time as _t
-        if self._busy or not self._ser:
-            return False
-        self._busy = True
+        if not self._ser:
+            return []
         g = 255 if gain == "AGC" else int(gain)
         arg = (int(n_frames) & 0xFFFF).to_bytes(2, "little") \
               + (int(mhz) & 0xFFFFFFFF).to_bytes(4, "little") \
               + bytes([span_index & 0xFF, g & 0xFF])
+        ser = self._ser
+        # Send the ACQUIRE a few times (device RX is delivered in clean windows);
+        # the ack and the frames all land in one shared buffer we drain below.
+        for _ in range(4):
+            try:
+                ser.write(_command(CMD_ACQUIRE, arg))
+                ser.flush()
+            except Exception:
+                return []
+            _t.sleep(0.06)
+        buf = bytearray()
+        out = []
+        deadline = _t.time() + (timeout or max(2.0, 0.12 * n_frames + 1.5))
+        while _t.time() < deadline and len(out) < n_frames and self.connected:
+            try:
+                d = ser.read(8192)
+            except Exception:
+                break
+            if d:
+                buf += d
+            while len(out) < n_frames:
+                i = buf.find(b"S5D1")
+                ai = buf.find(b"S5A1")
+                if ai != -1 and (i == -1 or ai < i):
+                    del buf[:ai + 9]          # drop an ack
+                    continue
+                if i < 0:
+                    break
+                if i > 0:
+                    del buf[:i]
+                res = _valid_frame(buf, 0)
+                if res is None:
+                    if len(buf) > 64000:       # guard against runaway garbage
+                        del buf[:]
+                    break
+                out.append(res)
+                del buf[:14 + 2 * len(res[2]) + 4]
+            if not d:
+                _t.sleep(0.01)
+        return out
+
+    def acquire(self, n_frames: int, mhz: int, span_index: int, gain,
+                on_frame=None, on_done=None) -> bool:
+        """Non-blocking wrapper for the GUI: runs acquire_burst in a worker
+        thread, emitting each frame via on_frame and calling on_done(count)."""
+        import time as _t
+        if self._busy or not self._ser:
+            return False
+        self._busy = True
 
         def worker():
-            ser = self._ser
             try:
-                # Send the ACQUIRE a few times (device RX is delivered in clean
-                # windows); the ack and the frames all land in one shared buffer.
-                for _ in range(4):
-                    try:
-                        ser.write(_command(CMD_ACQUIRE, arg))
-                        ser.flush()
-                    except Exception:
-                        return
-                    _t.sleep(0.06)
-                # Now drain the port, pulling out every valid S5D1 frame (and
-                # skipping any stray S5A1 acks) until we have N or time out.
-                buf = bytearray()
-                got = 0
-                cb = getattr(self, "_on_frame", None)
-                deadline = _t.time() + max(2.0, 0.12 * n_frames + 1.5)
-                while _t.time() < deadline and got < n_frames and self.connected:
-                    try:
-                        d = ser.read(8192)
-                    except Exception:
-                        break  # port closed (e.g. app shutdown)
-                    if d:
-                        buf += d
-                    while got < n_frames:
-                        i = buf.find(b"S5D1")
-                        ai = buf.find(b"S5A1")
-                        if ai != -1 and (i == -1 or ai < i):
-                            del buf[:ai + 9]      # drop an ack
-                            continue
-                        if i < 0:
-                            break
-                        if i > 0:
-                            del buf[:i]
-                        res = _valid_frame(buf, 0)
-                        if res is None:
-                            if len(buf) > 64000:  # guard against runaway garbage
-                                del buf[:]
-                            break
-                        freq, span, spec = res
-                        del buf[:14 + 2 * len(spec) + 4]
-                        got += 1
-                        if cb:
-                            try:
-                                cb(freq, span, spec)
-                            except Exception:
-                                pass
-                    if not d:
-                        _t.sleep(0.01)
+                frames = self.acquire_burst(n_frames, mhz, span_index, gain)
+                for f in frames:
+                    if on_frame:
+                        try:
+                            on_frame(*f)
+                        except Exception:
+                            pass
+                if on_done:
+                    on_done(len(frames))
             finally:
                 self._busy = False
 
