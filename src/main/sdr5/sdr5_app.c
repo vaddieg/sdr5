@@ -508,10 +508,15 @@ static void update_scale(void) {
     memcpy(sorted, app->col_db, sizeof(sorted));
     qsort(sorted, W, sizeof(float), cmp_float);
     float floor_now = sorted[W / 4];
-    if (app->floor_db < -500.0f)
+    if (app->floor_db < -500.0f) {
         app->floor_db = floor_now;
-    else
-        app->floor_db += 0.08f * (floor_now - app->floor_db);
+    } else if (fabsf(floor_now - app->floor_db) > 0.5f) {
+        /* Chase the floor only past a small deadband: otherwise the smoothed
+         * estimate nudges the scale a fraction of a pixel every frame and the
+         * dB labels/gridlines snap 1 px at random. A real change (>0.5 dB) is
+         * still tracked, just smoothly. */
+        app->floor_db += 0.10f * (floor_now - app->floor_db);
+    }
     app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
     app->top_db = app->bottom_db + RANGE_DB;
     memset(app->grid_row, 0, sizeof(app->grid_row));
