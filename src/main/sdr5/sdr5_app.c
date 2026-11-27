@@ -21,6 +21,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_sleep.h"
+#include "driver/rtc_io.h"
 #include "esp_private/esp_clk.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -168,6 +170,7 @@ typedef enum {
     ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
+    ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
     ITEM_COUNT
 } menu_item_t;
 
@@ -724,6 +727,9 @@ static void menu_text(void) {
             case ITEM_USB:
                 snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
                 break;
+            case ITEM_SLEEP:
+                snprintf(item, sizeof(item), "POWER OFF");
+                break;
             }
             bool sel = i == app->menu_sel;
             text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
@@ -1042,6 +1048,30 @@ static void show_usb_screen(void) {
     lcd_draw_rows(0, H, splash_row, NULL);
 }
 
+/* Show a static "sleeping" screen, then drop into deep sleep. The push
+ * button (GPIO0, an RTC GPIO) is the wake source: a press grounds the pin
+ * (low) and wakes the chip, which reboots from scratch (no state is kept).
+ * The menu action fires on key-up, so the button is already released (high)
+ * by the time we sleep and won't immediately re-trigger the low-level wake. */
+static void power_off(void) {
+    app->ntext = 0;
+    text_add(16, 12, 3, c_accent, "POWER OFF");
+    text_add(16, 50, 1, c_text, "ENTERING DEEP SLEEP");
+    text_add(16, 66, 1, c_dim, "PRESS BUTTON TO WAKE UP");
+    lcd_draw_rows(0, H, splash_row, NULL);
+
+    /* Give the frame a moment to hit the panel and the button debounce to
+     * settle, so we never sleep with the pin still held low. */
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    /* Configure the button pad as an RTC GPIO with a pull-up (released =
+     * high) and wake on the low level (pressed). The C5 uses the ext1 pin-
+     * mask wake source (no ext0). */
+    rtc_gpio_pullup_en((gpio_num_t)SDR5_ENC_SW);
+    esp_sleep_enable_ext1_wakeup(1ULL << SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_deep_sleep_start(); /* does not return */
+}
+
 /* Host-driven capture: retune to the requested params, show a static screen,
  * then capture exactly n spectrum frames and stream each as an S5D1 record.
  * No live DSP/render during the loop (static picture, minimal CPU). */
@@ -1266,6 +1296,9 @@ static void handle_menu(encoder_t *e) {
             case ITEM_USB:
                 set_usb_mode(!app->usb_mode);
                 app->menu_open = false;
+                break;
+            case ITEM_SLEEP:
+                power_off();
                 break;
             default:
                 break;

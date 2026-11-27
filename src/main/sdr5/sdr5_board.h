@@ -6,9 +6,10 @@
  *   D0=GPIO1  D1=GPIO0  D2=GPIO25  D3=GPIO7  D4=GPIO23
  *   D5=GPIO24 D6=GPIO11 D7=GPIO12  D8=GPIO8  D9=GPIO9  D10=GPIO10
  *
- * D1 (GPIO0) is a boot-strap pin and is left unused. D6/D7 are the UART0
- * pins; the app streams over native USB instead, so they are free for the
- * encoder.
+ * D6/D7 are the UART0 pins; the app streams over native USB instead, so
+ * they are free. D1 (GPIO0) is a C5 RTC GPIO (one of the only pins that can
+ * wake from deep sleep) and is not a boot-strap on this board (boot = GPIO28),
+ * so the push button lives there to power the unit back on.
  */
 
 /* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
@@ -16,7 +17,7 @@
 /* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 #define SDR5_ENC_A       11 /* D6  */
 #define SDR5_ENC_B       12 /* D7  */
-#define SDR5_ENC_SW      25 /* D2  */
+#define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
 /* Display SPI (write-only). */
 #define SDR5_SPI_SCK     23 /* D4  */
 #define SDR5_SPI_MOSI    7  /* D3  */
