@@ -791,6 +791,13 @@ static void build_text(void) {
         if (x - w / 2 < 0 || x + w / 2 >= W) continue;
         text_add(x - w / 2, AXIS_Y + 3, 1, c_dim, b);
     }
+    /* dB level markers on the left edge, at each 10 dB gridline */
+    for (float db = ceilf(app->bottom_db / 10.0f) * 10.0f; db < app->top_db; db += 10.0f) {
+        int r = SPEC_H - 1 - (int)((db - app->bottom_db) / RANGE_DB * SPEC_H);
+        if (r < 4 || r >= SPEC_H - 1) continue;
+        snprintf(b, sizeof(b), "%d", (int)lroundf(db));
+        text_add(1, SPEC_Y + r - 4, 1, c_dim, b);
+    }
     if (app->capture_errors) {
         snprintf(b, sizeof(b), "CAPTURE ERR %u", app->capture_errors);
         text_add(4, SPEC_Y + 12, 1, c_warn, b);
