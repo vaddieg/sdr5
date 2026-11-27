@@ -158,10 +158,14 @@ python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
 
 ### Desktop app (Phase 2)
 
-`app/` — Python + PySide6 + pyqtgraph. Reads the USB spectrum stream and
-renders a live spectrum + waterfall, a peak list, and plain-language
-interpretation (which band you're in, Wi‑Fi channel occupancy, cellular / GPS /
-LoRa presence, and a spectral "reading" of the signal shape).
+`app/` — Python + PySide6 + pyqtgraph. The device is a live narrow‑span
+scanner; the app does what the device's CPU and memory can't:
+
+- **Whole‑band survey** — step across the band (default 400 MHz–6 GHz), max‑hold
+  every bin into one frequency grid, and show a **band‑occupancy map**:
+  where the air is busy, how strong, and which service is likely (Wi‑Fi /
+  cellular / GPS / LoRa). Range presets, step size, and frames‑per‑step are
+  adjustable; a focused single‑span capture is available as a secondary view.
 
 ```bash
 pip install -r app/requirements.txt
