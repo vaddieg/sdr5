@@ -328,6 +328,15 @@ static int freq_to_x(float mhz) {
     return x < 0 || x >= W ? -1 : (int)x;
 }
 
+/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2/2ext/3). */
+static const int WIFI5_MHZ[] = {
+    5170, 5190, 5210, 5230, 5250, 5270, 5290, 5310,   /* 36-64 */
+    5490, 5510, 5530, 5550, 5570, 5590, 5610, 5630,   /* 100-124 */
+    5650, 5670,                                        /* 132-136 */
+    5745, 5765, 5785, 5805, 5825                       /* 149-165 */
+};
+#define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
+
 static void build_markers(void) {
     memset(app->marker, 0, sizeof(app->marker));
     memset(app->tick, 0, sizeof(app->tick));
@@ -336,6 +345,13 @@ static void build_markers(void) {
         for (int ch = 1; ch <= 13; ch++) {
             int x = freq_to_x(2407.0f + 5.0f * ch);
             if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
+        }
+    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
+        /* 5 GHz Wi-Fi channel marks (band starts ch 36/100/149 = major). */
+        for (int i = 0; i < WIFI5_COUNT; i++) {
+            int f = WIFI5_MHZ[i];
+            int x = freq_to_x((float)f);
+            if (x >= 0) app->marker[x] = (f == 5170 || f == 5490 || f == 5745) ? 2 : 1;
         }
     }
     app->marker[W / 2] = 3;
@@ -753,6 +769,15 @@ static void build_text(void) {
             if (x < 0) continue;
             snprintf(b, sizeof(b), "%d", major[i]);
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
+        }
+    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
+        /* 5 GHz band starts: ch 36 (5170), 100 (5490), 149 (5745). */
+        static const int f[] = {5170, 5490, 5745};
+        static const char *n[] = {"36", "100", "149"};
+        for (int i = 0; i < 3; i++) {
+            int x = freq_to_x((float)f[i]);
+            if (x < 0) continue;
+            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
         }
     }
     /* Frequency labels */
