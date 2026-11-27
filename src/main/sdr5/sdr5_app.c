@@ -200,6 +200,7 @@ typedef struct {
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
+    int64_t menu_last_activity;  /* now_ms() of the last menu interaction */
     bool menu_user;              /* user-preset slot overlay (recall or save) */
     bool user_save;              /* user overlay in save mode (else recall) */
     user_preset_t up[USER_SLOTS];
@@ -1102,6 +1103,8 @@ static void menu_move(int delta) {
     if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
 }
 
+static void menu_stamp(void) { app->menu_last_activity = now_ms(); }
+
 static void menu_open_as(bool presets) {
     app->menu_open = true;
     app->redraw_full = true;
@@ -1111,6 +1114,7 @@ static void menu_open_as(bool presets) {
     app->menu_sel = presets ? app->preset_idx : ITEM_PRESETS;
     app->menu_top = 0;
     menu_move(0);
+    menu_stamp();
 }
 
 static void user_open(bool save) {
@@ -1122,9 +1126,11 @@ static void user_open(bool save) {
     app->menu_sel = 0;
     app->menu_top = 0;
     menu_move(0);
+    menu_stamp();
 }
 
 static void handle_menu(encoder_t *e) {
+    if (e->net || e->released) menu_stamp(); /* any interaction resets the idle timer */
     if (e->net > 0) menu_move(e->net > 2 ? 1 : e->net);
     if (e->net < 0) menu_move(e->net < -2 ? -1 : e->net);
     /* Act only on key-up. Long press = close/go back; short press = click. */
@@ -1284,12 +1290,24 @@ void sdr5_app_run(void) {
     int64_t last = esp_timer_get_time();
     for (;;) {
         encoder_poll(&e);
+
+        /* Auto-close the menu after 10 s without any interaction. */
+        if (app->menu_open && app->menu_last_activity
+                && now_ms() - app->menu_last_activity > 10000) {
+            app->menu_open = false;
+            app->redraw_full = true;
+        }
+
         if (app->menu_open)
             handle_menu(&e);
         else if (!app->usb_mode)
             handle_encoder(&e);
-        else if (e.released && e.held_ms < HOLD_LONG_MS)
-            menu_open_as(false); /* USB mode: button opens the menu (to exit) */
+        else if (e.released) {
+            if (e.held_ms >= HOLD_LONG_MS)
+                menu_open_as(false); /* long press: open the menu */
+            else
+                set_usb_mode(false);  /* short press: exit USB mode */
+        }
 
         sdr5_control_poll(); /* read the USB RX into the ring (no-op if nothing pending) */
         sdr5_cmd_t hcmd;
