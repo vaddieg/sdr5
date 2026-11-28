@@ -13,6 +13,11 @@
 
 /* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
 #define SDR5_BL          10 /* D10 */
+/* Battery sense: the cell is divided 2:1 (100k/100k) to GPIO6 (ADC1 ch5).
+ * That sense node is gated by a TPS22916 load switch whose EN is GPIO26:
+ * drive EN HIGH to connect the divider, then read GPIO6 = Vbatt / 2. */
+#define SDR5_BATT_SENSE    6  /* ADC1 ch5, sense voltage = Vbatt / 2 */
+#define SDR5_BATT_SENSE_EN 26 /* TPS22916 EN - drive HIGH to enable the sense path */
 /* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 #define SDR5_ENC_A       11 /* D6  */
 #define SDR5_ENC_B       12 /* D7  */

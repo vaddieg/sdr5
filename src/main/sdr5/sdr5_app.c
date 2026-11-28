@@ -31,6 +31,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "sdr5_battery.h"
 #include "sdr5_board.h"
 #include "sdr5_control.h"
 #include "sdr5_display.h"
@@ -229,6 +230,10 @@ typedef struct {
     float fps;
     uint32_t capture_us;
     unsigned capture_errors;
+    /* battery: sampled ~once a minute (sense path only enabled while reading) */
+    int batt_mv;          /* last cell voltage in mV (0 = unknown) */
+    int batt_pct;         /* 0..100, or -1 unknown */
+    int64_t batt_last_ms; /* now_ms() of last sample */
     char msg[40];
     int64_t msg_until_ms;
     text_t text[56];
@@ -260,6 +265,9 @@ static int text_width(const char *s, int scale) {
     return (int)strlen(s) * FONT_ADVANCE * scale - scale;
 }
 
+/* Status-bar battery icon (defined after the colour table). */
+static void draw_batt_icon_row(int y, uint16_t *row);
+
 static void text_render_row(int y, uint16_t *row) {
     for (int i = 0; i < app->ntext; i++) {
         const text_t *t = &app->text[i];
@@ -279,12 +287,13 @@ static void text_render_row(int y, uint16_t *row) {
             }
         }
     }
+    draw_batt_icon_row(y, row);
 }
 
 /* ---------- colours ---------- */
 
 static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim,
-    c_warn, c_accent, c_chan, c_menu, c_menu_sel;
+    c_warn, c_accent, c_chan, c_menu, c_menu_sel, c_batt_hi, c_batt_mid, c_batt_lo;
 
 static void colours_init(void) {
     c_bg = lcd_rgb(0, 0, 0);
@@ -303,6 +312,42 @@ static void colours_init(void) {
     c_chan = lcd_rgb(140, 140, 220);
     c_menu = lcd_rgb(12, 16, 26);
     c_menu_sel = lcd_rgb(30, 60, 110);
+    c_batt_hi = lcd_rgb(70, 205, 95);   /* >50 %  */
+    c_batt_mid = lcd_rgb(235, 205, 45); /* 20-50 % */
+    c_batt_lo = lcd_rgb(228, 72, 62);   /* <20 %   */
+}
+
+/* Battery icon in the status bar: a small cell with a fill proportional to
+ * state of charge, colour-coded by level. Drawn per row like the text. */
+#define BAT_X0 214
+#define BAT_Y0 3
+#define BAT_W  18
+#define BAT_H  6
+#define BAT_NUB 2
+static void draw_batt_icon_row(int y, uint16_t *row) {
+    int y0 = BAT_Y0, h = BAT_H, w = BAT_W, x0 = BAT_X0;
+    if (y < y0 || y >= y0 + h) return;
+    int ry = y - y0;
+    bool unknown = app->batt_pct < 0 && app->batt_mv <= 0;
+    uint16_t fill;
+    if (unknown) fill = c_dim;
+    else if (app->batt_pct < 20) fill = c_batt_lo;
+    else if (app->batt_pct < 50) fill = c_batt_mid;
+    else fill = c_batt_hi;
+    /* body outline */
+    if (ry == 0 || ry == h - 1) {
+        for (int x = x0; x < x0 + w && x < W; x++) row[x] = c_text;
+    } else {
+        if (x0 >= 0 && x0 < W) row[x0] = c_text;
+        if (x0 + w - 1 >= 0 && x0 + w - 1 < W) row[x0 + w - 1] = c_text;
+        /* terminal nub on the right */
+        for (int nx = x0 + w; nx < x0 + w + BAT_NUB && nx < W; nx++) row[nx] = c_text;
+        /* proportional fill inside */
+        int inner = w - 2;
+        int fw = (inner * (unknown ? 0 : app->batt_pct)) / 100;
+        for (int x = x0 + 1; x < x0 + 1 + fw; x++)
+            if (x >= 0 && x < W) row[x] = fill;
+    }
 }
 
 static void build_palette(void) {
@@ -765,6 +810,12 @@ static void build_text(void) {
     if (sdr_stream_enabled())
         text_add(216, 11, 1, c_chan, "STREAM");
 
+    /* Battery percentage next to the status-bar icon (icon is drawn per-row). */
+    if (app->batt_pct >= 0) {
+        snprintf(b, sizeof(b), "%d%%", app->batt_pct);
+        text_add(BAT_X0 + BAT_W + BAT_NUB + 2, BAT_Y0, 1, c_text, b);
+    }
+
     if (app->msg_until_ms > now_ms())
         text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
     snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
@@ -862,6 +913,7 @@ void sdr5_early_init(void) {
     lcd_backlight_init();
     lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
     lcd_init();
+    sdr5_battery_init(); /* bring up the ADC for the battery sense line (GPIO6) */
     static const char *help[] = {
         "TURN    TUNE 1 MHZ PER DETENT",
         "PRESS   MENU (SPAN, GAIN, 5 GHZ...)",
@@ -1351,6 +1403,10 @@ void sdr5_app_run(void) {
     build_markers();
     sdr_stream_enable(false); /* streaming is off by default; only ACQUIRE starts it */
     sdr5_control_start();    /* host->device control reader (poll) */
+    /* Initial battery sample so the status bar shows a value right away. */
+    app->batt_mv = sdr5_battery_mv();
+    app->batt_pct = sdr5_battery_percent_from_mv(app->batt_mv);
+    app->batt_last_ms = now_ms();
     for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
     ESP_LOGI(TAG, "heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -1360,6 +1416,16 @@ void sdr5_app_run(void) {
     int64_t last = esp_timer_get_time();
     for (;;) {
         encoder_poll(&e);
+
+        /* Battery: sample once a minute (the sense path is only enabled while
+         * reading). Refresh the status bar when the value changes. */
+        if (now_ms() - app->batt_last_ms >= 60000) {
+            app->batt_last_ms = now_ms();
+            int mv = sdr5_battery_mv();
+            app->batt_mv = mv;
+            app->batt_pct = sdr5_battery_percent_from_mv(mv);
+            app->redraw_full = true;
+        }
 
         /* Auto-close the menu after 10 s without any interaction. */
         if (app->menu_open && app->menu_last_activity
