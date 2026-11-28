@@ -62,7 +62,9 @@ static const char *TAG = "sdr5";
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
 #define HOLD_LONG_MS   800  /* press this long = "long press" */
-#define GUARD_MARGIN_DB 8.0f  /* a bin must sit this far above its own baseline */
+#define GUARD_MARGIN_DB 4.0f  /* a bin must sit this far above its own baseline */
+#define GUARD_MIN_RUN   4     /* ...across this many consecutive bins (width). A
+                                real signal is wide; a single-bin spur is not. */
 #define GUARD_STEADY    8     /* ...for this many consecutive frames (steady) */
 #define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 
@@ -1561,13 +1563,19 @@ void sdr5_app_run(void) {
                         if (++app->guard_base_n == GUARD_BASE_FRAMES)
                             for (int x = 0; x < W; x++) app->guard_base[x] /= GUARD_BASE_FRAMES;
                     } else {
-                        /* Detect: any bin that rises above ITS OWN baseline. */
-                        float excess = app->col_db[0] - app->guard_base[0];
-                        for (int x = 1; x < W; x++) {
-                            float e = app->col_db[x] - app->guard_base[x];
-                            if (e > excess) excess = e;
+                        /* Detect: a run of consecutive bins that rise above
+                         * their baseline. A real signal is wide (many bins);
+                         * a single-bin spur/noise spike is not, so the width
+                         * requirement lets us use a low level threshold. */
+                        int run = 0, best = 0;
+                        for (int x = 0; x < W; x++) {
+                            if (app->col_db[x] - app->guard_base[x] > GUARD_MARGIN_DB) {
+                                if (++run > best) best = run;
+                            } else {
+                                run = 0;
+                            }
                         }
-                        if (excess > GUARD_MARGIN_DB) {
+                        if (best >= GUARD_MIN_RUN) {
                             if (++app->guard_steady >= GUARD_STEADY) app->guard_detected = true;
                         } else {
                             app->guard_steady = 0;
