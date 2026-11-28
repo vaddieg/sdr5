@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..1b51913
+index 0000000..1c66eb9
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1628 @@
+@@ -0,0 +1,1622 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1416,6 +1416,7 @@ index 0000000..1b51913
 +    app->guard_steady = 0;
 +    app->guard_base_n = 0; /* baseline is accumulated over the first frames */
 +    memset(app->guard_base, 0, sizeof(app->guard_base));
++    app->menu_open = false;  /* guard mode has no menu */
 +    app->redraw_full = true;
 +}
 +
@@ -1448,7 +1449,7 @@ index 0000000..1b51913
 +        else
 +            text_add(16, 126, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
 +        text_add(16, 142, 1, c_dim, "ABOVE THE LOCAL BASELINE");
-+        text_add(16, 168, 1, c_dim, "SHORT PRESS EXIT  LONG MENU");
++        text_add(16, 168, 1, c_dim, "PRESS BUTTON TO EXIT");
 +    }
 +}
 +
@@ -1788,12 +1789,8 @@ index 0000000..1b51913
 +        if (app->menu_open)
 +            handle_menu(&e);
 +        else if (app->guard_mode) {
-+            if (e.released) {
-+                if (e.held_ms >= HOLD_LONG_MS)
-+                    menu_open_as(false);   /* long press: open the menu to adjust */
-+                else
-+                    set_guard_mode(false); /* short press: exit guard */
-+            }
++            if (e.released)
++                set_guard_mode(false);    /* short press: exit guard */
 +        } else if (!app->usb_mode)
 +            handle_encoder(&e);
 +        else if (e.released) {
@@ -1826,7 +1823,7 @@ index 0000000..1b51913
 +        /* Guard mode: keep capturing to detect a steady signal, but show only
 +         * the status (spectrum + waterfall are off). */
 +        if (app->guard_mode) {
-+            if (!app->menu_open && !app->guard_detected) {
++            if (!app->guard_detected) {
 +                const uint32_t *s = NULL;
 +                uint32_t us = 0;
 +                if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
@@ -1854,10 +1851,7 @@ index 0000000..1b51913
 +                    }
 +                }
 +            }
-+            if (app->menu_open)
-+                build_text();       /* status bar + menu list, over a blank field */
-+            else
-+                guard_screen_text();
++            guard_screen_text();
 +            lcd_draw_rows(0, H, splash_row, NULL);
 +            vTaskDelay(pdMS_TO_TICKS(2));
 +            continue;

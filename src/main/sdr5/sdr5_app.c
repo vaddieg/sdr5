@@ -1140,6 +1140,7 @@ static void set_guard_mode(bool on) {
     app->guard_steady = 0;
     app->guard_base_n = 0; /* baseline is accumulated over the first frames */
     memset(app->guard_base, 0, sizeof(app->guard_base));
+    app->menu_open = false;  /* guard mode has no menu */
     app->redraw_full = true;
 }
 
@@ -1172,7 +1173,7 @@ static void guard_screen_text(void) {
         else
             text_add(16, 126, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
         text_add(16, 142, 1, c_dim, "ABOVE THE LOCAL BASELINE");
-        text_add(16, 168, 1, c_dim, "SHORT PRESS EXIT  LONG MENU");
+        text_add(16, 168, 1, c_dim, "PRESS BUTTON TO EXIT");
     }
 }
 
@@ -1512,12 +1513,8 @@ void sdr5_app_run(void) {
         if (app->menu_open)
             handle_menu(&e);
         else if (app->guard_mode) {
-            if (e.released) {
-                if (e.held_ms >= HOLD_LONG_MS)
-                    menu_open_as(false);   /* long press: open the menu to adjust */
-                else
-                    set_guard_mode(false); /* short press: exit guard */
-            }
+            if (e.released)
+                set_guard_mode(false);    /* short press: exit guard */
         } else if (!app->usb_mode)
             handle_encoder(&e);
         else if (e.released) {
@@ -1550,7 +1547,7 @@ void sdr5_app_run(void) {
         /* Guard mode: keep capturing to detect a steady signal, but show only
          * the status (spectrum + waterfall are off). */
         if (app->guard_mode) {
-            if (!app->menu_open && !app->guard_detected) {
+            if (!app->guard_detected) {
                 const uint32_t *s = NULL;
                 uint32_t us = 0;
                 if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
@@ -1578,10 +1575,7 @@ void sdr5_app_run(void) {
                     }
                 }
             }
-            if (app->menu_open)
-                build_text();       /* status bar + menu list, over a blank field */
-            else
-                guard_screen_text();
+            guard_screen_text();
             lcd_draw_rows(0, H, splash_row, NULL);
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
