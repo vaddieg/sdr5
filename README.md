@@ -53,21 +53,45 @@ The encoder A/B/SW lines rely on internal pull-ups in the firmware (the 10 kΩ
 resistors are a safety net for open-drain encoders). USB-C is the C5's native
 USB (Serial/JTAG): flashing **and** the data stream both go over it.
 
-## Source of truth
+## Project structure
 
-- `src/main/sdr5/` — the sdr5 front end (display, encoder, font, stream, app).
-- `patches/sdr5-c5.patch` — the generated integration diff: the files above **plus**
-  the small `CMakeLists.txt` / `receiver.c` changes that wire them into esp-sdr.
-- `build.sh` — applies the patch to a fresh, pinned esp-sdr clone and builds.
+Three layers, from *what you edit* to *what gets built*.
 
-`src/` is authoritative; the patch is a generated artifact. To regenerate the
-patch after editing `src/` (or the receiver/CMake integration), sync the tree
-and re-diff against the pinned esp-sdr:
+| Path | What it is | In our repo? |
+| --- | --- | --- |
+| `src/main/sdr5/` | **Our code** — the screen front end: UI, FFT/DSP, encoder, display, battery, USB control, serial stream. **You edit here.** | tracked |
+| `patches/sdr5-c5.patch` | **The build recipe** — a self‑contained diff that turns stock upstream `esp-sdr` into the product: adds the `ESP_SDR_SDR5` build option, adds the `sdr5/` sources to the build, hooks the C5 `app_main` to run our UI, plus small RX/tuning tweaks. It also snapshots our code, so it builds on its own. | tracked |
+| `esp-sdr/` | **Upstream radio stack** — [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr): the DSP + RDL3671E/AD9361 receiver that does the actual SDR. Cloned at a pinned commit by `build.sh`. | gitignored |
+| `build.sh` | **Glue** — clone esp‑sdr → apply patch → copy `src/main/sdr5/` in → build. | tracked |
+| `app/`, `tools/` | Phase‑2 desktop app (Python) + protocol test tools. | tracked |
+
+**How a build combines them:**
+
+```
+git clone <this repo>
+build.sh:
+  1. git clone ESPARGOS/esp-sdr  (pinned commit)        -> esp-sdr/
+  2. git apply patches/sdr5-c5.patch                     (wires our code in)
+  3. cp src/main/sdr5/*.c *.h -> esp-sdr/main/sdr5/     (your latest edits win)
+  4. idf.py build  -> esp-sdr/build/esp_sdr.bin
+```
+
+**Two sources of truth — keep them in sync:**
+
+- `src/main/sdr5/` is the source of truth for **editing** (our code lives here).
+- `patches/sdr5-c5.patch` is the source of truth for the **built product**: it is
+  self‑contained and, applied to a fresh pinned clone, reproduces the firmware
+  exactly (verified with a clean apply + a full build).
+
+Because step 3 overwrites the patch's copy of the `sdr5/` files, the *effective*
+`src/main/sdr5/` code is whatever is in `src/`. After editing `src/` (or the
+CMake/receiver wiring), **regenerate the patch** so it stays a faithful,
+self‑contained snapshot:
 
 ```sh
-cp src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/
+./build.sh   # (or: cp src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/)
 cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch
-# verify it still applies cleanly to a fresh clone at the pinned commit:
+# sanity: it must still apply cleanly to a fresh pinned clone
 rm -rf /tmp/es && git clone -q https://github.com/ESPARGOS/esp-sdr /tmp/es \
   && git -C /tmp/es checkout -q 3ab3b65bb62f2d9427ee33c2c3b627427e729294 \
   && git -C /tmp/es apply --check ../patches/sdr5-c5.patch && echo "patch OK"
@@ -102,7 +126,15 @@ idf.py -B build -p /dev/cu.usbmodemXXX flash
 
 Menu: **Presets** (2.4 GHz + 5 GHz list), **Span** 80/40/20/10 MHz,
 **Gain** 10–80 fixed → AGC, **Peak hold**, **Ref level**, **Brightness**,
-**Bandwidth/LPF/DC notch**, **USB MODE** on/off, **User presets** 1–8.
+**Bandwidth/LPF/DC notch**, **USB MODE** on/off, **Guard mode**, **Detect**
+(WIDE / NARROW / INTERMITTENT / HUNT), **User presets** 1–8, **Power off**
+(deep sleep; wake on button).
+
+**Guard mode** watches the current freq+span for a *new* signal: it first
+averages a per‑bin baseline (so static spurs don't count), then flags a signal
+that rises above *its own* baseline. The **Detect** pattern sets the level,
+width, and steadiness thresholds per what you're hunting (see the GUARDING
+screen for the active values).
 
 Notes:
 
@@ -201,20 +233,29 @@ python3 tools/sdr5_ctrl_test.py /dev/cu.usbmodemXXX   # raw protocol test
 sdr5/
 ├── README.md
 ├── build.sh                    # one-shot build (IDF + esp-sdr + patch)
-├── sdkconfig.defaults.sdr5     # 8 MB flash for the XIAO-C5
+├── sdkconfig.defaults.sdr5     # 8 MB flash / PSRAM for the XIAO-C5
 ├── patches/
-│   └── sdr5-c5.patch           # generated diff (src/ + CMake/receiver wiring)
-├── src/main/sdr5/              # sdr5 front end (source of truth)
+│   └── sdr5-c5.patch           # build recipe: src/ + CMake/receiver wiring (self-contained)
+├── src/main/sdr5/              # OUR CODE — the sdr5 front end (source of truth for editing)
 │   ├── sdr5_board.h            # pin map + panel geometry
-│   ├── sdr5_display.c/h        # polling-SPI ST7789 + backlight PWM
+│   ├── sdr5_display.c/h        # polling-SPI ST7789 + backlight PWM + sleep
 │   ├── sdr5_encoder.c/h        # EC11 quadrature + button polling
 │   ├── sdr5_font.c/h           # 5x7 bitmap font
 │   ├── sdr5_rx.h               # on-device receiver API (implemented in esp-sdr)
-│   ├── sdr5_stream.c/h         # "S5D1" serial frame
-│   └── sdr5_app.c              # UI, DSP (Welch FFT), controls, presets
+│   ├── sdr5_battery.c/h        # battery ADC + curve-fitting calibration
+│   ├── sdr5_control.c/h        # host->device command parser (S5C1)
+│   ├── sdr5_stream.c/h         # "S5D1" serial frame (device->host)
+│   └── sdr5_app.c              # UI, DSP (int FFT), presets, guard mode, menus
+├── app/                        # Phase-2 desktop app (Python)
+│   ├── sdr5_desktop.py         # main app (PySide6 + pyqtgraph)
+│   ├── link.py                 # USB protocol (S5C1/S5D1)
+│   ├── analysis.py             # band-occupancy + service heuristics
+│   ├── sweep.py                # whole-band survey engine
+│   └── requirements.txt
 ├── tools/
-│   └── sdr5_sniff.py           # Phase 1 stream checker / Phase 2 reference
-└── esp-sdr/                    # cloned by build.sh (pinned commit)
+│   ├── sdr5_sniff.py           # Phase 1 stream checker / protocol reference
+│   └── sdr5_ctrl_test.py       # raw control-protocol test
+└── esp-sdr/                    # UPSTREAM — cloned by build.sh (pinned commit, gitignored)
 ```
 
 ## License
