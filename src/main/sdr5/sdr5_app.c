@@ -62,6 +62,8 @@ static const char *TAG = "sdr5";
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
 #define HOLD_LONG_MS   800  /* press this long = "long press" */
+#define GUARD_MARGIN_DB 8.0f  /* a peak must sit this far above the guard floor */
+#define GUARD_STEADY    8     /* ...for this many consecutive frames (steady) */
 
 /* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
  * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -170,6 +172,7 @@ typedef enum {
     ITEM_REF,
     ITEM_BRIGHT,
     ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
+    ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -203,6 +206,11 @@ typedef struct {
     int bright_idx;
     bool peak_hold, paused;
     bool usb_mode;               /* USB mode: DSP stopped, listening for host commands */
+    /* Guard mode: watch the current freq+span for a steady signal. */
+    bool guard_mode;
+    bool guard_detected;         /* latched: a signal was found */
+    int guard_steady;            /* consecutive frames above the guard floor */
+    float guard_floor;           /* baseline noise floor captured at guard start */
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
@@ -774,6 +782,9 @@ static void menu_text(void) {
             case ITEM_USB:
                 snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
                 break;
+            case ITEM_GUARD:
+                snprintf(item, sizeof(item), "GUARD MODE: %s", app->guard_mode ? "ON" : "OFF");
+                break;
             case ITEM_SLEEP:
                 snprintf(item, sizeof(item), "POWER OFF");
                 break;
@@ -794,6 +805,21 @@ static void build_text(void) {
 
     snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
     text_add(104, 2, 1, c_text, b);
+
+    int bw = bw_values[app->bw_idx];
+    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
+    else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
+    else snprintf(b, sizeof(b), "BW %dM", bw);
+    text_add(156, 2, 1, c_text, b);
+
+    int lpf = lpf_values[app->lpf_idx];
+    if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");
+    else snprintf(b, sizeof(b), "LPF %d", lpf);
+    text_add(202, 2, 1, c_text, b);
+
+    snprintf(b, sizeof(b), "REF %+d", ref_steps[app->ref_idx]);
+    text_add(254, 2, 1, c_text, b);
+
     if (app->agc)
         snprintf(b, sizeof(b), "GAIN AGC");
     else if (app->gain_idx >= GAIN_STEPS)
@@ -801,15 +827,12 @@ static void build_text(void) {
     else
         snprintf(b, sizeof(b), "GAIN %u", gain_steps[app->gain_idx]);
     text_add(104, 11, 1, c_accent, b);
-
-    snprintf(b, sizeof(b), "REF %+d", ref_steps[app->ref_idx]);
-    text_add(164, 2, 1, c_text, b);
     if (app->paused)
-        text_add(164, 11, 1, c_warn, "PAUSED");
+        text_add(156, 11, 1, c_warn, "PAUSED");
     else if (app->peak_hold)
-        text_add(164, 11, 1, c_peak, "PEAK");
+        text_add(156, 11, 1, c_peak, "PEAK");
     if (sdr_stream_enabled())
-        text_add(216, 11, 1, c_chan, "STREAM");
+        text_add(200, 11, 1, c_chan, "STREAM");
 
     if (app->msg_until_ms > now_ms())
         text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
@@ -1101,6 +1124,60 @@ static void show_usb_screen(void) {
     lcd_draw_rows(0, H, splash_row, NULL);
 }
 
+static void show_guard_screen(void);
+
+/* Guard mode: watch the current freq+span for a steady signal that rises
+ * above the noise floor. The spectrum + waterfall are hidden; a big status
+ * message is shown instead. */
+static void set_guard_mode(bool on) {
+    if (app->guard_mode == on) return;
+    app->guard_mode = on;
+    app->guard_detected = false;
+    app->guard_steady = 0;
+    if (on) {
+        /* Establish the baseline noise floor from a fresh capture. */
+        const uint32_t *s = NULL;
+        uint32_t us = 0;
+        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+            spectrum_from_samples(s, SAMPLES);
+            update_scale();
+        }
+        app->guard_floor = app->floor_db;
+    }
+    app->redraw_full = true;
+}
+
+static void show_guard_screen(void) {
+    char b[24];
+    app->ntext = 0;
+    /* status line: the guarded settings */
+    snprintf(b, sizeof(b), "%u", app->target_mhz);
+    text_add(4, 3, 2, c_text, b);
+    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+    snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
+    text_add(104, 2, 1, c_text, b);
+    int bw = bw_values[app->bw_idx];
+    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
+    else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
+    else snprintf(b, sizeof(b), "BW %dM", bw);
+    text_add(156, 2, 1, c_text, b);
+    int lpf = lpf_values[app->lpf_idx];
+    if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");
+    else snprintf(b, sizeof(b), "LPF %d", lpf);
+    text_add(202, 2, 1, c_text, b);
+
+    if (app->guard_detected) {
+        text_add(16, 82, 3, c_peak, "SIGNAL DETECTED!");
+        text_add(16, 128, 1, c_text, "PRESS BUTTON TO EXIT GUARD");
+    } else {
+        text_add(16, 82, 3, c_accent, "GUARDING...");
+        text_add(16, 126, 1, c_dim, "WATCHING FOR A STEADY SIGNAL");
+        text_add(16, 142, 1, c_dim, "ABOVE THE NOISE FLOOR");
+        text_add(16, 168, 1, c_dim, "PRESS BUTTON FOR MENU");
+    }
+    lcd_draw_rows(0, H, splash_row, NULL);
+}
+
 /* Show a static "sleeping" screen, then drop into deep sleep. */
 static void sdr5_power_off(void) {
     app->ntext = 0;
@@ -1344,6 +1421,10 @@ static void handle_menu(encoder_t *e) {
                 set_usb_mode(!app->usb_mode);
                 app->menu_open = false;
                 break;
+            case ITEM_GUARD:
+                app->menu_open = false;
+                set_guard_mode(!app->guard_mode);
+                break;
             case ITEM_SLEEP:
                 sdr5_power_off();
                 break;
@@ -1432,7 +1513,14 @@ void sdr5_app_run(void) {
 
         if (app->menu_open)
             handle_menu(&e);
-        else if (!app->usb_mode)
+        else if (app->guard_mode) {
+            if (e.released) {
+                if (app->guard_detected)
+                    set_guard_mode(false); /* found it - exit and show the spectrum */
+                else
+                    menu_open_as(false);    /* not found - open the menu */
+            }
+        } else if (!app->usb_mode)
             handle_encoder(&e);
         else if (e.released) {
             if (e.held_ms >= HOLD_LONG_MS)
@@ -1457,6 +1545,30 @@ void sdr5_app_run(void) {
         /* USB mode: DSP is stopped; poll the RX on a light loop so the reads
          * land in clean windows (no continuous TX or DSP to contend with). */
         if (app->usb_mode) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+
+        /* Guard mode: keep capturing to detect a steady signal, but show only
+         * the status (spectrum + waterfall are off). */
+        if (app->guard_mode) {
+            if (!app->guard_detected) {
+                const uint32_t *s = NULL;
+                uint32_t us = 0;
+                if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+                    spectrum_from_samples(s, SAMPLES);
+                    update_scale();
+                    float peak = app->col_db[0];
+                    for (int x = 1; x < W; x++)
+                        if (app->col_db[x] > peak) peak = app->col_db[x];
+                    if (peak > app->guard_floor + GUARD_MARGIN_DB) {
+                        if (++app->guard_steady >= GUARD_STEADY) app->guard_detected = true;
+                    } else {
+                        app->guard_steady = 0;
+                    }
+                }
+            }
+            show_guard_screen();
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
