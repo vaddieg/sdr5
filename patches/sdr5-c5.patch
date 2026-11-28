@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..ad0f389
+index 0000000..1896ee6
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1630 @@
+@@ -0,0 +1,1675 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -338,11 +338,8 @@ index 0000000..ad0f389
 +#define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 +#define TUNE_EVERY_MS  400  /* ...or this often while turning */
 +#define HOLD_LONG_MS   800  /* press this long = "long press" */
-+#define GUARD_MARGIN_DB 4.0f  /* a bin must sit this far above its own baseline */
-+#define GUARD_MIN_RUN   4     /* ...across this many consecutive bins (width). A
-+                                real signal is wide; a single-bin spur is not. */
-+#define GUARD_STEADY    8     /* ...for this many consecutive frames (steady) */
 +#define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
++#define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 +
 +/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
 + * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -371,50 +368,72 @@ index 0000000..ad0f389
 +#define BRIGHT_STEPS (sizeof(bright_steps) / sizeof(bright_steps[0]))
 +#define DEFAULT_BRIGHT_IDX 5
 +
++/* Guard-mode detection patterns. A signal is a run of consecutive bins that
++ * rise above the per-bin baseline (real signals are wide; a single-bin spur
++ * is not). Each preset picks a pattern; the DETECT menu overrides it live. */
++typedef struct {
++    float margin_db;  /* dB a bin must sit above its own baseline */
++    int   min_bins;   /* min consecutive bins above margin (width) */
++    int   need;       /* signal-frames required ... */
++    int   window;     /* ...counted over this many recent frames */
++} det_profile_t;
++
++enum { DET_WIDE, DET_NARROW, DET_INTERMITTENT, DET_HUNT, DET_COUNT };
++static const det_profile_t det_profiles[DET_COUNT] = {
++    [DET_WIDE]         = { 4.0f, 4, 8,  8  }, /* Wi-Fi, LTE/5G, DAB */
++    [DET_NARROW]       = { 6.0f, 1, 8,  8  }, /* CW, narrow carrier, beacon */
++    [DET_INTERMITTENT] = { 4.0f, 4, 5, 20  }, /* pulsed, duty-cycled, bursts */
++    [DET_HUNT]         = { 3.0f, 1, 5, 15  }, /* catch anything, more FP */
++};
++static const char *const det_names[DET_COUNT] = {
++    "WIDE", "NARROW", "INTERMITTENT", "HUNT"
++};
++
 +typedef struct {
 +    unsigned mhz;
 +    int rate_idx;     /* span index into rates[] */
 +    const char *name; /* <= 11 characters */
 +    const char *note; /* <= 15 characters */
++    int det;          /* detection pattern (0 = WIDE; omitted -> WIDE) */
 +} preset_t;
 +/* The first entry is where the app starts. The C5 PLL locks best near
 + * 2.4 GHz and 5 GHz; cellular bands work where the radio allows. */
 +static const preset_t presets[] = {
-+    {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND"},
-+    {2412, 1, "WIFI CH 1", ""},
-+    {2437, 1, "WIFI CH 6", ""},
-+    {2462, 1, "WIFI CH 11", ""},
-+    {2472, 1, "WIFI CH 13", "EU/JAPAN"},
++    {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND", DET_HUNT},
++    {2412, 1, "WIFI CH 1", "", DET_WIDE},
++    {2437, 1, "WIFI CH 6", "", DET_WIDE},
++    {2462, 1, "WIFI CH 11", "", DET_WIDE},
++    {2472, 1, "WIFI CH 13", "EU/JAPAN", DET_WIDE},
 +    /* 5 GHz Wi-Fi, grouped right after the 2.4 GHz channels. */
-+    {5180, 1, "WIFI 36", "5 GHZ"},
-+    {5200, 1, "WIFI 40", "5 GHZ"},
-+    {5220, 1, "WIFI 44", "5 GHZ"},
-+    {5240, 1, "WIFI 48", "5 GHZ"},
-+    {5745, 1, "WIFI 149", "UNII-3"},
-+    {5765, 1, "WIFI 153", "UNII-3"},
-+    {5785, 1, "WIFI 157", "UNII-3"},
-+    {5805, 1, "WIFI 161", "UNII-3"},
-+    {2402, 3, "BLE ADV 37", "ADVERTISING"},
-+    {2426, 3, "BLE ADV 38", "ADVERTISING"},
-+    {2480, 3, "BLE ADV 39", "ADVERTISING"},
-+    {2425, 3, "ZIGBEE 15", "SMART HOME"},
-+    {2450, 3, "ZIGBEE 20", "SMART HOME"},
-+    {2475, 3, "ZIGBEE 25", "SMART HOME"},
-+    {2332, 1, "SIRIUSXM", "SAT RADIO, US"},
-+    {2492, 3, "GLOBALSTAR", "SAT PHONE DL"},
-+    {2405, 3, "QO-100 UP", "HAM SAT"},
++    {5180, 1, "WIFI 36", "5 GHZ", DET_WIDE},
++    {5200, 1, "WIFI 40", "5 GHZ", DET_WIDE},
++    {5220, 1, "WIFI 44", "5 GHZ", DET_WIDE},
++    {5240, 1, "WIFI 48", "5 GHZ", DET_WIDE},
++    {5745, 1, "WIFI 149", "UNII-3", DET_WIDE},
++    {5765, 1, "WIFI 153", "UNII-3", DET_WIDE},
++    {5785, 1, "WIFI 157", "UNII-3", DET_WIDE},
++    {5805, 1, "WIFI 161", "UNII-3", DET_WIDE},
++    {2402, 3, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
++    {2426, 3, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
++    {2480, 3, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
++    {2425, 3, "ZIGBEE 15", "SMART HOME", DET_NARROW},
++    {2450, 3, "ZIGBEE 20", "SMART HOME", DET_NARROW},
++    {2475, 3, "ZIGBEE 25", "SMART HOME", DET_NARROW},
++    {2332, 1, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
++    {2492, 3, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
++    {2405, 3, "QO-100 UP", "HAM SAT", DET_NARROW},
 +    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
-+    {434, 2, "LORA 433", "EU 433 MHZ"},
-+    {868, 2, "LORA 868", "EU 868 MHZ"},
-+    {915, 1, "LORA 915", "US 902-928"},
-+    {1890, 1, "DECT", "CORDLESS, EU"},
-+    {1960, 0, "PCS 1900", "US TOWERS"},
-+    {2140, 0, "LTE B1", "2100 DL"},
-+    {2655, 0, "LTE B7", "2600 DL"},
-+    {5787, 0, "ISM 5.8 GHZ", "UNII-3"},
-+    {3700, 0, "5G N77", "3.5-3.8 GHZ"},
-+    {3550, 0, "5G N78", "3.4-3.8 GHZ"},
-+    {4640, 0, "LTE B42", "4.5-4.7 GHZ"},
++    {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
++    {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
++    {915, 1, "LORA 915", "US 902-928", DET_INTERMITTENT},
++    {1890, 1, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
++    {1960, 0, "PCS 1900", "US TOWERS", DET_WIDE},
++    {2140, 0, "LTE B1", "2100 DL", DET_WIDE},
++    {2655, 0, "LTE B7", "2600 DL", DET_WIDE},
++    {5787, 0, "ISM 5.8 GHZ", "UNII-3", DET_WIDE},
++    {3700, 0, "5G N77", "3.5-3.8 GHZ", DET_WIDE},
++    {3550, 0, "5G N78", "3.4-3.8 GHZ", DET_WIDE},
++    {4640, 0, "LTE B42", "4.5-4.7 GHZ", DET_WIDE},
 +};
 +#define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 +
@@ -452,6 +471,7 @@ index 0000000..ad0f389
 +    ITEM_BRIGHT,
 +    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
 +    ITEM_GUARD, /* guard the current freq+span for a steady signal */
++    ITEM_DETECT, /* which detection pattern guard mode uses */
 +    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
 +    ITEM_SAVE, /* save current settings to a slot */
 +    ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -488,7 +508,10 @@ index 0000000..ad0f389
 +    /* Guard mode: watch the current freq+span for a steady signal. */
 +    bool guard_mode;
 +    bool guard_detected;         /* latched: a signal was found */
-+    int guard_steady;            /* consecutive frames with excess above margin */
++    int detect;                  /* effective detection pattern (DET_*) */
++    bool guard_ring[DET_MAX_WIN]; /* ring of recent signal-frame results */
++    int guard_ring_pos;          /* next write index in guard_ring */
++    int guard_ring_n;            /* how many results are in the ring */
 +    float guard_base[W];         /* per-bin baseline spectrum (dB), averaged at start */
 +    int guard_base_n;            /* how many frames folded into guard_base so far */
 +    bool redraw_full;             /* force a full-screen redraw next frame */
@@ -1065,6 +1088,9 @@ index 0000000..ad0f389
 +            case ITEM_GUARD:
 +                snprintf(item, sizeof(item), "GUARD MODE: %s", app->guard_mode ? "ON" : "OFF");
 +                break;
++            case ITEM_DETECT:
++                snprintf(item, sizeof(item), "DETECT: %s", det_names[app->detect]);
++                break;
 +            case ITEM_SLEEP:
 +                snprintf(item, sizeof(item), "POWER OFF");
 +                break;
@@ -1343,6 +1369,7 @@ index 0000000..ad0f389
 +static void apply_preset(int idx) {
 +    const preset_t *p = &presets[idx];
 +    app->preset_idx = idx;
++    app->detect = p->det; /* seed the detection pattern from the preset */
 +    if (p->rate_idx != app->rate_idx) {
 +        app->rate_idx = p->rate_idx;
 +        for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
@@ -1415,7 +1442,7 @@ index 0000000..ad0f389
 +    if (app->guard_mode == on) return;
 +    app->guard_mode = on;
 +    app->guard_detected = false;
-+    app->guard_steady = 0;
++    app->guard_ring_pos = app->guard_ring_n = 0;
 +    app->guard_base_n = 0; /* baseline is accumulated over the first frames */
 +    memset(app->guard_base, 0, sizeof(app->guard_base));
 +    app->menu_open = false;  /* guard mode has no menu */
@@ -1423,7 +1450,7 @@ index 0000000..ad0f389
 +}
 +
 +static void guard_screen_text(void) {
-+    char b[24];
++    char b[40];
 +    app->ntext = 0;
 +    /* status line: the guarded settings */
 +    snprintf(b, sizeof(b), "%u", app->target_mhz);
@@ -1445,13 +1472,18 @@ index 0000000..ad0f389
 +        text_add(16, 82, 3, c_peak, "SIGNAL DETECTED!");
 +        text_add(16, 128, 1, c_text, "PRESS BUTTON TO EXIT GUARD");
 +    } else {
-+        text_add(16, 82, 3, c_accent, "GUARDING...");
++        text_add(16, 78, 3, c_accent, "GUARDING...");
++        const det_profile_t *p = &det_profiles[app->detect];
++        snprintf(b, sizeof(b), "PATTERN: %s", det_names[app->detect]);
++        text_add(16, 120, 1, c_text, b);
++        snprintf(b, sizeof(b), ">%.0f DB OVER %d+ BINS, %d/%d FRAMES",
++                 p->margin_db, p->min_bins, p->need, p->window);
++        text_add(16, 136, 1, c_dim, b);
 +        if (app->guard_base_n < GUARD_BASE_FRAMES)
-+            text_add(16, 126, 1, c_dim, "MEASURING LOCAL SPECTRUM");
++            text_add(16, 160, 1, c_dim, "MEASURING LOCAL SPECTRUM");
 +        else
-+            text_add(16, 126, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
-+        text_add(16, 142, 1, c_dim, "ABOVE THE LOCAL BASELINE");
-+        text_add(16, 168, 1, c_dim, "PRESS BUTTON TO EXIT");
++            text_add(16, 160, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
++        text_add(16, 178, 1, c_dim, "PRESS BUTTON TO EXIT");
 +    }
 +}
 +
@@ -1702,6 +1734,10 @@ index 0000000..ad0f389
 +                app->menu_open = false;
 +                set_guard_mode(!app->guard_mode);
 +                break;
++            case ITEM_DETECT:
++                app->detect = (app->detect + 1) % DET_COUNT;
++                app->redraw_full = true;
++                break;
 +            case ITEM_SLEEP:
 +                sdr5_power_off();
 +                break;
@@ -1750,6 +1786,7 @@ index 0000000..ad0f389
 +    app->redraw_full = true;
 +    app->tuned_mhz = app->target_mhz = presets[0].mhz;
 +    app->preset_idx = 0;
++    app->detect = presets[0].det; /* seed the detection pattern */
 +    sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
 +    sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
 +    sdr_tune(app->tuned_mhz);
@@ -1839,23 +1876,31 @@ index 0000000..ad0f389
 +                        if (++app->guard_base_n == GUARD_BASE_FRAMES)
 +                            for (int x = 0; x < W; x++) app->guard_base[x] /= GUARD_BASE_FRAMES;
 +                    } else {
-+                        /* Detect: a run of consecutive bins that rise above
-+                         * their baseline. A real signal is wide (many bins);
-+                         * a single-bin spur/noise spike is not, so the width
-+                         * requirement lets us use a low level threshold. */
++                        /* Detect using the selected pattern. A signal frame =
++                         * a run of min_bins consecutive bins rising above
++                         * their baseline by margin. Then count signal-frames
++                         * over a rolling window (K-in-window): window==need is
++                         * "consecutive"; a wider window allows gaps (pulsed). */
++                        const det_profile_t *p = &det_profiles[app->detect];
 +                        int run = 0, best = 0;
 +                        for (int x = 0; x < W; x++) {
-+                            if (app->col_db[x] - app->guard_base[x] > GUARD_MARGIN_DB) {
++                            if (app->col_db[x] - app->guard_base[x] > p->margin_db) {
 +                                if (++run > best) best = run;
 +                            } else {
 +                                run = 0;
 +                            }
 +                        }
-+                        if (best >= GUARD_MIN_RUN) {
-+                            if (++app->guard_steady >= GUARD_STEADY) app->guard_detected = true;
-+                        } else {
-+                            app->guard_steady = 0;
-+                        }
++                        bool sig = (best >= p->min_bins);
++                        app->guard_ring[app->guard_ring_pos] = sig;
++                        app->guard_ring_pos = (app->guard_ring_pos + 1) % DET_MAX_WIN;
++                        if (app->guard_ring_n < DET_MAX_WIN) app->guard_ring_n++;
++                        int win = p->window > DET_MAX_WIN ? DET_MAX_WIN : p->window;
++                        int cnt = app->guard_ring_n < win ? app->guard_ring_n : win;
++                        int hits = 0;
++                        for (int i = 0; i < cnt; i++)
++                            if (app->guard_ring[(app->guard_ring_pos - 1 - i + DET_MAX_WIN) % DET_MAX_WIN])
++                                hits++;
++                        if (hits >= p->need) app->guard_detected = true;
 +                    }
 +                }
 +            }
