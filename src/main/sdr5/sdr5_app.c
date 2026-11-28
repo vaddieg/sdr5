@@ -319,9 +319,10 @@ static void colours_init(void) {
 
 /* Battery icon in the status bar: a small cell with a fill proportional to
  * state of charge, colour-coded by level. Drawn per row like the text. */
-#define BAT_X0 214
-#define BAT_Y0 3
-#define BAT_W  18
+/* Battery icon in the top-right corner of the status bar; FPS sits under it. */
+#define BAT_X0 294
+#define BAT_Y0 2
+#define BAT_W  16
 #define BAT_H  6
 #define BAT_NUB 2
 static void draw_batt_icon_row(int y, uint16_t *row) {
@@ -810,16 +811,11 @@ static void build_text(void) {
     if (sdr_stream_enabled())
         text_add(216, 11, 1, c_chan, "STREAM");
 
-    /* Battery percentage next to the status-bar icon (icon is drawn per-row). */
-    if (app->batt_pct >= 0) {
-        snprintf(b, sizeof(b), "%d%%", app->batt_pct);
-        text_add(BAT_X0 + BAT_W + BAT_NUB + 2, BAT_Y0, 1, c_text, b);
-    }
-
     if (app->msg_until_ms > now_ms())
         text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
+    /* FPS under the battery icon (top-right). */
     snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
-    text_add(W - 10 - text_width(b, 1), 2, 1, c_dim, b);
+    text_add(BAT_X0 + BAT_W + BAT_NUB - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
 
     if (app->menu_open) {
         menu_text();
