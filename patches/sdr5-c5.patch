@@ -11,9 +11,18 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..fcf77ee 100644
+index bb82010..bd927c4 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
+@@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
+ endif()
+ set(receiver "${target_dir}/receiver.c")
+ set(sources "common/burst_serial.c" "common/burst_gpio.c" "common/burst_version.c" "common/spectrum_stats.c" "common/rx_recalibration.c" "common/rx_calibration_state.c")
+-set(dependencies esp_driver_gpio esp_hw_support esp_phy esp_wifi nvs_flash esp_timer esp_driver_uart esp-dsp)
++set(dependencies esp_driver_gpio esp_hw_support esp_psram esp_phy esp_wifi nvs_flash esp_timer esp_driver_uart esp-dsp)
+ option(RING_PROBE "Build bounded experimental ring diagnostics (never package)" OFF)
+ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32c6")
+     list(APPEND sources "common/ring_capture.c")
 @@ -65,10 +65,25 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
      list(APPEND sources "common/burst_gain_table.c")
  endif()
@@ -25,7 +34,7 @@ index bb82010..fcf77ee 100644
 +    if(NOT IDF_TARGET STREQUAL "esp32c5")
 +        message(FATAL_ERROR "ESP_SDR_SDR5 requires ESP32-C5")
 +    endif()
-+    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_stream.c")
++    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_stream.c")
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -261,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..369076f
+index 0000000..fcb0561
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1039 @@
+@@ -0,0 +1,1435 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -284,15 +293,22 @@ index 0000000..369076f
 +#include <string.h>
 +
 +#include "dsps_fft2r.h"
++#include "driver/usb_serial_jtag.h"
 +#include "esp_heap_caps.h"
 +#include "esp_log.h"
 +#include "esp_system.h"
++#include "esp_sleep.h"
++#include "esp_psram.h"
++#include "driver/rtc_io.h"
 +#include "esp_private/esp_clk.h"
 +#include "esp_timer.h"
++#include "nvs.h"
++#include "nvs_flash.h"
 +#include "freertos/FreeRTOS.h"
 +#include "freertos/task.h"
 +
 +#include "sdr5_board.h"
++#include "sdr5_control.h"
 +#include "sdr5_display.h"
 +#include "sdr5_encoder.h"
 +#include "sdr5_font.h"
@@ -312,6 +328,7 @@ index 0000000..369076f
 +#define AXIS_H   10
 +#define WF_Y     (AXIS_Y + AXIS_H)
 +#define WF_H     (H - WF_Y)
++#define WF_STORED WF_H         /* stored history rows = full 120-row waterfall */
 +
 +#define RANGE_DB      65.0f /* vertical span of the spectrum and the colour map */
 +#define WF_AVG        3     /* frames averaged into one waterfall row */
@@ -362,6 +379,15 @@ index 0000000..369076f
 +    {2437, 1, "WIFI CH 6", ""},
 +    {2462, 1, "WIFI CH 11", ""},
 +    {2472, 1, "WIFI CH 13", "EU/JAPAN"},
++    /* 5 GHz Wi-Fi, grouped right after the 2.4 GHz channels. */
++    {5180, 1, "WIFI 36", "5 GHZ"},
++    {5200, 1, "WIFI 40", "5 GHZ"},
++    {5220, 1, "WIFI 44", "5 GHZ"},
++    {5240, 1, "WIFI 48", "5 GHZ"},
++    {5745, 1, "WIFI 149", "UNII-3"},
++    {5765, 1, "WIFI 153", "UNII-3"},
++    {5785, 1, "WIFI 157", "UNII-3"},
++    {5805, 1, "WIFI 161", "UNII-3"},
 +    {2402, 3, "BLE ADV 37", "ADVERTISING"},
 +    {2426, 3, "BLE ADV 38", "ADVERTISING"},
 +    {2480, 3, "BLE ADV 39", "ADVERTISING"},
@@ -380,19 +406,26 @@ index 0000000..369076f
 +    {2140, 0, "LTE B1", "2100 DL"},
 +    {2655, 0, "LTE B7", "2600 DL"},
 +    {5787, 0, "ISM 5.8 GHZ", "UNII-3"},
-+    {5180, 1, "WIFI 36", "5 GHZ"},
-+    {5200, 1, "WIFI 40", "5 GHZ"},
-+    {5220, 1, "WIFI 44", "5 GHZ"},
-+    {5240, 1, "WIFI 48", "5 GHZ"},
-+    {5745, 1, "WIFI 149", "UNII-3"},
-+    {5765, 1, "WIFI 153", "UNII-3"},
-+    {5785, 1, "WIFI 157", "UNII-3"},
-+    {5805, 1, "WIFI 161", "UNII-3"},
 +    {3700, 0, "5G N77", "3.5-3.8 GHZ"},
 +    {3550, 0, "5G N78", "3.4-3.8 GHZ"},
 +    {4640, 0, "LTE B42", "4.5-4.7 GHZ"},
 +};
 +#define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
++
++/* User presets: save the current signal-chain settings into a slot. Two
++ * reserved fields keep the on-flash (NVS) layout stable for future fields. */
++#define USER_SLOTS 8
++typedef struct {
++    unsigned mhz;      /* tuned frequency */
++    int rate_idx;      /* span */
++    int bw_idx;        /* bandwidth */
++    int lpf_idx;       /* LPF */
++    bool dc_notch;     /* DC/LO-leak notch */
++    bool agc;          /* gain mode */
++    unsigned gain_idx; /* gain step (or MAX sentinel) */
++    bool used;         /* slot populated */
++    uint32_t reserved[2]; /* reserved for future fields (NVS layout) */
++} user_preset_t;
 +
 +/* sdr_bandwidth() choices: 0 = widest, then narrower MHz, -1 = PHY auto. */
 +static const int bw_values[] = {0, 48, 40, 30, 20, 12, -1};
@@ -411,7 +444,10 @@ index 0000000..369076f
 +    ITEM_PEAK,
 +    ITEM_REF,
 +    ITEM_BRIGHT,
-+    ITEM_STREAM,
++    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
++    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
++    ITEM_SAVE, /* save current settings to a slot */
++    ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
 +    ITEM_COUNT
 +} menu_item_t;
 +
@@ -431,13 +467,24 @@ index 0000000..369076f
 +    bool agc;
 +    unsigned gain_idx;
 +    int64_t last_freq_change_ms, last_tune_ms;
++    /* pending host-driven capture (ACQUIRE): set by apply_host_cmd, run by the main loop */
++    bool pending_capture;
++    unsigned pending_n;         /* number of spectrum frames to capture + stream */
++    unsigned pending_freq;      /* centre MHz */
++    unsigned pending_span_idx;  /* index into rates[] */
++    unsigned pending_gain;      /* 0..80 or 255=AGC */
 +    /* view */
 +    int ref_idx;
 +    int bright_idx;
 +    bool peak_hold, paused;
++    bool usb_mode;               /* USB mode: DSP stopped, listening for host commands */
 +    bool redraw_full;             /* force a full-screen redraw next frame */
 +    int preset_idx;
 +    bool menu_open, menu_presets; /* presets = preset list overlay */
++    int64_t menu_last_activity;  /* now_ms() of the last menu interaction */
++    bool menu_user;              /* user-preset slot overlay (recall or save) */
++    bool user_save;              /* user overlay in save mode (else recall) */
++    user_preset_t up[USER_SLOTS];
 +    int menu_sel, menu_top;
 +    float floor_db, bottom_db, top_db;
 +    float col_db[W], peak_db[W];
@@ -562,6 +609,15 @@ index 0000000..369076f
 +    return x < 0 || x >= W ? -1 : (int)x;
 +}
 +
++/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2/2ext/3). */
++static const int WIFI5_MHZ[] = {
++    5170, 5190, 5210, 5230, 5250, 5270, 5290, 5310,   /* 36-64 */
++    5490, 5510, 5530, 5550, 5570, 5590, 5610, 5630,   /* 100-124 */
++    5650, 5670,                                        /* 132-136 */
++    5745, 5765, 5785, 5805, 5825                       /* 149-165 */
++};
++#define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
++
 +static void build_markers(void) {
 +    memset(app->marker, 0, sizeof(app->marker));
 +    memset(app->tick, 0, sizeof(app->tick));
@@ -570,6 +626,13 @@ index 0000000..369076f
 +        for (int ch = 1; ch <= 13; ch++) {
 +            int x = freq_to_x(2407.0f + 5.0f * ch);
 +            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
++        }
++    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
++        /* 5 GHz Wi-Fi channel marks (band starts ch 36/100/149 = major). */
++        for (int i = 0; i < WIFI5_COUNT; i++) {
++            int f = WIFI5_MHZ[i];
++            int x = freq_to_x((float)f);
++            if (x >= 0) app->marker[x] = (f == 5170 || f == 5490 || f == 5745) ? 2 : 1;
 +        }
 +    }
 +    app->marker[W / 2] = 3;
@@ -726,10 +789,15 @@ index 0000000..369076f
 +    memcpy(sorted, app->col_db, sizeof(sorted));
 +    qsort(sorted, W, sizeof(float), cmp_float);
 +    float floor_now = sorted[W / 4];
-+    if (app->floor_db < -500.0f)
++    if (app->floor_db < -500.0f) {
 +        app->floor_db = floor_now;
-+    else
-+        app->floor_db += 0.08f * (floor_now - app->floor_db);
++    } else if (fabsf(floor_now - app->floor_db) > 0.5f) {
++        /* Chase the floor only past a small deadband: otherwise the smoothed
++         * estimate nudges the scale a fraction of a pixel every frame and the
++         * dB labels/gridlines snap 1 px at random. A real change (>0.5 dB) is
++         * still tracked, just smoothly. */
++        app->floor_db += 0.10f * (floor_now - app->floor_db);
++    }
 +    app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
 +    app->top_db = app->bottom_db + RANGE_DB;
 +    memset(app->grid_row, 0, sizeof(app->grid_row));
@@ -759,7 +827,7 @@ index 0000000..369076f
 +     * single frame per row flickers with every packet. Average a few. */
 +    for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
 +    if (++app->wf_nacc < WF_AVG) return false;
-+    app->wf_head = (app->wf_head + 1) % WF_H;
++    app->wf_head = (app->wf_head + 1) % WF_STORED;
 +    uint8_t *row = app->wf + app->wf_head * W;
 +    for (int x = 0; x < W; x++) {
 +        float db = 10.0f * log10f(app->wf_acc[x] / app->wf_nacc + 1e-13f);
@@ -772,7 +840,7 @@ index 0000000..369076f
 +}
 +
 +static void wf_clear(void) {
-+    memset(app->wf, 0, WF_H * W);
++    memset(app->wf, 0, (size_t)WF_STORED * W);
 +    memset(app->wf_acc, 0, sizeof(app->wf_acc));
 +    app->wf_nacc = 0;
 +    app->redraw_full = true;
@@ -830,7 +898,7 @@ index 0000000..369076f
 +        }
 +    } else {
 +        int r = y - WF_Y; /* 0 = newest */
-+        const uint8_t *src = app->wf + ((app->wf_head - r + WF_H) % WF_H) * W;
++        const uint8_t *src = app->wf + ((app->wf_head - r + WF_STORED) % WF_STORED) * W;
 +        for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
 +    }
 +    if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
@@ -848,7 +916,26 @@ index 0000000..369076f
 +
 +static void menu_text(void) {
 +    char b[48];
-+    if (app->menu_presets) {
++    if (app->menu_user) {
++        snprintf(b, sizeof(b), app->user_save ? "SAVE TO SLOT" : "USER SLOTS %d/%d", app->menu_sel + 1, USER_SLOTS);
++        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, b);
++        text_add(MENU_X1 - 6 - text_width("TURN PICK  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN PICK  HOLD BACK");
++        for (int i = 0; i < MENU_LINES && app->menu_top + i < USER_SLOTS; i++) {
++            int slot = app->menu_top + i;
++            const user_preset_t *p = &app->up[slot];
++            if (app->user_save)
++                snprintf(b, sizeof(b), "SAVE %d%s", slot + 1, p->used ? " (OVERWRITE)" : "");
++            else if (p->used)
++                snprintf(b, sizeof(b), "%d: %4u %2uM %s%s", slot + 1, p->mhz, rates[p->rate_idx].span, p->agc ? "AGC" : "FIX", p->dc_notch ? "" : " noDC");
++            else
++                snprintf(b, sizeof(b), "%d: EMPTY", slot + 1);
++            bool sel = slot == app->menu_sel;
++            text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, b);
++        }
++        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
++        if (app->menu_top + MENU_LINES < USER_SLOTS)
++            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
++    } else if (app->menu_presets) {
 +        snprintf(b, sizeof(b), "PRESETS %d/%d", app->menu_sel + 1, PRESET_COUNT);
 +        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, b);
 +        text_add(MENU_X1 - 6 - text_width("TURN BROWSE  PRESS GO", 1), MENU_Y0 + 4, 1, c_dim, "TURN BROWSE  PRESS GO");
@@ -869,6 +956,15 @@ index 0000000..369076f
 +            switch (i) {
 +            case ITEM_PRESETS:
 +                snprintf(item, sizeof(item), "PRESETS");
++                break;
++            case ITEM_USER: {
++                int n = 0;
++                for (int i = 0; i < USER_SLOTS; i++) n += app->up[i].used;
++                snprintf(item, sizeof(item), "USER PRESETS: %d/8", n);
++                break;
++            }
++            case ITEM_SAVE:
++                snprintf(item, sizeof(item), "SAVE PRESET");
 +                break;
 +            case ITEM_SPAN:
 +                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
@@ -905,8 +1001,11 @@ index 0000000..369076f
 +            case ITEM_BRIGHT:
 +                snprintf(item, sizeof(item), "BRIGHTNESS: %u", bright_steps[app->bright_idx]);
 +                break;
-+            default:
-+                snprintf(item, sizeof(item), "STREAM: %s", sdr_stream_enabled() ? "ON" : "OFF");
++            case ITEM_USB:
++                snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
++                break;
++            case ITEM_SLEEP:
++                snprintf(item, sizeof(item), "POWER OFF");
 +                break;
 +            }
 +            bool sel = i == app->menu_sel;
@@ -960,6 +1059,15 @@ index 0000000..369076f
 +            snprintf(b, sizeof(b), "%d", major[i]);
 +            text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
 +        }
++    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
++        /* 5 GHz band starts: ch 36 (5170), 100 (5490), 149 (5745). */
++        static const int f[] = {5170, 5490, 5745};
++        static const char *n[] = {"36", "100", "149"};
++        for (int i = 0; i < 3; i++) {
++            int x = freq_to_x((float)f[i]);
++            if (x < 0) continue;
++            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
++        }
 +    }
 +    /* Frequency labels */
 +    unsigned span = span_mhz(), step = span / 4;
@@ -971,6 +1079,13 @@ index 0000000..369076f
 +        int w = text_width(b, 1);
 +        if (x - w / 2 < 0 || x + w / 2 >= W) continue;
 +        text_add(x - w / 2, AXIS_Y + 3, 1, c_dim, b);
++    }
++    /* dB level markers on the left edge, at each 10 dB gridline */
++    for (float db = ceilf(app->bottom_db / 10.0f) * 10.0f; db < app->top_db; db += 10.0f) {
++        int r = SPEC_H - 1 - (int)((db - app->bottom_db) / RANGE_DB * SPEC_H);
++        if (r < 4 || r >= SPEC_H - 1) continue;
++        snprintf(b, sizeof(b), "%d", (int)lroundf(db));
++        text_add(1, SPEC_Y + r - 4, 1, c_dim, b);
 +    }
 +    if (app->capture_errors) {
 +        snprintf(b, sizeof(b), "CAPTURE ERR %u", app->capture_errors);
@@ -1012,7 +1127,11 @@ index 0000000..369076f
 +void sdr5_early_init(void) {
 +    app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
 +    assert(app);
-+    app->wf = heap_caps_calloc(WF_H, W, MALLOC_CAP_INTERNAL);
++    /* Waterfall history is large (38 KB) and not in the hot DSP path, so put
++     * it in PSRAM to keep internal RAM free for the DSP buffers. Fall back to
++     * internal RAM if PSRAM is not present/working. */
++    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_SPIRAM);
++    if (!app->wf) app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
 +    assert(app->wf);
 +    colours_init();
 +    encoder_init();
@@ -1045,6 +1164,58 @@ index 0000000..369076f
 +    unsigned code = (app->gain_idx >= GAIN_STEPS) ? sdr_gain_max() : gain_steps[app->gain_idx];
 +    if (!app->agc && code > sdr_gain_max()) code = sdr_gain_max();
 +    if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
++}
++
++/* ---------- user presets (8 slots, persisted in NVS) ---------- */
++
++static void upres_load(void) {
++    if (nvs_flash_init() != ESP_OK) return;
++    nvs_handle_t h;
++    if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
++    size_t len = sizeof(app->up);
++    if (nvs_get_blob(h, "upresets", app->up, &len) != ESP_OK) memset(app->up, 0, sizeof(app->up));
++    nvs_close(h);
++}
++
++static void upres_save(void) {
++    nvs_handle_t h;
++    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
++        show_message("NVS ERR");
++        return;
++    }
++    nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
++    nvs_commit(h);
++    nvs_close(h);
++}
++
++static void capture_current(user_preset_t *p) {
++    p->mhz = app->tuned_mhz;
++    p->rate_idx = app->rate_idx;
++    p->bw_idx = app->bw_idx;
++    p->lpf_idx = app->lpf_idx;
++    p->dc_notch = app->dc_notch;
++    p->agc = app->agc;
++    p->gain_idx = app->gain_idx;
++    p->used = true;
++    p->reserved[0] = p->reserved[1] = 0;
++}
++
++static void apply_user_preset(const user_preset_t *p) {
++    app->rate_idx = p->rate_idx;
++    app->bw_idx = p->bw_idx;
++    app->lpf_idx = p->lpf_idx;
++    app->dc_notch = p->dc_notch;
++    app->agc = p->agc;
++    app->gain_idx = p->gain_idx;
++    sdr_bandwidth(bw_values[app->bw_idx]);
++    sdr_lpf(lpf_values[app->lpf_idx]);
++    apply_gain();
++    app->tuned_mhz = app->target_mhz = p->mhz;
++    if (!sdr_tune(p->mhz)) show_message("OUT OF RANGE");
++    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
++    build_markers();
++    wf_clear();
++    app->redraw_full = true;
 +}
 +
 +/* Number of fixed gain steps this board actually supports (up to the
@@ -1106,8 +1277,162 @@ index 0000000..369076f
 +    show_message(p->name);
 +}
 +
++/* Apply a host->device control command (Phase 2). Runs in the main loop so all
++ * radio access stays on one task. Returns an S5A1 status: 0 ok, 1 unknown,
++ * 2 out of range. */
++static void show_usb_screen(void); /* fwd-decl (defined below) */
++
++/* Enter/exit USB mode (stop the live DSP, show the static listening screen,
++ * and poll the RX on a light loop). Shared by the menu and the host command. */
++static void set_usb_mode(bool on) {
++    if (app->usb_mode == on) return;
++    app->usb_mode = on;
++    app->redraw_full = true;
++    if (on) show_usb_screen();
++}
++
++static unsigned hcmd_u8(const sdr5_cmd_t *c, int i) { return (i < c->len) ? c->arg[i] : 0; }
++static unsigned hcmd_u16(const sdr5_cmd_t *c, int i) {
++    return (unsigned)hcmd_u8(c, i) | ((unsigned)hcmd_u8(c, i + 1) << 8);
++}
++static unsigned hcmd_u32(const sdr5_cmd_t *c, int i) {
++    return (unsigned)hcmd_u8(c, i) | ((unsigned)hcmd_u8(c, i + 1) << 8) |
++           ((unsigned)hcmd_u8(c, i + 2) << 16) | ((unsigned)hcmd_u8(c, i + 3) << 24);
++}
++
++static void set_gain_val(unsigned v) {
++    if (v == 255u) { app->agc = true; }
++    else {
++        app->agc = false;
++        if (v >= gain_steps[GAIN_STEPS - 1] && gain_has_max())
++            app->gain_idx = GAIN_STEPS; /* MAX sentinel */
++        else {
++            int best = 0; unsigned bestd = ~0u;
++            for (unsigned i = 0; i < GAIN_STEPS; i++) {
++                unsigned d = (gain_steps[i] > v) ? gain_steps[i] - v : v - gain_steps[i];
++                if (d < bestd) { bestd = d; best = (int)i; }
++            }
++            app->gain_idx = best;
++        }
++    }
++    apply_gain();
++}
++
++/* Static screen shown while in USB mode (no DSP running). */
++static void show_usb_screen(void) {
++    app->ntext = 0;
++    text_add(16, 12, 3, c_accent, "USB MODE");
++    text_add(16, 50, 1, c_text, "DSP STOPPED - LISTENING FOR COMMANDS");
++    text_add(16, 66, 1, c_dim, "HOST SENDS: ACQUIRE n FREQ SPAN GAIN");
++    text_add(16, 80, 1, c_dim, "DEVICE CAPTURES N FRAMES + STREAMS");
++    text_add(16, 100, 1, c_dim, "PRESS BUTTON TO EXIT USB MODE");
++    lcd_draw_rows(0, H, splash_row, NULL);
++}
++
++/* Show a static "sleeping" screen, then drop into deep sleep. */
++static void sdr5_power_off(void) {
++    app->ntext = 0;
++    text_add(16, 12, 3, c_accent, "POWER OFF");
++    text_add(16, 50, 1, c_text, "ENTERING DEEP SLEEP");
++    text_add(16, 66, 1, c_dim, "PRESS BUTTON TO WAKE UP");
++    lcd_draw_rows(0, H, splash_row, NULL);
++    vTaskDelay(pdMS_TO_TICKS(300));
++    rtc_gpio_pullup_en((gpio_num_t)SDR5_ENC_SW);
++    esp_sleep_enable_ext1_wakeup(SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
++    esp_deep_sleep_start(); /* does not return */
++}
++
++/* Host-driven capture: retune to the requested params, show a static screen,
++ * then capture exactly n spectrum frames and stream each as an S5D1 record.
++ * No live DSP/render during the loop (static picture, minimal CPU). */
++static void do_capture(void) {
++    unsigned n = app->pending_n;
++    unsigned freq = app->pending_freq;
++    unsigned span_idx = app->pending_span_idx;
++    unsigned gain_val = app->pending_gain;
++
++    if (n < 1) n = 1;
++    if (n > 1024) n = 1024;
++    if (freq < 400) freq = 400;
++    if (freq > 6000) freq = 6000;
++    if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
++
++    app->rate_idx = (int)span_idx;
++    set_gain_val(gain_val);
++    set_target((int)freq);
++    app->last_freq_change_ms = 0; /* tune now */
++    retune_if_due(false);
++    vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
++
++    /* static screen (rendered once; not touched again during capture) */
++    app->ntext = 0;
++    char b[40];
++    text_add(20, 12, 3, c_accent, "STREAMING");
++    snprintf(b, sizeof(b), "%u FRAMES", n);
++    text_add(20, 52, 2, c_text, b);
++    snprintf(b, sizeof(b), "FREQ %u MHZ   SPAN %u MHZ", freq, rates[app->rate_idx].span);
++    text_add(20, 74, 1, c_dim, b);
++    text_add(20, 88, 1, c_dim, "SENDING TO USB...");
++    lcd_draw_rows(0, H, splash_row, NULL);
++
++    sdr_stream_enable(true);
++    const uint32_t *s = NULL; uint32_t us = 0;
++    for (unsigned i = 0; i < n; i++) {
++        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
++            spectrum_from_samples(s, SAMPLES);
++            sdr_stream_frame(app->col_db, W, app->tuned_mhz, rates[app->rate_idx].span);
++        }
++        vTaskDelay(pdMS_TO_TICKS(3)); /* let the USB TX ring drain between frames */
++    }
++    app->redraw_full = true; /* back to live display */
++}
++
++static int apply_host_cmd(const sdr5_cmd_t *c) {
++    ESP_LOGI(TAG, "D: host cmd id=0x%02x len=%u", c->id, c->len);
++    switch (c->id) {
++    case SDR5_CMD_SET_FREQ: {
++        unsigned mhz = hcmd_u32(c, 0);
++        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
++        set_target((int)mhz);
++        return SDR5_ACK_OK;
++    }
++    case SDR5_CMD_SET_SPAN: {
++        unsigned idx = hcmd_u8(c, 0);
++        if (idx >= (unsigned)RATE_COUNT) return SDR5_ACK_ERR_RANGE;
++        if (app->rate_idx != (int)idx) {
++            app->rate_idx = (int)idx;
++            for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
++            build_markers();
++            wf_clear();
++        }
++        return SDR5_ACK_OK;
++    }
++    case SDR5_CMD_SET_GAIN:
++        set_gain_val(hcmd_u8(c, 0));
++        return SDR5_ACK_OK;
++    case SDR5_CMD_SET_RUN:
++        app->paused = (hcmd_u8(c, 0) == 0);
++        app->redraw_full = true;
++        return SDR5_ACK_OK;
++    case SDR5_CMD_SET_USB:
++        set_usb_mode(hcmd_u8(c, 0) != 0);
++        return SDR5_ACK_OK;
++    case SDR5_CMD_ACQUIRE: {
++        if (c->len < 8) return SDR5_ACK_ERR_PARAM;
++        app->pending_n = hcmd_u16(c, 0);
++        app->pending_freq = hcmd_u32(c, 2);
++        app->pending_span_idx = hcmd_u8(c, 6);
++        app->pending_gain = hcmd_u8(c, 7);
++        app->pending_capture = true;
++        return SDR5_ACK_OK;
++    }
++    default:
++        return SDR5_ACK_ERR_PARAM;
++    }
++}
++
 +static void menu_move(int delta) {
-+    int count = app->menu_presets ? PRESET_COUNT : ITEM_COUNT;
++    int count = app->menu_presets ? PRESET_COUNT : app->menu_user ? USER_SLOTS : ITEM_COUNT;
 +    int s = app->menu_sel + delta;
 +    if (s < 0) s = delta < -1 ? 0 : count - 1;
 +    if (s >= count) s = delta > 1 ? count - 1 : 0;
@@ -1116,22 +1441,57 @@ index 0000000..369076f
 +    if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
 +}
 +
++static void menu_stamp(void) { app->menu_last_activity = now_ms(); }
++
 +static void menu_open_as(bool presets) {
 +    app->menu_open = true;
 +    app->redraw_full = true;
 +    app->menu_presets = presets;
++    app->menu_user = false;
++    app->user_save = false;
 +    app->menu_sel = presets ? app->preset_idx : ITEM_PRESETS;
 +    app->menu_top = 0;
 +    menu_move(0);
++    menu_stamp();
++}
++
++static void user_open(bool save) {
++    app->menu_open = true;
++    app->redraw_full = true;
++    app->menu_presets = false;
++    app->menu_user = true;
++    app->user_save = save;
++    app->menu_sel = 0;
++    app->menu_top = 0;
++    menu_move(0);
++    menu_stamp();
 +}
 +
 +static void handle_menu(encoder_t *e) {
++    if (e->net || e->released) menu_stamp(); /* any interaction resets the idle timer */
 +    if (e->net > 0) menu_move(e->net > 2 ? 1 : e->net);
 +    if (e->net < 0) menu_move(e->net < -2 ? -1 : e->net);
 +    /* Act only on key-up. Long press = close/go back; short press = click. */
 +    if (!e->released) return;
 +    if (e->held_ms >= HOLD_LONG_MS) {
 +        app->menu_open = false;
++        app->redraw_full = true;
++        return;
++    }
++    if (app->menu_user) {
++        int slot = app->menu_sel;
++        if (app->user_save) {
++            capture_current(&app->up[slot]);
++            upres_save();
++            show_message("SAVED");
++        } else if (app->up[slot].used) {
++            apply_user_preset(&app->up[slot]);
++            show_message("RECALLED");
++        } else {
++            show_message("EMPTY SLOT");
++        }
++        app->menu_user = false;
++        app->menu_presets = false;
 +        app->redraw_full = true;
 +        return;
 +    }
@@ -1143,6 +1503,12 @@ index 0000000..369076f
 +            switch (app->menu_sel) {
 +            case ITEM_PRESETS:
 +                menu_open_as(true);
++                break;
++            case ITEM_USER:
++                user_open(false);
++                break;
++            case ITEM_SAVE:
++                user_open(true);
 +                break;
 +            case ITEM_SPAN:
 +                app->rate_idx = (app->rate_idx + 1) % RATE_COUNT;
@@ -1197,9 +1563,12 @@ index 0000000..369076f
 +                app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
 +                lcd_backlight_set(bright_steps[app->bright_idx]);
 +                break;
-+            case ITEM_STREAM:
-+                sdr_stream_enable(!sdr_stream_enabled());
-+                show_message(sdr_stream_enabled() ? "STREAM ON" : "STREAM OFF");
++            case ITEM_USB:
++                set_usb_mode(!app->usb_mode);
++                app->menu_open = false;
++                break;
++            case ITEM_SLEEP:
++                sdr5_power_off();
 +                break;
 +            default:
 +                break;
@@ -1231,6 +1600,7 @@ index 0000000..369076f
 +        abort();
 +    }
 +    build_palette();
++    upres_load(); /* restore the 8 user preset slots from flash */
 +    app->rate_idx = 0;
 +    app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
 +    app->lpf_idx = 0;   /* AUTO */
@@ -1250,7 +1620,8 @@ index 0000000..369076f
 +    sdr_tune(app->tuned_mhz);
 +    apply_gain();
 +    build_markers();
-+    sdr_stream_enable(true); /* streaming on by default; harmless without a host */
++    sdr_stream_enable(false); /* streaming is off by default; only ACQUIRE starts it */
++    sdr5_control_start();    /* host->device control reader (poll) */
 +    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
 +    ESP_LOGI(TAG, "heap free %u, largest %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 +             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -1260,10 +1631,45 @@ index 0000000..369076f
 +    int64_t last = esp_timer_get_time();
 +    for (;;) {
 +        encoder_poll(&e);
++
++        /* Auto-close the menu after 10 s without any interaction. */
++        if (app->menu_open && app->menu_last_activity
++                && now_ms() - app->menu_last_activity > 10000) {
++            app->menu_open = false;
++            app->redraw_full = true;
++        }
++
 +        if (app->menu_open)
 +            handle_menu(&e);
-+        else
++        else if (!app->usb_mode)
 +            handle_encoder(&e);
++        else if (e.released) {
++            if (e.held_ms >= HOLD_LONG_MS)
++                menu_open_as(false); /* long press: open the menu */
++            else
++                set_usb_mode(false);  /* short press: exit USB mode */
++        }
++
++        sdr5_control_poll(); /* read the USB RX into the ring (no-op if nothing pending) */
++        sdr5_cmd_t hcmd;
++        while (sdr5_control_take(&hcmd)) sdr5_control_ack(hcmd.id, (uint8_t)apply_host_cmd(&hcmd));
++
++        /* Host-driven capture: run the pending ACQUIRE now (blocking), then
++         * return to the listening screen (or the live display if USB mode was off). */
++        if (app->pending_capture) {
++            app->pending_capture = false;
++            do_capture();
++            if (app->usb_mode) show_usb_screen();
++            continue;
++        }
++
++        /* USB mode: DSP is stopped; poll the RX on a light loop so the reads
++         * land in clean windows (no continuous TX or DSP to contend with). */
++        if (app->usb_mode) {
++            vTaskDelay(pdMS_TO_TICKS(2));
++            continue;
++        }
++
 +        retune_if_due(e.net != 0);
 +        bool wf_new = false;
 +        if (!app->paused) {
@@ -1275,7 +1681,6 @@ index 0000000..369076f
 +                spectrum_from_samples(s, SAMPLES);
 +                update_scale();
 +                wf_new = update_traces();
-+                sdr_stream_frame(app->col_db, W, app->tuned_mhz, span_mhz());
 +            } else {
 +                app->capture_errors++;
 +                ESP_LOGW(TAG, "capture failed: %d", (int)st);
@@ -1306,7 +1711,7 @@ index 0000000..369076f
 +}
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..f6810fc
+index 0000000..1c66aff
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
 @@ -0,0 +1,33 @@
@@ -1328,7 +1733,7 @@ index 0000000..f6810fc
 +/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 +#define SDR5_ENC_A       11 /* D6  */
 +#define SDR5_ENC_B       12 /* D7  */
-+#define SDR5_ENC_SW      25 /* D2  */
++#define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
 +/* Display SPI (write-only). */
 +#define SDR5_SPI_SCK     23 /* D4  */
 +#define SDR5_SPI_MOSI    7  /* D3  */
@@ -1343,6 +1748,154 @@ index 0000000..f6810fc
 +#define LCD_MADCTL   0xA0
 +#define LCD_X_OFFSET 0
 +#define LCD_Y_OFFSET 0
+diff --git a/main/sdr5/sdr5_control.c b/main/sdr5/sdr5_control.c
+new file mode 100644
+index 0000000..3984f6d
+--- /dev/null
++++ b/main/sdr5/sdr5_control.c
+@@ -0,0 +1,85 @@
++/* Host -> device control (Phase 2). The desktop app sends small "S5C1"
++ * command frames; the firmware replies with "S5A1" acks.
++ *
++ * Polling model: the main loop calls sdr5_control_poll() each iteration, which
++ * does a short USB read and parses any "S5C1" frames into a small ring. The
++ * main loop drains it with sdr5_control_take() and applies on the main task.
++ *
++ * The device is host-driven: it is idle (streaming off) while listening, so
++ * there is no continuous TX to contend with — the RX reads land in clean
++ * windows. The host sends commands with retries, so a command reliably lands. */
++
++#include "sdr5_control.h"
++
++#include <string.h>
++#include "driver/usb_serial_jtag.h"
++#include "esp_log.h"
++#include "esp_rom_crc.h"
++
++static const char *CTL_TAG = "sdr5ctl";
++
++#define RING_CAP 8
++static sdr5_cmd_t ring[RING_CAP];
++static volatile int head = 0, tail = 0, count = 0;
++static bool started;
++
++void sdr5_control_ack(uint8_t cmd, uint8_t status) {
++    uint8_t b[10];
++    b[0] = 'S'; b[1] = '5'; b[2] = 'A'; b[3] = '1';
++    b[4] = cmd; b[5] = status;
++    uint32_t crc = esp_rom_crc32_le(0, b + 4, 2); /* cmd + status */
++    b[6] = crc & 255; b[7] = (crc >> 8) & 255; b[8] = (crc >> 16) & 255; b[9] = (crc >> 24) & 255;
++    usb_serial_jtag_write_bytes(b, 10, 50);
++}
++
++bool sdr5_control_take(sdr5_cmd_t *out) {
++    if (count == 0) return false;
++    *out = ring[tail];
++    tail = (tail + 1) % RING_CAP;
++    count--;
++    return true;
++}
++
++static void push(const sdr5_cmd_t *c) {
++    if (count < RING_CAP) { ring[head] = *c; head = (head + 1) % RING_CAP; count++; }
++}
++
++static void parse_frame(const uint8_t *buf) {
++    uint8_t alen = buf[5];
++    sdr5_cmd_t c; c.id = buf[4]; c.len = alen;
++    for (int i = 0; i < alen && i < 8; i++) c.arg[i] = buf[6 + i];
++    push(&c);
++    ESP_LOGI(CTL_TAG, "cmd 0x%02x len=%u", buf[4], alen);
++}
++
++int sdr5_control_poll(void) {
++    uint8_t buf[64];
++    int len = 0;
++    int r = usb_serial_jtag_read_bytes(buf, sizeof(buf), 5);
++    if (r <= 0) return 0;
++    len += r;
++    int parsed = 0;
++    while (len >= 6) {
++        int off = 0;
++        while (off + 4 <= len && memcmp(buf + off, "S5C1", 4) != 0) off++;
++        if (off > 0) { memmove(buf, buf + off, (size_t)(len - off)); len -= off; continue; }
++        uint8_t id = buf[4], alen = buf[5];
++        int total = 6 + (int)alen + 4;
++        if (len < total) break;
++        uint32_t crc = (uint32_t)buf[6 + alen] | ((uint32_t)buf[7 + alen] << 8) |
++                       ((uint32_t)buf[8 + alen] << 16) | ((uint32_t)buf[9 + alen] << 24);
++        /* CRC covers the bytes after the magic: cmd + arglen + args */
++        if (esp_rom_crc32_le(0, buf + 4, (size_t)(2 + alen)) != crc) {
++            memmove(buf, buf + 1, (size_t)(len - 1)); len--; continue;   /* resync */
++        }
++        parse_frame(buf);
++        parsed++;
++        len -= total;
++        if (len > 0) memmove(buf, buf + total, (size_t)len);
++    }
++    return parsed;
++}
++
++void sdr5_control_start(void) {
++    if (!started) { started = true; ESP_LOGI(CTL_TAG, "control reader ready (poll)"); }
++}
+diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
+new file mode 100644
+index 0000000..d5f831d
+--- /dev/null
++++ b/main/sdr5/sdr5_control.h
+@@ -0,0 +1,51 @@
++#ifndef SDR5_CONTROL_H
++#define SDR5_CONTROL_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++/*
++ * Host -> device control protocol ("S5C1"), device -> host acks ("S5A1").
++ *
++ * Request:  "S5C1" | cmd u8 | arglen u8 | args[arglen] | crc32 u32 LE
++ *           crc over the bytes after the magic.
++ * Ack:      "S5A1" | cmd u8 | status u8 | crc32 u32 LE
++ *           crc over the 6 bytes before it. status 0 = OK, else error.
++ *
++ * Commands:
++ *   SET_FREQ   0x01  arg = u32 LE centre MHz
++ *   SET_SPAN   0x02  arg = u8 span index (0..5; see rates[])
++ *   SET_GAIN   0x03  arg = u8 0..80 fixed, 255 = AGC
++ *   SET_RUN    0x04  arg = u8 0/1
++ *   SET_USB    0x07  arg = u8 0/1  enter/exit USB mode (stop DSP, listen)
++ *   ACQUIRE    0x06  arg = u16 LE n_frames, u32 LE centre MHz,
++ *                    u8 span index, u8 gain (0..80 or 255=AGC)
++ *           The device retunes to the given parameters, then captures exactly
++ *           n_frames spectrum frames and streams them as S5D1 records, then
++ *           stops. Streaming is otherwise off and never runs continuously.
++ */
++
++#define SDR5_CMD_SET_FREQ   0x01
++#define SDR5_CMD_SET_SPAN   0x02
++#define SDR5_CMD_SET_GAIN   0x03
++#define SDR5_CMD_SET_RUN    0x04
++#define SDR5_CMD_SET_USB    0x07
++#define SDR5_CMD_ACQUIRE    0x06
++
++#define SDR5_ACK_OK         0
++#define SDR5_ACK_ERR_PARAM  1
++#define SDR5_ACK_ERR_RANGE  2
++
++typedef struct {
++    uint8_t id;
++    uint8_t len;      /* number of bytes in arg[] */
++    uint8_t arg[8];   /* argument bytes (little-endian) */
++} sdr5_cmd_t;
++
++void sdr5_control_start(void);        /* init the reader (call once at boot) */
++int sdr5_control_poll(void);          /* one read + parse; call each main-loop iteration */
++bool sdr5_control_take(sdr5_cmd_t *out); /* non-blocking pop; false if empty */
++void sdr5_control_ack(uint8_t cmd, uint8_t status);
++
++#endif
 diff --git a/main/sdr5/sdr5_display.c b/main/sdr5/sdr5_display.c
 new file mode 100644
 index 0000000..5193ddf
@@ -1561,7 +2114,7 @@ index 0000000..b08a84f
 +void lcd_backlight_set(uint8_t duty);
 diff --git a/main/sdr5/sdr5_encoder.c b/main/sdr5/sdr5_encoder.c
 new file mode 100644
-index 0000000..412d6bc
+index 0000000..640bf10
 --- /dev/null
 +++ b/main/sdr5/sdr5_encoder.c
 @@ -0,0 +1,114 @@
@@ -1617,7 +2170,7 @@ index 0000000..412d6bc
 +        bool a = (read_ab() & 2) != 0;
 +        if (a && !prev_a) {
 +            bool b = (read_ab() & 1) != 0;
-+            int step = b ? +1 : -1; /* B high at A rising = clockwise */
++            int step = b ? -1 : +1; /* inverted: B high at A rising = -1 */
 +            taskENTER_CRITICAL(&enc_lock);
 +            net_acc += step;
 +            taskEXIT_CRITICAL(&enc_lock);
@@ -1681,17 +2234,18 @@ index 0000000..412d6bc
 +}
 diff --git a/main/sdr5/sdr5_encoder.h b/main/sdr5/sdr5_encoder.h
 new file mode 100644
-index 0000000..eaaa099
+index 0000000..9e78c77
 --- /dev/null
 +++ b/main/sdr5/sdr5_encoder.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
 +
 +/* One poll of the EC11: quadrature steps since the last poll, plus the push
-+ * button state. `net` is +n for clockwise detents, -n for counter-clockwise
-+ * (single detents normally). */
++ * button state. `net` is signed detents (single detents normally); the sign is
++ * inverted from the raw hardware convention so clockwise turns increase the
++ * selection / tune upward. */
 +typedef struct {
 +    int net;          /* signed detents since last poll (0 if none) */
 +    bool pressed;     /* button went down since last poll */
@@ -1841,7 +2395,7 @@ index 0000000..73779c6
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..63bdeea
+index 0000000..9460a44
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
 @@ -0,0 +1,55 @@
@@ -1898,7 +2452,7 @@ index 0000000..63bdeea
 +    buf[len - 2] = (crc >> 16) & 255;
 +    buf[len - 1] = (crc >> 24) & 255;
 +    ssize_t w = write(STDOUT_FILENO, buf, len);
-+    (void)w; /* backpressure/timeout is handled by the console driver */
++    (void)w; /* backpressure/timeout handled by the console driver */
 +}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644

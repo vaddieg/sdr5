@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_sleep.h"
+#include "esp_psram.h"
 #include "driver/rtc_io.h"
 #include "esp_private/esp_clk.h"
 #include "esp_timer.h"
@@ -850,7 +851,11 @@ static void splash_row(int y, uint16_t *row, void *ctx) {
 void sdr5_early_init(void) {
     app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
     assert(app);
-    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
+    /* Waterfall history is large (38 KB) and not in the hot DSP path, so put
+     * it in PSRAM to keep internal RAM free for the DSP buffers. Fall back to
+     * internal RAM if PSRAM is not present/working. */
+    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_SPIRAM);
+    if (!app->wf) app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
     assert(app->wf);
     colours_init();
     encoder_init();
@@ -1048,27 +1053,16 @@ static void show_usb_screen(void) {
     lcd_draw_rows(0, H, splash_row, NULL);
 }
 
-/* Show a static "sleeping" screen, then drop into deep sleep. The push
- * button (GPIO0, an RTC GPIO) is the wake source: a press grounds the pin
- * (low) and wakes the chip, which reboots from scratch (no state is kept).
- * The menu action fires on key-up, so the button is already released (high)
- * by the time we sleep and won't immediately re-trigger the low-level wake. */
-static void power_off(void) {
+/* Show a static "sleeping" screen, then drop into deep sleep. */
+static void sdr5_power_off(void) {
     app->ntext = 0;
     text_add(16, 12, 3, c_accent, "POWER OFF");
     text_add(16, 50, 1, c_text, "ENTERING DEEP SLEEP");
     text_add(16, 66, 1, c_dim, "PRESS BUTTON TO WAKE UP");
     lcd_draw_rows(0, H, splash_row, NULL);
-
-    /* Give the frame a moment to hit the panel and the button debounce to
-     * settle, so we never sleep with the pin still held low. */
     vTaskDelay(pdMS_TO_TICKS(300));
-
-    /* Configure the button pad as an RTC GPIO with a pull-up (released =
-     * high) and wake on the low level (pressed). The C5 uses the ext1 pin-
-     * mask wake source (no ext0). */
     rtc_gpio_pullup_en((gpio_num_t)SDR5_ENC_SW);
-    esp_sleep_enable_ext1_wakeup(1ULL << SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_sleep_enable_ext1_wakeup(SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
     esp_deep_sleep_start(); /* does not return */
 }
 
@@ -1298,7 +1292,7 @@ static void handle_menu(encoder_t *e) {
                 app->menu_open = false;
                 break;
             case ITEM_SLEEP:
-                power_off();
+                sdr5_power_off();
                 break;
             default:
                 break;
