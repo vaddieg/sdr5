@@ -62,8 +62,9 @@ static const char *TAG = "sdr5";
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
 #define HOLD_LONG_MS   800  /* press this long = "long press" */
-#define GUARD_MARGIN_DB 8.0f  /* a peak must sit this far above the guard floor */
+#define GUARD_MARGIN_DB 8.0f  /* a bin must sit this far above its own baseline */
 #define GUARD_STEADY    8     /* ...for this many consecutive frames (steady) */
+#define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 
 /* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
  * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -209,8 +210,9 @@ typedef struct {
     /* Guard mode: watch the current freq+span for a steady signal. */
     bool guard_mode;
     bool guard_detected;         /* latched: a signal was found */
-    int guard_steady;            /* consecutive frames above the guard floor */
-    float guard_floor;           /* baseline noise floor captured at guard start */
+    int guard_steady;            /* consecutive frames with excess above margin */
+    float guard_base[W];         /* per-bin baseline spectrum (dB), averaged at start */
+    int guard_base_n;            /* how many frames folded into guard_base so far */
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
@@ -1136,16 +1138,8 @@ static void set_guard_mode(bool on) {
     app->guard_mode = on;
     app->guard_detected = false;
     app->guard_steady = 0;
-    if (on) {
-        /* Establish the baseline noise floor from a fresh capture. */
-        const uint32_t *s = NULL;
-        uint32_t us = 0;
-        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
-            spectrum_from_samples(s, SAMPLES);
-            update_scale();
-        }
-        app->guard_floor = app->floor_db;
-    }
+    app->guard_base_n = 0; /* baseline is accumulated over the first frames */
+    memset(app->guard_base, 0, sizeof(app->guard_base));
     app->redraw_full = true;
 }
 
@@ -1173,8 +1167,11 @@ static void show_guard_screen(void) {
         text_add(16, 128, 1, c_text, "PRESS BUTTON TO EXIT GUARD");
     } else {
         text_add(16, 82, 3, c_accent, "GUARDING...");
-        text_add(16, 126, 1, c_dim, "WATCHING FOR A STEADY SIGNAL");
-        text_add(16, 142, 1, c_dim, "ABOVE THE NOISE FLOOR");
+        if (app->guard_base_n < GUARD_BASE_FRAMES)
+            text_add(16, 126, 1, c_dim, "MEASURING LOCAL SPECTRUM");
+        else
+            text_add(16, 126, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
+        text_add(16, 142, 1, c_dim, "ABOVE THE LOCAL BASELINE");
         text_add(16, 168, 1, c_dim, "PRESS BUTTON FOR MENU");
     }
     lcd_draw_rows(0, H, splash_row, NULL);
@@ -1560,13 +1557,25 @@ void sdr5_app_run(void) {
                 if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
                     spectrum_from_samples(s, SAMPLES);
                     update_scale();
-                    float peak = app->col_db[0];
-                    for (int x = 1; x < W; x++)
-                        if (app->col_db[x] > peak) peak = app->col_db[x];
-                    if (peak > app->guard_floor + GUARD_MARGIN_DB) {
-                        if (++app->guard_steady >= GUARD_STEADY) app->guard_detected = true;
+                    if (app->guard_base_n < GUARD_BASE_FRAMES) {
+                        /* Building the per-bin baseline (averaged spectrum line).
+                         * Static spurs/peaks are folded in here, so they don't
+                         * count as a signal later. */
+                        for (int x = 0; x < W; x++) app->guard_base[x] += app->col_db[x];
+                        if (++app->guard_base_n == GUARD_BASE_FRAMES)
+                            for (int x = 0; x < W; x++) app->guard_base[x] /= GUARD_BASE_FRAMES;
                     } else {
-                        app->guard_steady = 0;
+                        /* Detect: any bin that rises above ITS OWN baseline. */
+                        float excess = app->col_db[0] - app->guard_base[0];
+                        for (int x = 1; x < W; x++) {
+                            float e = app->col_db[x] - app->guard_base[x];
+                            if (e > excess) excess = e;
+                        }
+                        if (excess > GUARD_MARGIN_DB) {
+                            if (++app->guard_steady >= GUARD_STEADY) app->guard_detected = true;
+                        } else {
+                            app->guard_steady = 0;
+                        }
                     }
                 }
             }
