@@ -1128,11 +1128,11 @@ static void show_usb_screen(void) {
     lcd_draw_rows(0, H, splash_row, NULL);
 }
 
-static void show_guard_screen(void);
+static void guard_screen_text(void);
 
 /* Guard mode: watch the current freq+span for a steady signal that rises
- * above the noise floor. The spectrum + waterfall are hidden; a big status
- * message is shown instead. */
+ * above the local spectrum. The spectrum + waterfall are hidden; a big status
+ * message is shown instead. Builds the text; the caller draws it. */
 static void set_guard_mode(bool on) {
     if (app->guard_mode == on) return;
     app->guard_mode = on;
@@ -1143,7 +1143,7 @@ static void set_guard_mode(bool on) {
     app->redraw_full = true;
 }
 
-static void show_guard_screen(void) {
+static void guard_screen_text(void) {
     char b[24];
     app->ntext = 0;
     /* status line: the guarded settings */
@@ -1172,9 +1172,8 @@ static void show_guard_screen(void) {
         else
             text_add(16, 126, 1, c_dim, "WATCHING FOR A NEW SIGNAL");
         text_add(16, 142, 1, c_dim, "ABOVE THE LOCAL BASELINE");
-        text_add(16, 168, 1, c_dim, "PRESS BUTTON FOR MENU");
+        text_add(16, 168, 1, c_dim, "SHORT PRESS EXIT  LONG MENU");
     }
-    lcd_draw_rows(0, H, splash_row, NULL);
 }
 
 /* Show a static "sleeping" screen, then drop into deep sleep. */
@@ -1514,10 +1513,10 @@ void sdr5_app_run(void) {
             handle_menu(&e);
         else if (app->guard_mode) {
             if (e.released) {
-                if (app->guard_detected)
-                    set_guard_mode(false); /* found it - exit and show the spectrum */
+                if (e.held_ms >= HOLD_LONG_MS)
+                    menu_open_as(false);   /* long press: open the menu to adjust */
                 else
-                    menu_open_as(false);    /* not found - open the menu */
+                    set_guard_mode(false); /* short press: exit guard */
             }
         } else if (!app->usb_mode)
             handle_encoder(&e);
@@ -1551,7 +1550,7 @@ void sdr5_app_run(void) {
         /* Guard mode: keep capturing to detect a steady signal, but show only
          * the status (spectrum + waterfall are off). */
         if (app->guard_mode) {
-            if (!app->guard_detected) {
+            if (!app->menu_open && !app->guard_detected) {
                 const uint32_t *s = NULL;
                 uint32_t us = 0;
                 if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
@@ -1579,7 +1578,11 @@ void sdr5_app_run(void) {
                     }
                 }
             }
-            show_guard_screen();
+            if (app->menu_open)
+                build_text();       /* status bar + menu list, over a blank field */
+            else
+                guard_screen_text();
+            lcd_draw_rows(0, H, splash_row, NULL);
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
