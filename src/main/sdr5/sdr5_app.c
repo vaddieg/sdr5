@@ -1060,9 +1060,14 @@ static void sdr5_power_off(void) {
     text_add(16, 50, 1, c_text, "ENTERING DEEP SLEEP");
     text_add(16, 66, 1, c_dim, "PRESS BUTTON TO WAKE UP");
     lcd_draw_rows(0, H, splash_row, NULL);
+    /* Brief window to show the message + let the button bounce settle (so we
+     * never sleep with the pin still low and immediately re-trigger the wake). */
     vTaskDelay(pdMS_TO_TICKS(300));
+    lcd_sleep(); /* backlight off + ST7789 sleep-in */
     rtc_gpio_pullup_en((gpio_num_t)SDR5_ENC_SW);
-    esp_sleep_enable_ext1_wakeup(SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
+    /* io_mask is a *bitmask of GPIO numbers* (bit N = pin N), so a pin must be
+     * shifted. For GPIO0 the bare pin number (0) would select no pins. */
+    esp_sleep_enable_ext1_wakeup(1ULL << SDR5_ENC_SW, ESP_EXT1_WAKEUP_ANY_LOW);
     esp_deep_sleep_start(); /* does not return */
 }
 

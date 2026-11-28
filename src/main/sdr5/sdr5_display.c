@@ -175,3 +175,12 @@ void lcd_backlight_set(uint8_t duty) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
+
+/* Power the display down for deep sleep: backlight off, then put the ST7789
+ * into Sleep-In so its standby current drops to microamps (GRAM is retained,
+ * but we re-init on the next boot anyway). */
+void lcd_sleep(void) {
+    lcd_backlight_set(0);
+    lcd_cmd(0x28, NULL, 0); /* DISPOFF */
+    lcd_cmd(0x10, NULL, 0); /* SLEEPIN */
+}

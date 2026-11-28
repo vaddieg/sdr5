@@ -25,3 +25,6 @@ void lcd_fill(uint16_t color);
 /* Backlight PWM (0 = off, 255 = full). */
 void lcd_backlight_init(void);
 void lcd_backlight_set(uint8_t duty);
+
+/* Turn the panel + backlight off (before deep sleep). */
+void lcd_sleep(void);
