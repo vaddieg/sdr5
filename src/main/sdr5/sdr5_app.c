@@ -806,19 +806,8 @@ static void build_text(void) {
     snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
     text_add(104, 2, 1, c_text, b);
 
-    int bw = bw_values[app->bw_idx];
-    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
-    else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
-    else snprintf(b, sizeof(b), "BW %dM", bw);
-    text_add(156, 2, 1, c_text, b);
-
-    int lpf = lpf_values[app->lpf_idx];
-    if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");
-    else snprintf(b, sizeof(b), "LPF %d", lpf);
-    text_add(202, 2, 1, c_text, b);
-
     snprintf(b, sizeof(b), "REF %+d", ref_steps[app->ref_idx]);
-    text_add(254, 2, 1, c_text, b);
+    text_add(156, 2, 1, c_text, b);
 
     if (app->agc)
         snprintf(b, sizeof(b), "GAIN AGC");
@@ -827,12 +816,25 @@ static void build_text(void) {
     else
         snprintf(b, sizeof(b), "GAIN %u", gain_steps[app->gain_idx]);
     text_add(104, 11, 1, c_accent, b);
-    if (app->paused)
-        text_add(156, 11, 1, c_warn, "PAUSED");
-    else if (app->peak_hold)
-        text_add(156, 11, 1, c_peak, "PEAK");
+
+    /* RF filter chain on the second row. */
+    int bw = bw_values[app->bw_idx];
+    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
+    else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
+    else snprintf(b, sizeof(b), "BW %dM", bw);
+    text_add(156, 11, 1, c_text, b);
+
+    int lpf = lpf_values[app->lpf_idx];
+    if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");
+    else snprintf(b, sizeof(b), "LPF %d", lpf);
+    text_add(202, 11, 1, c_text, b);
+
     if (sdr_stream_enabled())
-        text_add(200, 11, 1, c_chan, "STREAM");
+        text_add(250, 11, 1, c_chan, "STREAM");
+    else if (app->paused)
+        text_add(250, 11, 1, c_warn, "PAUSED");
+    else if (app->peak_hold)
+        text_add(250, 11, 1, c_peak, "PEAK");
 
     if (app->msg_until_ms > now_ms())
         text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
