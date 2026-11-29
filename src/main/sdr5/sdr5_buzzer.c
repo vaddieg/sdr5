@@ -14,6 +14,9 @@
 #define BUZ_DUTY    (1u << 12) /* 50% of 2^13 */
 
 static bool s_inited;
+static bool s_enabled = true; /* SOUND on/off (menu) */
+
+void sdr5_buzzer_set_enabled(bool on) { s_enabled = on; }
 
 void sdr5_buzzer_init(void) {
     if (s_inited) return;
@@ -44,6 +47,7 @@ void sdr5_buzzer_off(void) {
 }
 
 static void beep_duty(uint32_t freq_hz, uint32_t ms, uint32_t duty) {
+    if (!s_enabled) return;
     if (!s_inited) sdr5_buzzer_init();
     if (!s_inited) return;
     if (freq_hz < 120) freq_hz = 120;

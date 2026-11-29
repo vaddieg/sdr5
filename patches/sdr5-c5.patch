@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..edaf0b1
+index 0000000..f1a3f60
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1704 @@
+@@ -0,0 +1,1716 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -473,6 +473,7 @@ index 0000000..edaf0b1
 +    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
 +    ITEM_GUARD, /* guard the current freq+span for a steady signal */
 +    ITEM_DETECT, /* which detection pattern guard mode uses */
++    ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
 +    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
 +    ITEM_SAVE, /* save current settings to a slot */
 +    ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -510,6 +511,7 @@ index 0000000..edaf0b1
 +    bool guard_mode;
 +    bool guard_detected;         /* latched: a signal was found */
 +    int detect;                  /* effective detection pattern (DET_*) */
++    bool sound_on;               /* buzzer enabled (menu SOUND on/off) */
 +    bool guard_ring[DET_MAX_WIN]; /* ring of recent signal-frame results */
 +    int guard_ring_pos;          /* next write index in guard_ring */
 +    int guard_ring_n;            /* how many results are in the ring */
@@ -1096,6 +1098,9 @@ index 0000000..edaf0b1
 +                break;
 +            case ITEM_DETECT:
 +                snprintf(item, sizeof(item), "DETECT: %s", det_names[app->detect]);
++                break;
++            case ITEM_SOUND:
++                snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
 +                break;
 +            case ITEM_SLEEP:
 +                snprintf(item, sizeof(item), "POWER OFF");
@@ -1745,6 +1750,12 @@ index 0000000..edaf0b1
 +                app->detect = (app->detect + 1) % DET_COUNT;
 +                app->redraw_full = true;
 +                break;
++            case ITEM_SOUND:
++                app->sound_on = !app->sound_on;
++                sdr5_buzzer_set_enabled(app->sound_on);
++                if (app->sound_on) sdr5_buzzer_beep(1200, 40); /* confirm it works */
++                app->redraw_full = true;
++                break;
 +            case ITEM_SLEEP:
 +                sdr5_power_off();
 +                break;
@@ -1802,6 +1813,7 @@ index 0000000..edaf0b1
 +    app->tuned_mhz = app->target_mhz = presets[0].mhz;
 +    app->preset_idx = 0;
 +    app->detect = presets[0].det; /* seed the detection pattern */
++    app->sound_on = true;         /* buzzer on by default */
 +    sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
 +    sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
 +    sdr_tune(app->tuned_mhz);
@@ -2162,10 +2174,10 @@ index 0000000..2483039
 +#define LCD_Y_OFFSET 0
 diff --git a/main/sdr5/sdr5_buzzer.c b/main/sdr5/sdr5_buzzer.c
 new file mode 100644
-index 0000000..d21f912
+index 0000000..35906c7
 --- /dev/null
 +++ b/main/sdr5/sdr5_buzzer.c
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,76 @@
 +#include "sdr5_buzzer.h"
 +#include "sdr5_board.h"
 +
@@ -2182,6 +2194,9 @@ index 0000000..d21f912
 +#define BUZ_DUTY    (1u << 12) /* 50% of 2^13 */
 +
 +static bool s_inited;
++static bool s_enabled = true; /* SOUND on/off (menu) */
++
++void sdr5_buzzer_set_enabled(bool on) { s_enabled = on; }
 +
 +void sdr5_buzzer_init(void) {
 +    if (s_inited) return;
@@ -2212,6 +2227,7 @@ index 0000000..d21f912
 +}
 +
 +static void beep_duty(uint32_t freq_hz, uint32_t ms, uint32_t duty) {
++    if (!s_enabled) return;
 +    if (!s_inited) sdr5_buzzer_init();
 +    if (!s_inited) return;
 +    if (freq_hz < 120) freq_hz = 120;
@@ -2240,19 +2256,21 @@ index 0000000..d21f912
 +}
 diff --git a/main/sdr5/sdr5_buzzer.h b/main/sdr5/sdr5_buzzer.h
 new file mode 100644
-index 0000000..a4d9b30
+index 0000000..41d100b
 --- /dev/null
 +++ b/main/sdr5/sdr5_buzzer.h
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +#pragma once
 +/* sdr5 passive buzzer: driven with LEDC PWM on SDR5_BUZZER (see sdr5_board.h).
 + * One buzzer lead to 3V3, the other to the GPIO. The tone is the PWM
 + * frequency; 50% duty. Uses LEDC TIMER_1/CHANNEL_1 (the backlight owns
 + * TIMER_0/CHANNEL_0). */
 +
++#include <stdbool.h>
 +#include <stdint.h>
 +
 +void sdr5_buzzer_init(void);            /* configure the PWM channel (idempotent) */
++void sdr5_buzzer_set_enabled(bool on);  /* gate all sounds (menu SOUND on/off) */
 +void sdr5_buzzer_off(void);             /* silence */
 +void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms); /* play a tone, then silence */
 +void sdr5_buzzer_click(void);           /* a very short tick (encoder detent) */

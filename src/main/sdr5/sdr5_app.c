@@ -197,6 +197,7 @@ typedef enum {
     ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
+    ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -234,6 +235,7 @@ typedef struct {
     bool guard_mode;
     bool guard_detected;         /* latched: a signal was found */
     int detect;                  /* effective detection pattern (DET_*) */
+    bool sound_on;               /* buzzer enabled (menu SOUND on/off) */
     bool guard_ring[DET_MAX_WIN]; /* ring of recent signal-frame results */
     int guard_ring_pos;          /* next write index in guard_ring */
     int guard_ring_n;            /* how many results are in the ring */
@@ -820,6 +822,9 @@ static void menu_text(void) {
                 break;
             case ITEM_DETECT:
                 snprintf(item, sizeof(item), "DETECT: %s", det_names[app->detect]);
+                break;
+            case ITEM_SOUND:
+                snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
             case ITEM_SLEEP:
                 snprintf(item, sizeof(item), "POWER OFF");
@@ -1469,6 +1474,12 @@ static void handle_menu(encoder_t *e) {
                 app->detect = (app->detect + 1) % DET_COUNT;
                 app->redraw_full = true;
                 break;
+            case ITEM_SOUND:
+                app->sound_on = !app->sound_on;
+                sdr5_buzzer_set_enabled(app->sound_on);
+                if (app->sound_on) sdr5_buzzer_beep(1200, 40); /* confirm it works */
+                app->redraw_full = true;
+                break;
             case ITEM_SLEEP:
                 sdr5_power_off();
                 break;
@@ -1526,6 +1537,7 @@ void sdr5_app_run(void) {
     app->tuned_mhz = app->target_mhz = presets[0].mhz;
     app->preset_idx = 0;
     app->detect = presets[0].det; /* seed the detection pattern */
+    app->sound_on = true;         /* buzzer on by default */
     sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
     sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
     sdr_tune(app->tuned_mhz);
