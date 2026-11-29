@@ -59,6 +59,7 @@ static const char *TAG = "sdr5";
 #define RANGE_DB      65.0f /* vertical span of the spectrum and the colour map */
 #define WF_AVG        3     /* frames averaged into one waterfall row */
 #define FLOOR_BELOW   10.0f /* noise floor sits this far above the bottom */
+#define ABS_BOTTOM_DB -65.0f /* fixed-gain: absolute window bottom (top = 0 dBFS) */
 #define SAMPLES       SDR_MAX_SAMPLES
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
@@ -612,7 +613,10 @@ static void update_scale(void) {
          * makes the dB labels and the waterfall colours drift on pure noise. */
         app->floor_db += 0.10f * (floor_now - app->floor_db);
     }
-    app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
+    if (app->agc)
+        app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
+    else
+        app->bottom_db = ABS_BOTTOM_DB + ref_steps[app->ref_idx]; /* absolute dBFS */
     app->top_db = app->bottom_db + RANGE_DB;
     memset(app->grid_row, 0, sizeof(app->grid_row));
     for (float db = ceilf(app->bottom_db / 10.0f) * 10.0f; db < app->top_db; db += 10.0f) {
@@ -1464,6 +1468,7 @@ static void handle_menu(encoder_t *e) {
                  * (= sdr_gain_max(), only when it's above the top step), then
                  * AGC, then wrap to the lowest step. */
                 unsigned count = gain_step_count();
+                bool was_agc = app->agc;
                 if (app->agc) {
                     app->agc = false;
                     app->gain_idx = 0;
@@ -1477,7 +1482,9 @@ static void handle_menu(encoder_t *e) {
                     app->agc = true; /* top step, no separate max */
                 }
                 apply_gain();
-                wf_clear();
+                if (app->agc != was_agc) wf_clear(); /* only on AGC<->fixed switch: the
+                 * scale basis changes. A fixed-gain level change keeps the absolute
+                 * scale, so the waterfall history stays valid. */
                 break;
             }
             case ITEM_PEAK:
