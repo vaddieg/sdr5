@@ -1027,6 +1027,35 @@ static void upres_save(void) {
     nvs_close(h);
 }
 
+/* ---------- persisted settings (brightness + sound), NVS namespace "sdr5" ---------- */
+typedef struct {
+    uint8_t magic;      /* = 1 when valid */
+    uint8_t bright_idx; /* index into bright_steps[] */
+    uint8_t sound_on;   /* buzzer enabled */
+    uint8_t reserved;
+} sdr5_settings_t;
+
+static void settings_load(void) {
+    nvs_handle_t h;
+    if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
+    size_t len = sizeof(sdr5_settings_t);
+    sdr5_settings_t s;
+    if (nvs_get_blob(h, "settings", &s, &len) == ESP_OK && s.magic == 1) {
+        if (s.bright_idx < BRIGHT_STEPS) app->bright_idx = s.bright_idx;
+        app->sound_on = s.sound_on != 0;
+    }
+    nvs_close(h);
+}
+
+static void settings_save(void) {
+    nvs_handle_t h;
+    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) return;
+    sdr5_settings_t s = { 1, (uint8_t)app->bright_idx, app->sound_on ? 1 : 0, 0 };
+    nvs_set_blob(h, "settings", &s, sizeof(s));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 static void capture_current(user_preset_t *p) {
     p->mhz = app->tuned_mhz;
     p->rate_idx = app->rate_idx;
@@ -1461,6 +1490,7 @@ static void handle_menu(encoder_t *e) {
             case ITEM_BRIGHT:
                 app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
                 lcd_backlight_set(bright_steps[app->bright_idx]);
+                settings_save();
                 break;
             case ITEM_USB:
                 set_usb_mode(!app->usb_mode);
@@ -1477,6 +1507,7 @@ static void handle_menu(encoder_t *e) {
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
+                settings_save();
                 if (app->sound_on) sdr5_buzzer_beep(1200, 40); /* confirm it works */
                 app->redraw_full = true;
                 break;
@@ -1538,6 +1569,9 @@ void sdr5_app_run(void) {
     app->preset_idx = 0;
     app->detect = presets[0].det; /* seed the detection pattern */
     app->sound_on = true;         /* buzzer on by default */
+    settings_load();              /* restore persisted brightness + sound */
+    lcd_backlight_set(bright_steps[app->bright_idx]);
+    sdr5_buzzer_set_enabled(app->sound_on);
     sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
     sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
     sdr_tune(app->tuned_mhz);
