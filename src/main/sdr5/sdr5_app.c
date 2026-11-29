@@ -104,15 +104,16 @@ typedef struct {
     int   window;     /* ...counted over this many recent frames */
 } det_profile_t;
 
-enum { DET_WIDE, DET_NARROW, DET_INTERMITTENT, DET_HUNT, DET_COUNT };
+enum { DET_WIDE, DET_NARROW, DET_INTERMITTENT, DET_HUNT, DET_RADAR, DET_COUNT };
 static const det_profile_t det_profiles[DET_COUNT] = {
     [DET_WIDE]         = { 4.0f, 4, 8,  8  }, /* Wi-Fi, LTE/5G, DAB */
     [DET_NARROW]       = { 6.0f, 1, 8,  8  }, /* CW, narrow carrier, beacon */
     [DET_INTERMITTENT] = { 4.0f, 4, 5, 20  }, /* pulsed, duty-cycled, bursts */
     [DET_HUNT]         = { 4.0f, 3, 3, 15  }, /* sensitive: any >=1 MHz signal, no FP on noise */
+    [DET_RADAR]        = { 15.0f, 4, 3, 15  }, /* DFS radar: tall narrow burst, high margin */
 };
 static const char *const det_names[DET_COUNT] = {
-    "WIDE", "NARROW", "INTERMITTENT", "HUNT"
+    "WIDE", "NARROW", "INTERMITTENT", "HUNT", "RADAR"
 };
 
 typedef struct {
@@ -133,8 +134,8 @@ static const preset_t presets[] = {
      * (ch 52 UNII-2e, ch 100 UNII-2) and UNII-3. 40 MHz span covers the
      * channel and its neighbours. */
     {5180, 1, "WIFI 36", "UNII-1", DET_WIDE},
-    {5260, 1, "WIFI 52", "UNII-2E DFS", DET_WIDE},
-    {5500, 1, "WIFI 100", "UNII-2 DFS", DET_WIDE},
+    {5260, 1, "WIFI 52", "UNII-2E DFS", DET_RADAR},
+    {5500, 1, "WIFI 100", "UNII-2 DFS", DET_RADAR},
     {5745, 1, "WIFI 149", "UNII-3", DET_WIDE},
     {5805, 1, "WIFI 161", "UNII-3 HI", DET_WIDE},
     {2402, 3, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
