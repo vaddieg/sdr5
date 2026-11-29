@@ -270,7 +270,7 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..5cb4277
+index 0000000..049d5bd
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1760 @@
@@ -386,7 +386,7 @@ index 0000000..5cb4277
 +    [DET_NARROW]       = { 6.0f, 1, 8,  8  }, /* CW, narrow carrier, beacon */
 +    [DET_INTERMITTENT] = { 4.0f, 4, 5, 20  }, /* pulsed, duty-cycled, bursts */
 +    [DET_HUNT]         = { 4.0f, 3, 3, 15  }, /* sensitive: any >=1 MHz signal, no FP on noise */
-+    [DET_RADAR]        = { 15.0f, 4, 3, 15  }, /* DFS radar: tall narrow burst, high margin */
++    [DET_RADAR]        = { 20.0f, 4, 3, 15  }, /* DFS radar: tall narrow burst, high margin */
 +};
 +static const char *const det_names[DET_COUNT] = {
 +    "WIDE", "NARROW", "INTERMITTENT", "HUNT", "RADAR"

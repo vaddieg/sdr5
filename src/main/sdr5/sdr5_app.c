@@ -110,7 +110,7 @@ static const det_profile_t det_profiles[DET_COUNT] = {
     [DET_NARROW]       = { 6.0f, 1, 8,  8  }, /* CW, narrow carrier, beacon */
     [DET_INTERMITTENT] = { 4.0f, 4, 5, 20  }, /* pulsed, duty-cycled, bursts */
     [DET_HUNT]         = { 4.0f, 3, 3, 15  }, /* sensitive: any >=1 MHz signal, no FP on noise */
-    [DET_RADAR]        = { 15.0f, 4, 3, 15  }, /* DFS radar: tall narrow burst, high margin */
+    [DET_RADAR]        = { 20.0f, 4, 3, 15  }, /* DFS radar: tall narrow burst, high margin */
 };
 static const char *const det_names[DET_COUNT] = {
     "WIDE", "NARROW", "INTERMITTENT", "HUNT", "RADAR"
