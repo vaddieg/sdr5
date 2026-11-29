@@ -56,6 +56,11 @@ void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms) {
     sdr5_buzzer_off();
 }
 
+void sdr5_buzzer_click(void) {
+    /* A short, high tick for tactile feedback on each encoder detent. */
+    sdr5_buzzer_beep(3000, 15);
+}
+
 void sdr5_buzzer_alert(void) {
     sdr5_buzzer_beep(1800, 90);
     sdr5_buzzer_beep(2400, 140);

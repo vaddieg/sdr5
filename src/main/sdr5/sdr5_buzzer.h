@@ -9,4 +9,5 @@
 void sdr5_buzzer_init(void);            /* configure the PWM channel (idempotent) */
 void sdr5_buzzer_off(void);             /* silence */
 void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms); /* play a tone, then silence */
+void sdr5_buzzer_click(void);           /* a very short tick (encoder detent) */
 void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */

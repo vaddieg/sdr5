@@ -1534,6 +1534,10 @@ void sdr5_app_run(void) {
     for (;;) {
         encoder_poll(&e);
 
+        /* Tactile tick on each encoder detent (skipped during a USB session). */
+        if (e.net != 0 && !app->usb_mode)
+            sdr5_buzzer_click();
+
         /* Battery: sample once a minute (the sense path is only enabled while
          * reading). Refresh the status bar when the value changes. */
         if (now_ms() - app->batt_last_ms >= 60000) {
