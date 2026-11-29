@@ -43,22 +43,27 @@ void sdr5_buzzer_off(void) {
     ledc_update_duty(BUZ_MODE, BUZ_CH);
 }
 
-void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms) {
+static void beep_duty(uint32_t freq_hz, uint32_t ms, uint32_t duty) {
     if (!s_inited) sdr5_buzzer_init();
     if (!s_inited) return;
     if (freq_hz < 120) freq_hz = 120;
     if (freq_hz > 20000) freq_hz = 20000;
     if (ms == 0) ms = 50;
     ledc_set_freq(BUZ_MODE, BUZ_TIMER, freq_hz);
-    ledc_set_duty(BUZ_MODE, BUZ_CH, BUZ_DUTY);
+    ledc_set_duty(BUZ_MODE, BUZ_CH, duty);
     ledc_update_duty(BUZ_MODE, BUZ_CH);
     vTaskDelay(pdMS_TO_TICKS(ms));
     sdr5_buzzer_off();
 }
 
+void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms) {
+    beep_duty(freq_hz, ms, BUZ_DUTY); /* 50% duty (full volume) */
+}
+
 void sdr5_buzzer_click(void) {
-    /* A short, high tick for tactile feedback on each encoder detent. */
-    sdr5_buzzer_beep(3000, 15);
+    /* A light, very short tick for tactile feedback on each encoder detent.
+     * Low duty (less drive) + short duration keeps it quiet. */
+    beep_duty(3000, 5, BUZ_DUTY / 3); /* ~33% duty, 5 ms */
 }
 
 void sdr5_buzzer_alert(void) {
