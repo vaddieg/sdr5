@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..c10a052
+index 0000000..f8a7d51
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1760 @@
+@@ -0,0 +1,1758 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -401,20 +401,18 @@ index 0000000..c10a052
 +/* The first entry is where the app starts. The C5 PLL locks best near
 + * 2.4 GHz and 5 GHz; cellular bands work where the radio allows. */
 +static const preset_t presets[] = {
++    /* 2.4 GHz: the whole-band HUNT preset already spans ch 1-13, so one
++     * specific channel (1) is enough; the old ch 6/11/13 were within 25 MHz of
++     * it and redundant. */
 +    {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND", DET_HUNT},
-+    {2412, 1, "WIFI CH 1", "", DET_WIDE},
-+    {2437, 1, "WIFI CH 6", "", DET_WIDE},
-+    {2462, 1, "WIFI CH 11", "", DET_WIDE},
-+    {2472, 1, "WIFI CH 13", "EU/JAPAN", DET_WIDE},
-+    /* 5 GHz Wi-Fi, grouped right after the 2.4 GHz channels. */
-+    {5180, 1, "WIFI 36", "5 GHZ", DET_WIDE},
-+    {5200, 1, "WIFI 40", "5 GHZ", DET_WIDE},
-+    {5220, 1, "WIFI 44", "5 GHZ", DET_WIDE},
-+    {5240, 1, "WIFI 48", "5 GHZ", DET_WIDE},
++    {2412, 1, "WIFI CH 1", "2.4 LOW", DET_WIDE},
++    /* 5 GHz: one representative per distinct sub-band, including the DFS
++     * UNII-2 band (ch 100) that was missing. 40 MHz span covers the channel
++     * and its neighbours without the adjacent channels being redundant. */
++    {5180, 1, "WIFI 36", "UNII-1", DET_WIDE},
++    {5500, 1, "WIFI 100", "UNII-2 DFS", DET_WIDE},
 +    {5745, 1, "WIFI 149", "UNII-3", DET_WIDE},
-+    {5765, 1, "WIFI 153", "UNII-3", DET_WIDE},
-+    {5785, 1, "WIFI 157", "UNII-3", DET_WIDE},
-+    {5805, 1, "WIFI 161", "UNII-3", DET_WIDE},
++    {5805, 1, "WIFI 161", "UNII-3 HI", DET_WIDE},
 +    {2402, 3, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
 +    {2426, 3, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
 +    {2480, 3, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
