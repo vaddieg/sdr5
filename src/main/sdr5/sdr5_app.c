@@ -901,10 +901,10 @@ static void build_text(void) {
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
-        /* 5 GHz band starts: ch 36 (5170), 100 (5490), 149 (5745). */
-        static const int f[] = {5170, 5490, 5745};
-        static const char *n[] = {"36", "100", "149"};
-        for (int i = 0; i < 3; i++) {
+        /* Common 5 GHz channels (correct centers; matches the major marks). */
+        static const int f[] = {5180, 5260, 5500, 5745, 5805};
+        static const char *n[] = {"36", "52", "100", "149", "161"};
+        for (int i = 0; i < 5; i++) {
             int x = freq_to_x((float)f[i]);
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
