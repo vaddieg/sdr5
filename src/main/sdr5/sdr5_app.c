@@ -151,6 +151,8 @@ static const preset_t presets[] = {
     {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
     {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
     {915, 1, "LORA 915", "US 902-928", DET_INTERMITTENT},
+    /* Analog FPV video — the old low band (1285-1315 MHz), wide carrier. */
+    {1300, 1, "FPV 1.3G", "ANALOG VIDEO", DET_WIDE},
     {1890, 1, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
     {1960, 0, "PCS 1900", "US TOWERS", DET_WIDE},
     {2140, 0, "LTE B1", "2100 DL", DET_WIDE},
@@ -603,12 +605,11 @@ static void update_scale(void) {
     qsort(sorted, W, sizeof(float), cmp_float);
     float floor_now = sorted[W / 4];
     if (app->floor_db < -500.0f) {
-        app->floor_db = floor_now;
-    } else if (fabsf(floor_now - app->floor_db) > 0.5f) {
-        /* Chase the floor only past a small deadband: otherwise the smoothed
-         * estimate nudges the scale a fraction of a pixel every frame and the
-         * dB labels/gridlines snap 1 px at random. A real change (>0.5 dB) is
-         * still tracked, just smoothly. */
+        app->floor_db = floor_now;      /* seed from the first frame */
+    } else if (app->agc && fabsf(floor_now - app->floor_db) > 0.5f) {
+        /* AGC: the level moves, so track the floor (deadband keeps it smooth).
+         * Fixed gain: the noise floor is stable, so HOLD the scale. Chasing it
+         * makes the dB labels and the waterfall colours drift on pure noise. */
         app->floor_db += 0.10f * (floor_now - app->floor_db);
     }
     app->bottom_db = app->floor_db - FLOOR_BELOW + ref_steps[app->ref_idx];
@@ -1003,6 +1004,7 @@ static void apply_gain(void) {
     unsigned code = (app->gain_idx >= GAIN_STEPS) ? sdr_gain_max() : gain_steps[app->gain_idx];
     if (!app->agc && code > sdr_gain_max()) code = sdr_gain_max();
     if (!sdr_gain_set(!app->agc, code)) show_message("GAIN ERR");
+    app->floor_db = -1000.0f; /* re-seed the scale for the new level (fixed gain) */
 }
 
 /* ---------- user presets (8 slots, persisted in NVS) ---------- */
