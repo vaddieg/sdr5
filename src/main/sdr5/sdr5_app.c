@@ -33,6 +33,7 @@
 
 #include "sdr5_battery.h"
 #include "sdr5_board.h"
+#include "sdr5_buzzer.h"
 #include "sdr5_control.h"
 #include "sdr5_display.h"
 #include "sdr5_encoder.h"
@@ -965,6 +966,7 @@ void sdr5_early_init(void) {
     lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
     lcd_init();
     sdr5_battery_init(); /* bring up the ADC for the battery sense line (GPIO6) */
+    sdr5_buzzer_init();  /* passive buzzer on GPIO1 (LEDC TIMER_1) */
     static const char *help[] = {
         "TURN    TUNE 1 MHZ PER DETENT",
         "PRESS   MENU (SPAN, GAIN, 5 GHZ...)",
@@ -1624,7 +1626,10 @@ void sdr5_app_run(void) {
                         for (int i = 0; i < cnt; i++)
                             if (app->guard_ring[(app->guard_ring_pos - 1 - i + DET_MAX_WIN) % DET_MAX_WIN])
                                 hits++;
-                        if (hits >= p->need) app->guard_detected = true;
+                        if (hits >= p->need) {
+                            app->guard_detected = true;
+                            sdr5_buzzer_alert(); /* chirp: a signal is present */
+                        }
                     }
                 }
             }

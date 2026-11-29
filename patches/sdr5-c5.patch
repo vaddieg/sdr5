@@ -11,7 +11,7 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..8825742 100644
+index bb82010..60eba7f 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
@@ -34,7 +34,7 @@ index bb82010..8825742 100644
 +    if(NOT IDF_TARGET STREQUAL "esp32c5")
 +        message(FATAL_ERROR "ESP_SDR_SDR5 requires ESP32-C5")
 +    endif()
-+    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_stream.c")
++    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_stream.c")
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..1896ee6
+index 0000000..0b907d3
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1675 @@
+@@ -0,0 +1,1680 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -309,6 +309,7 @@ index 0000000..1896ee6
 +
 +#include "sdr5_battery.h"
 +#include "sdr5_board.h"
++#include "sdr5_buzzer.h"
 +#include "sdr5_control.h"
 +#include "sdr5_display.h"
 +#include "sdr5_encoder.h"
@@ -1241,6 +1242,7 @@ index 0000000..1896ee6
 +    lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
 +    lcd_init();
 +    sdr5_battery_init(); /* bring up the ADC for the battery sense line (GPIO6) */
++    sdr5_buzzer_init();  /* passive buzzer on GPIO1 (LEDC TIMER_1) */
 +    static const char *help[] = {
 +        "TURN    TUNE 1 MHZ PER DETENT",
 +        "PRESS   MENU (SPAN, GAIN, 5 GHZ...)",
@@ -1900,7 +1902,10 @@ index 0000000..1896ee6
 +                        for (int i = 0; i < cnt; i++)
 +                            if (app->guard_ring[(app->guard_ring_pos - 1 - i + DET_MAX_WIN) % DET_MAX_WIN])
 +                                hits++;
-+                        if (hits >= p->need) app->guard_detected = true;
++                        if (hits >= p->need) {
++                            app->guard_detected = true;
++                            sdr5_buzzer_alert(); /* chirp: a signal is present */
++                        }
 +                    }
 +                }
 +            }
@@ -2087,10 +2092,10 @@ index 0000000..d97c1d4
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..bbe29ac
+index 0000000..2483039
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +#pragma once
 +/* sdr5 hardware map: Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320
 + * (8-pin) + EC11 rotary encoder with push button.
@@ -2115,6 +2120,8 @@ index 0000000..bbe29ac
 +#define SDR5_ENC_A       11 /* D6  */
 +#define SDR5_ENC_B       12 /* D7  */
 +#define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
++/* Passive buzzer: one lead to 3V3, other to this GPIO (PWM tone). D0. */
++#define SDR5_BUZZER      1  /* D0  - free pin; drive with LEDC PWM (TIMER_1) */
 +/* Display SPI (write-only). */
 +#define SDR5_SPI_SCK     23 /* D4  */
 +#define SDR5_SPI_MOSI    7  /* D3  */
@@ -2129,6 +2136,92 @@ index 0000000..bbe29ac
 +#define LCD_MADCTL   0xA0
 +#define LCD_X_OFFSET 0
 +#define LCD_Y_OFFSET 0
+diff --git a/main/sdr5/sdr5_buzzer.c b/main/sdr5/sdr5_buzzer.c
+new file mode 100644
+index 0000000..2b97f9d
+--- /dev/null
++++ b/main/sdr5/sdr5_buzzer.c
+@@ -0,0 +1,62 @@
++#include "sdr5_buzzer.h"
++#include "sdr5_board.h"
++
++#include <driver/ledc.h>
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++
++/* The backlight owns LEDC TIMER_0 / CHANNEL_0; use a second timer+channel so
++ * the buzzer never disturbs the backlight. */
++#define BUZ_MODE    LEDC_LOW_SPEED_MODE
++#define BUZ_TIMER   LEDC_TIMER_1
++#define BUZ_CH      LEDC_CHANNEL_1
++#define BUZ_RES     LEDC_TIMER_13_BIT
++#define BUZ_DUTY    (1u << 12) /* 50% of 2^13 */
++
++static bool s_inited;
++
++void sdr5_buzzer_init(void) {
++    if (s_inited) return;
++    ledc_timer_config_t t = {
++        .speed_mode      = BUZ_MODE,
++        .duty_resolution = BUZ_RES,
++        .timer_num       = BUZ_TIMER,
++        .freq_hz         = 1000,
++        .clk_cfg         = LEDC_AUTO_CLK,
++    };
++    ledc_channel_config_t c = {
++        .speed_mode = BUZ_MODE,
++        .channel    = BUZ_CH,
++        .timer_sel  = BUZ_TIMER,
++        .gpio_num   = SDR5_BUZZER,
++        .duty       = 0,
++        .hpoint     = 0,
++        .sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE,
++    };
++    if (ledc_timer_config(&t) == ESP_OK && ledc_channel_config(&c) == ESP_OK)
++        s_inited = true;
++}
++
++void sdr5_buzzer_off(void) {
++    if (!s_inited) return;
++    ledc_set_duty(BUZ_MODE, BUZ_CH, 0);
++    ledc_update_duty(BUZ_MODE, BUZ_CH);
++}
++
++void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms) {
++    if (!s_inited) sdr5_buzzer_init();
++    if (!s_inited) return;
++    if (freq_hz < 120) freq_hz = 120;
++    if (freq_hz > 20000) freq_hz = 20000;
++    if (ms == 0) ms = 50;
++    ledc_set_freq(BUZ_MODE, BUZ_TIMER, freq_hz);
++    ledc_set_duty(BUZ_MODE, BUZ_CH, BUZ_DUTY);
++    ledc_update_duty(BUZ_MODE, BUZ_CH);
++    vTaskDelay(pdMS_TO_TICKS(ms));
++    sdr5_buzzer_off();
++}
++
++void sdr5_buzzer_alert(void) {
++    sdr5_buzzer_beep(1800, 90);
++    sdr5_buzzer_beep(2400, 140);
++}
+diff --git a/main/sdr5/sdr5_buzzer.h b/main/sdr5/sdr5_buzzer.h
+new file mode 100644
+index 0000000..e0b0021
+--- /dev/null
++++ b/main/sdr5/sdr5_buzzer.h
+@@ -0,0 +1,12 @@
++#pragma once
++/* sdr5 passive buzzer: driven with LEDC PWM on SDR5_BUZZER (see sdr5_board.h).
++ * One buzzer lead to 3V3, the other to the GPIO. The tone is the PWM
++ * frequency; 50% duty. Uses LEDC TIMER_1/CHANNEL_1 (the backlight owns
++ * TIMER_0/CHANNEL_0). */
++
++#include <stdint.h>
++
++void sdr5_buzzer_init(void);            /* configure the PWM channel (idempotent) */
++void sdr5_buzzer_off(void);             /* silence */
++void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms); /* play a tone, then silence */
++void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_control.c b/main/sdr5/sdr5_control.c
 new file mode 100644
 index 0000000..3984f6d
