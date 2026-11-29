@@ -63,7 +63,7 @@ void sdr5_buzzer_beep(uint32_t freq_hz, uint32_t ms) {
 void sdr5_buzzer_click(void) {
     /* A light, very short tick for tactile feedback on each encoder detent.
      * Low duty (less drive) + short duration keeps it quiet. */
-    beep_duty(3000, 5, BUZ_DUTY / 3); /* ~33% duty, 5 ms */
+    beep_duty(3000, 5, (1u << 13) * 20 / 100); /* 20% duty, 5 ms */
 }
 
 void sdr5_buzzer_alert(void) {

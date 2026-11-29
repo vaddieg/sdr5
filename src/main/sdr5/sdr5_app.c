@@ -239,6 +239,11 @@ typedef struct {
     int guard_ring_n;            /* how many results are in the ring */
     float guard_base[W];         /* per-bin baseline spectrum (dB), averaged at start */
     int guard_base_n;            /* how many frames folded into guard_base so far */
+    /* Tune acceleration: 10x while scrolling continuously (>=8 s, gaps < 4 s). */
+    uint32_t rot_last_ms;        /* now_ms() of the last encoder rotation */
+    uint32_t rot_session_ms;     /* start of the current continuous session */
+    int tune_speed;              /* 1 or 10 (MHz per detent multiplier) */
+    uint32_t buz_last_ms;        /* now_ms() of the last detection chirp */
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
     bool menu_open, menu_presets; /* presets = preset list overlay */
@@ -1476,8 +1481,16 @@ static void handle_menu(encoder_t *e) {
 
 static void handle_encoder(encoder_t *e) {
     if (e->net) {
-        /* One detent = 1 MHz. Fast multi-detent turns add up naturally. */
-        set_target((int)app->target_mhz + e->net * 1);
+        /* One detent = 1 MHz normally. While the user keeps scrolling
+         * continuously (>= 8 s, with no >= 4 s gap) it accelerates to 10x;
+         * a >= 4 s idle gap resets it to 1x for the next session. */
+        uint32_t now = now_ms();
+        if (app->rot_last_ms == 0 || (now - app->rot_last_ms) >= 4000)
+            app->rot_session_ms = now;   /* fresh continuous session */
+        app->rot_last_ms = now;
+        app->tune_speed = (now - app->rot_session_ms >= 8000) ? 10 : 1;
+        /* Fast multi-detent turns add up naturally. */
+        set_target((int)app->target_mhz + e->net * app->tune_speed);
     }
     /* Act only on key-up. Long press = pause/resume; short press = open menu. */
     if (!e->released) return;
@@ -1592,7 +1605,13 @@ void sdr5_app_run(void) {
         /* Guard mode: keep capturing to detect a steady signal, but show only
          * the status (spectrum + waterfall are off). */
         if (app->guard_mode) {
-            if (!app->guard_detected) {
+            if (app->guard_detected) {
+                /* Keep chirping until the user dismisses (short press exits). */
+                if (now_ms() - app->buz_last_ms >= 900) {
+                    app->buz_last_ms = now_ms();
+                    sdr5_buzzer_alert();
+                }
+            } else {
                 const uint32_t *s = NULL;
                 uint32_t us = 0;
                 if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
@@ -1632,6 +1651,7 @@ void sdr5_app_run(void) {
                                 hits++;
                         if (hits >= p->need) {
                             app->guard_detected = true;
+                            app->buz_last_ms = now_ms();
                             sdr5_buzzer_alert(); /* chirp: a signal is present */
                         }
                     }
