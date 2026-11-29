@@ -125,15 +125,15 @@ typedef struct {
 /* The first entry is where the app starts. The C5 PLL locks best near
  * 2.4 GHz and 5 GHz; cellular bands work where the radio allows. */
 static const preset_t presets[] = {
-    /* 2.4 GHz: the whole-band HUNT preset already spans ch 1-13, so one
-     * specific channel (1) is enough; the old ch 6/11/13 were within 25 MHz of
-     * it and redundant. */
+    /* 2.4 GHz: the whole-band HUNT preset already spans ch 1-13; ch 6 (2437)
+     * is the most common single channel. */
     {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND", DET_HUNT},
-    {2412, 1, "WIFI CH 1", "2.4 LOW", DET_WIDE},
-    /* 5 GHz: one representative per distinct sub-band, including the DFS
-     * UNII-2 band (ch 100) that was missing. 40 MHz span covers the channel
-     * and its neighbours without the adjacent channels being redundant. */
+    {2437, 1, "WIFI CH 6", "2.4 MID", DET_WIDE},
+    /* 5 GHz: one representative per distinct sub-band, incl. the DFS bands
+     * (ch 52 UNII-2e, ch 100 UNII-2) and UNII-3. 40 MHz span covers the
+     * channel and its neighbours. */
     {5180, 1, "WIFI 36", "UNII-1", DET_WIDE},
+    {5260, 1, "WIFI 52", "UNII-2E DFS", DET_WIDE},
     {5500, 1, "WIFI 100", "UNII-2 DFS", DET_WIDE},
     {5745, 1, "WIFI 149", "UNII-3", DET_WIDE},
     {5805, 1, "WIFI 161", "UNII-3 HI", DET_WIDE},
@@ -423,12 +423,13 @@ static int freq_to_x(float mhz) {
     return x < 0 || x >= W ? -1 : (int)x;
 }
 
-/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2/2ext/3). */
+/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2e/2/3). */
 static const int WIFI5_MHZ[] = {
-    5170, 5190, 5210, 5230, 5250, 5270, 5290, 5310,   /* 36-64 */
-    5490, 5510, 5530, 5550, 5570, 5590, 5610, 5630,   /* 100-124 */
-    5650, 5670,                                        /* 132-136 */
-    5745, 5765, 5785, 5805, 5825                       /* 149-165 */
+    5180, 5200, 5220, 5240,                             /* 36-48 (UNII-1) */
+    5260, 5280, 5300, 5320,                             /* 52-64 (UNII-2e) */
+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640,     /* 100-124 (UNII-2) */
+    5660, 5680, 5700,                                   /* 132-140 */
+    5745, 5765, 5785, 5805, 5825                        /* 149-165 (UNII-3) */
 };
 #define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
 
@@ -442,11 +443,11 @@ static void build_markers(void) {
             if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
-        /* 5 GHz Wi-Fi channel marks (band starts ch 36/100/149 = major). */
+        /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
         for (int i = 0; i < WIFI5_COUNT; i++) {
             int f = WIFI5_MHZ[i];
             int x = freq_to_x((float)f);
-            if (x >= 0) app->marker[x] = (f == 5170 || f == 5490 || f == 5745) ? 2 : 1;
+            if (x >= 0) app->marker[x] = (f == 5180 || f == 5260 || f == 5500 || f == 5745 || f == 5805) ? 2 : 1;
         }
     }
     app->marker[W / 2] = 3;
