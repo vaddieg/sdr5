@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..188215b
+index 0000000..c10a052
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1759 @@
+@@ -0,0 +1,1760 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1842,9 +1842,10 @@ index 0000000..188215b
 +    app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
 +    app->lpf_idx = 0;   /* AUTO */
 +    app->dc_notch = true;
-+    /* Fixed gain by default: the Wi-Fi packet AGC re-gains on nearly every
-+     * snapshot and makes the waterfall streaky. */
-+    app->agc = false;
++    /* AGC by default: it keeps the level in view regardless of the band, and
++     * the floor-tracking scale stays sensible. Users who want a stable
++     * absolute scale pick a fixed gain (which uses the absolute dBFS view). */
++    app->agc = true;
 +    app->gain_idx = DEFAULT_GAIN_IDX;
 +    app->ref_idx = DEFAULT_REF_IDX;
 +    app->bright_idx = DEFAULT_BRIGHT_IDX;

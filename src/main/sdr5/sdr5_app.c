@@ -1566,9 +1566,10 @@ void sdr5_app_run(void) {
     app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
     app->lpf_idx = 0;   /* AUTO */
     app->dc_notch = true;
-    /* Fixed gain by default: the Wi-Fi packet AGC re-gains on nearly every
-     * snapshot and makes the waterfall streaky. */
-    app->agc = false;
+    /* AGC by default: it keeps the level in view regardless of the band, and
+     * the floor-tracking scale stays sensible. Users who want a stable
+     * absolute scale pick a fixed gain (which uses the absolute dBFS view). */
+    app->agc = true;
     app->gain_idx = DEFAULT_GAIN_IDX;
     app->ref_idx = DEFAULT_REF_IDX;
     app->bright_idx = DEFAULT_BRIGHT_IDX;
