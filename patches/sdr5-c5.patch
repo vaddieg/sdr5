@@ -50,7 +50,7 @@ index bb82010..60eba7f 100644
  # Regenerate at build time (not only CMake configure time). The embedded record
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/common/rx_tuning.h b/main/common/rx_tuning.h
-index 11939ab..a586c36 100644
+index 11939ab..e9ddb54 100644
 --- a/main/common/rx_tuning.h
 +++ b/main/common/rx_tuning.h
 @@ -1,10 +1,13 @@
@@ -59,14 +59,15 @@ index 11939ab..a586c36 100644
  
 -/* Software attempt limits, independent of the radio's nominal RF bands. */
 -#define RX_FREQ_MIN           100u
+-#define RX_FREQ_MAX           6000u
+-#define RX_TUNING_RANGE_REPLY "RANGE 100 6000 1\n"
 +/* Software attempt limits, independent of the radio's nominal RF bands.
 + * The sdr5 front end raises RX_FREQ_MIN to 400 MHz: the C5 RX chain is barely
 + * sensitive below ~433 MHz and hopeless down in the FM band, so don't let the
 + * encoder wander into the dead low band. */
 +#define RX_FREQ_MIN           400u
- #define RX_FREQ_MAX           6000u
--#define RX_TUNING_RANGE_REPLY "RANGE 100 6000 1\n"
-+#define RX_TUNING_RANGE_REPLY "RANGE 400 6000 1\n"
++#define RX_FREQ_MAX           7125u
++#define RX_TUNING_RANGE_REPLY "RANGE 400 7125 1\n"
  static inline bool rx_frequency_valid(unsigned mhz) {
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
@@ -270,7 +271,7 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..049d5bd
+index 0000000..e0eae16
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1760 @@
@@ -1387,7 +1388,7 @@ index 0000000..049d5bd
 +
 +static void set_target(int mhz) {
 +    if (mhz < 400) mhz = 400;
-+    if (mhz > 6000) mhz = 6000;
++    if (mhz > 7125) mhz = 7125;
 +    if ((unsigned)mhz != app->target_mhz) {
 +        app->target_mhz = (unsigned)mhz;
 +        app->last_freq_change_ms = now_ms();
@@ -1564,7 +1565,7 @@ index 0000000..049d5bd
 +    if (n < 1) n = 1;
 +    if (n > 1024) n = 1024;
 +    if (freq < 400) freq = 400;
-+    if (freq > 6000) freq = 6000;
++    if (freq > 7125) freq = 7125;
 +    if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
 +
 +    app->rate_idx = (int)span_idx;
@@ -1602,7 +1603,7 @@ index 0000000..049d5bd
 +    switch (c->id) {
 +    case SDR5_CMD_SET_FREQ: {
 +        unsigned mhz = hcmd_u32(c, 0);
-+        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
++        if (mhz < 400u || mhz > 7125u) return SDR5_ACK_ERR_RANGE;
 +        set_target((int)mhz);
 +        return SDR5_ACK_OK;
 +    }
