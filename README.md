@@ -27,7 +27,6 @@ displaying/analyzing the streamed data.
 | XIAO-ESP32-C5 | [Seeed](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html), 8 MB flash |
 | TFT SPI ST7789V 240x320 2.4" (8-pin) | DC/CS/SCK/MOSI/RST/BL |
 | Rotary encoder EC11 with push button (5-pin) | A/B/SW + VCC/GND |
-| 2x 10 kΩ resistors | external pull-ups for the encoder (optional – the firmware also enables the C5's internal pull-ups; use the external ones if A/B lines are open-drain or noisy) |
 | Passive piezo buzzer + 100 Ω resistor | audio feedback: encoder ticks and the detection chirp (driven by LEDC PWM, TIMER_1/CH_1) |
 
 ## Component interconnection
@@ -54,9 +53,8 @@ C5 boots into download mode instead of running the firmware.
 | — | 3V3 | 3.3 V | Display VCC, Encoder VCC, buzzer |
 | — | GND | GND | Display GND, Encoder GND |
 
-The encoder A/B/SW lines rely on internal pull-ups in the firmware (the 10 kΩ
-resistors are a safety net for open-drain encoders). USB-C is the C5's native
-USB (Serial/JTAG): flashing **and** the data stream both go over it.
+The encoder A/B/SW lines use the C5's internal pull-ups. USB-C is the C5's
+native USB (Serial/JTAG): flashing **and** the data stream both go over it.
 
 ## Project structure
 
