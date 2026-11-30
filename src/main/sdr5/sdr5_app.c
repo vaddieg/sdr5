@@ -441,14 +441,16 @@ static void build_markers(void) {
         /* Wi-Fi channel marks only make sense in the 2.4 GHz band. */
         for (int ch = 1; ch <= 13; ch++) {
             int x = freq_to_x(2407.0f + 5.0f * ch);
-            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
+            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11 || ch == 13) ? 2 : 1;
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
         /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
         for (int i = 0; i < WIFI5_COUNT; i++) {
             int f = WIFI5_MHZ[i];
             int x = freq_to_x((float)f);
-            if (x >= 0) app->marker[x] = (f == 5180 || f == 5260 || f == 5500 || f == 5745 || f == 5805) ? 2 : 1;
+            if (x >= 0) app->marker[x] = (f == 5180 || f == 5200 || f == 5220 || f == 5240 ||
+                                          f == 5260 || f == 5500 || f == 5660 || f == 5745 ||
+                                          f == 5765 || f == 5785 || f == 5805) ? 2 : 1;
         }
     }
     app->marker[W / 2] = 3;
@@ -894,8 +896,8 @@ static void build_text(void) {
     }
     /* Wi-Fi channel numbers along the top of the spectrum */
     if (app->tuned_mhz < 3000) {
-        static const int major[] = {1, 6, 11};
-        for (int i = 0; i < 3; i++) {
+        static const int major[] = {1, 6, 11, 13};
+        for (int i = 0; i < 4; i++) {
             int x = freq_to_x(2407.0f + 5.0f * major[i]);
             if (x < 0) continue;
             snprintf(b, sizeof(b), "%d", major[i]);
@@ -903,9 +905,9 @@ static void build_text(void) {
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
         /* Common 5 GHz channels (correct centers; matches the major marks). */
-        static const int f[] = {5180, 5260, 5500, 5745, 5805};
-        static const char *n[] = {"36", "52", "100", "149", "161"};
-        for (int i = 0; i < 5; i++) {
+        static const int f[] = {5180, 5200, 5220, 5240, 5260, 5500, 5660, 5745, 5765, 5785, 5805};
+        static const char *n[] = {"36", "40", "44", "48", "52", "100", "132", "149", "153", "157", "161"};
+        for (int i = 0; i < 11; i++) {
             int x = freq_to_x((float)f[i]);
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);

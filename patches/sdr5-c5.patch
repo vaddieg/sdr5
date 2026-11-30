@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..049d5bd
+index 0000000..d343d72
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1760 @@
+@@ -0,0 +1,1762 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -717,14 +717,16 @@ index 0000000..049d5bd
 +        /* Wi-Fi channel marks only make sense in the 2.4 GHz band. */
 +        for (int ch = 1; ch <= 13; ch++) {
 +            int x = freq_to_x(2407.0f + 5.0f * ch);
-+            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11) ? 2 : 1;
++            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11 || ch == 13) ? 2 : 1;
 +        }
 +    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
 +        /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
 +        for (int i = 0; i < WIFI5_COUNT; i++) {
 +            int f = WIFI5_MHZ[i];
 +            int x = freq_to_x((float)f);
-+            if (x >= 0) app->marker[x] = (f == 5180 || f == 5260 || f == 5500 || f == 5745 || f == 5805) ? 2 : 1;
++            if (x >= 0) app->marker[x] = (f == 5180 || f == 5200 || f == 5220 || f == 5240 ||
++                                          f == 5260 || f == 5500 || f == 5660 || f == 5745 ||
++                                          f == 5765 || f == 5785 || f == 5805) ? 2 : 1;
 +        }
 +    }
 +    app->marker[W / 2] = 3;
@@ -1170,8 +1172,8 @@ index 0000000..049d5bd
 +    }
 +    /* Wi-Fi channel numbers along the top of the spectrum */
 +    if (app->tuned_mhz < 3000) {
-+        static const int major[] = {1, 6, 11};
-+        for (int i = 0; i < 3; i++) {
++        static const int major[] = {1, 6, 11, 13};
++        for (int i = 0; i < 4; i++) {
 +            int x = freq_to_x(2407.0f + 5.0f * major[i]);
 +            if (x < 0) continue;
 +            snprintf(b, sizeof(b), "%d", major[i]);
@@ -1179,9 +1181,9 @@ index 0000000..049d5bd
 +        }
 +    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
 +        /* Common 5 GHz channels (correct centers; matches the major marks). */
-+        static const int f[] = {5180, 5260, 5500, 5745, 5805};
-+        static const char *n[] = {"36", "52", "100", "149", "161"};
-+        for (int i = 0; i < 5; i++) {
++        static const int f[] = {5180, 5200, 5220, 5240, 5260, 5500, 5660, 5745, 5765, 5785, 5805};
++        static const char *n[] = {"36", "40", "44", "48", "52", "100", "132", "149", "153", "157", "161"};
++        for (int i = 0; i < 11; i++) {
 +            int x = freq_to_x((float)f[i]);
 +            if (x < 0) continue;
 +            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
@@ -2172,10 +2174,10 @@ index 0000000..d97c1d4
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..2483039
+index 0000000..7402d2f
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +#pragma once
 +/* sdr5 hardware map: Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320
 + * (8-pin) + EC11 rotary encoder with push button.
@@ -2200,7 +2202,8 @@ index 0000000..2483039
 +#define SDR5_ENC_A       11 /* D6  */
 +#define SDR5_ENC_B       12 /* D7  */
 +#define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
-+/* Passive buzzer: one lead to 3V3, other to this GPIO (PWM tone). D0. */
++/* Passive buzzer: one lead to GND, other through a 100 R current-limit to this
++ * GPIO (LEDC PWM tone). D0. */
 +#define SDR5_BUZZER      1  /* D0  - free pin; drive with LEDC PWM (TIMER_1) */
 +/* Display SPI (write-only). */
 +#define SDR5_SPI_SCK     23 /* D4  */
