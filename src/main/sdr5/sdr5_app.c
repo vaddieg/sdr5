@@ -1111,7 +1111,7 @@ static bool gain_has_max(void) {
 
 static void set_target(int mhz) {
     if (mhz < 400) mhz = 400;
-    if (mhz > 7125) mhz = 7125;
+    if (mhz > 6000) mhz = 6000;
     if ((unsigned)mhz != app->target_mhz) {
         app->target_mhz = (unsigned)mhz;
         app->last_freq_change_ms = now_ms();
@@ -1288,7 +1288,7 @@ static void do_capture(void) {
     if (n < 1) n = 1;
     if (n > 1024) n = 1024;
     if (freq < 400) freq = 400;
-    if (freq > 7125) freq = 7125;
+    if (freq > 6000) freq = 6000;
     if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
 
     app->rate_idx = (int)span_idx;
@@ -1326,7 +1326,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
     switch (c->id) {
     case SDR5_CMD_SET_FREQ: {
         unsigned mhz = hcmd_u32(c, 0);
-        if (mhz < 400u || mhz > 7125u) return SDR5_ACK_ERR_RANGE;
+        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
         set_target((int)mhz);
         return SDR5_ACK_OK;
     }
