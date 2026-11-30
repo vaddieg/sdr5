@@ -1536,7 +1536,7 @@ static void handle_menu(encoder_t *e) {
 
 static void handle_encoder(encoder_t *e) {
     if (e->net) {
-        /* 1 detent = 1 MHz. A deliberate fast turn is 10+ quick detents (< 300 ms
+        /* 1 detent = 1 MHz. A deliberate fast turn is 6+ quick detents (< 300 ms
          * apart); only then accelerate to 10 MHz/detent. A slow turn or a pause
          * reverts to 1x (the main loop also reverts after 1.5 s idle). */
         uint32_t now = now_ms();
@@ -1544,7 +1544,7 @@ static void handle_encoder(encoder_t *e) {
         app->rot_last_ms = now;
         if (gap < 300) {
             if (app->rot_fast < 500) app->rot_fast++;
-            app->tune_speed = (app->rot_fast >= 10) ? 10 : 1;
+            app->tune_speed = (app->rot_fast >= 6) ? 10 : 1;
         } else {
             app->rot_fast = 0;
             app->tune_speed = 1;
