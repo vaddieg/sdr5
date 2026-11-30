@@ -244,9 +244,9 @@ typedef struct {
     float guard_base[W];         /* per-bin baseline spectrum (dB), averaged at start */
     int guard_base_n;            /* how many frames folded into guard_base so far */
     /* Tune acceleration: 10x while scrolling continuously (>=8 s, gaps < 4 s). */
-    uint32_t rot_last_ms;        /* now_ms() of the last encoder rotation */
-    uint32_t rot_session_ms;     /* start of the current continuous session */
-    int tune_speed;              /* 1 or 10 (MHz per detent multiplier) */
+    uint32_t rot_last_ms;        /* now_ms() of the last encoder detent */
+    int      rot_fast;           /* recent fast (close) detents in a row */
+    int      tune_speed;         /* 1 or 10 (MHz per detent multiplier) */
     uint32_t buz_last_ms;        /* now_ms() of the last detection chirp */
     bool redraw_full;             /* force a full-screen redraw next frame */
     int preset_idx;
@@ -850,6 +850,8 @@ static void build_text(void) {
     snprintf(b, sizeof(b), "%u", app->target_mhz);
     text_add(4, 3, 2, tuning ? c_peak : c_text, b);
     text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+    if (app->tune_speed >= 10)
+        text_add(4 + text_width(b, 2) + 4 + text_width("MHZ", 1) + 3, 10, 1, c_warn, "x10");
 
     snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
     text_add(104, 2, 1, c_text, b);
@@ -1534,15 +1536,19 @@ static void handle_menu(encoder_t *e) {
 
 static void handle_encoder(encoder_t *e) {
     if (e->net) {
-        /* One detent = 1 MHz normally. While the user keeps scrolling
-         * continuously (>= 8 s, with no >= 4 s gap) it accelerates to 10x;
-         * a >= 4 s idle gap resets it to 1x for the next session. */
+        /* 1 detent = 1 MHz. A burst of fast rotation (several close detents) is
+         * a deliberate fast turn -> accelerate to 10 MHz/detent. A slow turn or
+         * a pause reverts to 1x (the main loop also reverts after 1.5 s idle). */
         uint32_t now = now_ms();
-        if (app->rot_last_ms == 0 || (now - app->rot_last_ms) >= 4000)
-            app->rot_session_ms = now;   /* fresh continuous session */
+        uint32_t gap = (app->rot_last_ms == 0) ? 10000 : now - app->rot_last_ms;
         app->rot_last_ms = now;
-        app->tune_speed = (now - app->rot_session_ms >= 8000) ? 10 : 1;
-        /* Fast multi-detent turns add up naturally. */
+        if (gap < 450) {
+            if (app->rot_fast < 500) app->rot_fast++;
+            app->tune_speed = (app->rot_fast >= 3) ? 10 : 1;
+        } else {
+            app->rot_fast = 0;
+            app->tune_speed = 1;
+        }
         set_target((int)app->target_mhz + e->net * app->tune_speed);
     }
     /* Act only on key-up. Long press = pause/resume; short press = open menu. */
@@ -1604,6 +1610,10 @@ void sdr5_app_run(void) {
     int64_t last = esp_timer_get_time();
     for (;;) {
         encoder_poll(&e);
+
+        /* Speed-up: revert to 1x after 1.5 s without a fast rotation. */
+        if (app->tune_speed != 1 && now_ms() - app->rot_last_ms > 1500)
+            app->tune_speed = 1;
 
         /* Tactile tick on each encoder detent (skipped during a USB session). */
         if (e.net != 0 && !app->usb_mode)
