@@ -28,12 +28,16 @@ displaying/analyzing the streamed data.
 | TFT SPI ST7789V 240x320 2.4" (8-pin) | DC/CS/SCK/MOSI/RST/BL |
 | Rotary encoder EC11 with push button (5-pin) | A/B/SW + VCC/GND |
 | 2x 10 kΩ resistors | external pull-ups for the encoder (optional – the firmware also enables the C5's internal pull-ups; use the external ones if A/B lines are open-drain or noisy) |
+| Passive piezo buzzer + 100 Ω resistor | audio feedback: encoder ticks and the detection chirp (driven by LEDC PWM, TIMER_1/CH_1) |
 
 ## Component interconnection
 
 XIAO-C5 edge pins: `D0=GPIO1 D1=GPIO0 D2=GPIO25 D3=GPIO7 D4=GPIO23
 D5=GPIO24 D6=GPIO11 D7=GPIO12 D8=GPIO8 D9=GPIO9 D10=GPIO10`.
-`D1 (GPIO0)` is a boot-strap pin and is deliberately left unused.
+`D1 (GPIO0)` drives the encoder push button (an RTC GPIO, so it can wake the chip from
+deep sleep). It is a boot-strap pin: don't hold it low during power-up, or the
+C5 boots into download mode instead of running the firmware.
+`D0 (GPIO1)` is the passive buzzer (via a 100 Ω current-limiting resistor).
 
 | Signal | XIAO pin | GPIO | Other side |
 | --- | --- | --- | --- |
@@ -45,8 +49,9 @@ D5=GPIO24 D6=GPIO11 D7=GPIO12 D8=GPIO8 D9=GPIO9 D10=GPIO10`.
 | Backlight | D10 | GPIO10 | BL anode (cathode to GND) |
 | Encoder A | D6 | GPIO11 | EC11 A |
 | Encoder B | D7 | GPIO12 | EC11 B |
-| Encoder SW | D2 | GPIO25 | EC11 SW (to GND) |
-| — | 3V3 | 3.3 V | Display VCC, Encoder VCC |
+| Encoder SW | D1 | GPIO0 | EC11 SW (to GND) — RTC GPIO, wakes from deep sleep |
+| Buzzer | D0 | GPIO1 | passive piezo; one lead to 3V3, other through 100 Ω to this pin |
+| — | 3V3 | 3.3 V | Display VCC, Encoder VCC, buzzer |
 | — | GND | GND | Display GND, Encoder GND |
 
 The encoder A/B/SW lines rely on internal pull-ups in the firmware (the 10 kΩ
@@ -120,21 +125,28 @@ idf.py -B build -p /dev/cu.usbmodemXXX flash
 
 | Control | Action |
 | --- | --- |
-| Turn | tune ±1 MHz per detent |
+| Turn | tune ±1 MHz per detent (×10 after ~8 s of continuous scroll; reverts after 4 s idle) |
 | Press (short) | open menu / activate item |
 | Press (hold ≥ 0.8 s) | close menu, or pause/resume |
 
 Menu: **Presets** (2.4 GHz + 5 GHz list), **Span** 80/40/20/10 MHz,
-**Gain** 10–80 fixed → AGC, **Peak hold**, **Ref level**, **Brightness**,
+**Gain** (AGC by default; fixed 10–80 steps → AGC), **Peak hold**,
+**Ref level**, **Brightness**, **Sound** (buzzer on/off),
 **Bandwidth/LPF/DC notch**, **USB MODE** on/off, **Guard mode**, **Detect**
-(WIDE / NARROW / INTERMITTENT / HUNT), **User presets** 1–8, **Power off**
-(deep sleep; wake on button).
+(WIDE / NARROW / INTERMITTENT / HUNT / RADAR), **User presets** 1–8,
+**Power off** (deep sleep; wake on button).
+
+Fixed gain uses an **absolute dBFS scale** (bottom −65, top 0, shifted by Ref)
+so changing gain visibly moves the signal up/down; **AGC** tracks the floor.
+Brightness and Sound are remembered across reboots (NVS).
 
 **Guard mode** watches the current freq+span for a *new* signal: it first
 averages a per‑bin baseline (so static spurs don't count), then flags a signal
 that rises above *its own* baseline. The **Detect** pattern sets the level,
 width, and steadiness thresholds per what you're hunting (see the GUARDING
-screen for the active values).
+screen for the active values). **RADAR** is the highest‑margin pattern
+(~20 dB, ~1 MHz wide, intermittent) and is the default on the DFS presets
+(ch 52 / 100) for catching radar sweeps.
 
 Notes:
 
@@ -142,8 +154,8 @@ Notes:
 - The spike at the centre of the span (DC/LO leakage) is notched out.
 - The C5 PLL locks best around 2.4 GHz and 5 GHz; expect weak or no
   reception far from those windows.
-- Good first tests: Wi-Fi channels, a microwave on the 2.4 GHz ISM preset,
-  a 5 GHz Wi-Fi channel (5745/5765/5785/5805 presets).
+- Good first tests: Wi-Fi channels (2.4 GHz ISM preset, or 5 GHz ch
+  36 / 52 / 100 / 149 / 161), a microwave on the 2.4 GHz ISM preset.
 
 ## Serial stream (Phase 2 interface)
 
