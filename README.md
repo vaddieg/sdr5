@@ -49,9 +49,9 @@ C5 boots into download mode instead of running the firmware.
 | Encoder A | D6 | GPIO11 | EC11 A |
 | Encoder B | D7 | GPIO12 | EC11 B |
 | Encoder SW | D1 | GPIO0 | EC11 SW (to GND) — RTC GPIO, wakes from deep sleep |
-| Buzzer | D0 | GPIO1 | passive piezo; one lead to 3V3, other through 100 Ω to this pin |
-| — | 3V3 | 3.3 V | Display VCC, Encoder VCC, buzzer |
-| — | GND | GND | Display GND, Encoder GND |
+| Buzzer | D0 | GPIO1 | passive piezo; one lead to GND, other through 100 Ω to this pin |
+| — | 3V3 | 3.3 V | Display VCC, Encoder VCC |
+| — | GND | GND | Display GND, Encoder GND, buzzer |
 
 The encoder A/B/SW lines use the C5's internal pull-ups. USB-C is the C5's
 native USB (Serial/JTAG): flashing **and** the data stream both go over it.
