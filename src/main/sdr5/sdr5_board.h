@@ -22,7 +22,8 @@
 #define SDR5_ENC_A       11 /* D6  */
 #define SDR5_ENC_B       12 /* D7  */
 #define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
-/* Passive buzzer: one lead to 3V3, other to this GPIO (PWM tone). D0. */
+/* Passive buzzer: one lead to GND, other through a 100 R current-limit to this
+ * GPIO (LEDC PWM tone). D0. */
 #define SDR5_BUZZER      1  /* D0  - free pin; drive with LEDC PWM (TIMER_1) */
 /* Display SPI (write-only). */
 #define SDR5_SPI_SCK     23 /* D4  */
