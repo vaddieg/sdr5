@@ -270,7 +270,7 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..7b18917
+index 0000000..13bd464
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1772 @@
@@ -1127,7 +1127,7 @@ index 0000000..7b18917
 +    text_add(4, 3, 2, tuning ? c_peak : c_text, b);
 +    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
 +    if (app->tune_speed >= 10)
-+        text_add(4 + text_width(b, 2) + 4 + text_width("MHZ", 1) + 3, 10, 1, c_warn, "x10");
++        text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 +
 +    snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
 +    text_add(104, 2, 1, c_text, b);
@@ -1812,15 +1812,15 @@ index 0000000..7b18917
 +
 +static void handle_encoder(encoder_t *e) {
 +    if (e->net) {
-+        /* 1 detent = 1 MHz. A burst of fast rotation (several close detents) is
-+         * a deliberate fast turn -> accelerate to 10 MHz/detent. A slow turn or
-+         * a pause reverts to 1x (the main loop also reverts after 1.5 s idle). */
++        /* 1 detent = 1 MHz. A deliberate fast turn is 10+ quick detents (< 300 ms
++         * apart); only then accelerate to 10 MHz/detent. A slow turn or a pause
++         * reverts to 1x (the main loop also reverts after 1.5 s idle). */
 +        uint32_t now = now_ms();
 +        uint32_t gap = (app->rot_last_ms == 0) ? 10000 : now - app->rot_last_ms;
 +        app->rot_last_ms = now;
-+        if (gap < 450) {
++        if (gap < 300) {
 +            if (app->rot_fast < 500) app->rot_fast++;
-+            app->tune_speed = (app->rot_fast >= 3) ? 10 : 1;
++            app->tune_speed = (app->rot_fast >= 10) ? 10 : 1;
 +        } else {
 +            app->rot_fast = 0;
 +            app->tune_speed = 1;
