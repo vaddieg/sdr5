@@ -1,0 +1,162 @@
+# Technical details
+
+Wiring, project structure, the serial protocol, and the desktop app.
+See [README.md](../README.md) for the overview and quick start.
+
+## Component interconnection
+
+XIAO-C5 edge pins: `D0=GPIO1 D1=GPIO0 D2=GPIO25 D3=GPIO7 D4=GPIO23
+D5=GPIO24 D6=GPIO11 D7=GPIO12 D8=GPIO8 D9=GPIO9 D10=GPIO10`.
+
+- `D1 (GPIO0)` drives the encoder push button (an RTC GPIO, so it can wake the
+  chip from deep sleep). It is a boot‑strap pin: don't hold it low during
+  power‑up, or the C5 boots into download mode instead of running the firmware.
+- `D0 (GPIO1)` is the passive buzzer (via a 100 Ω current‑limiting resistor).
+
+| Signal | XIAO pin | GPIO | Other side |
+| --- | --- | --- | --- |
+| SPI SCK | D4 | GPIO23 | Display SCK |
+| SPI MOSI | D3 | GPIO7 | Display SDI/MOSI |
+| LCD CS | D5 | GPIO24 | Display CS |
+| LCD DC | D8 | GPIO8 | Display DC (RS) |
+| LCD RST | D9 | GPIO9 | Display RES |
+| Backlight | D10 | GPIO10 | BL anode (cathode to GND) |
+| Encoder A | D6 | GPIO11 | EC11 A |
+| Encoder B | D7 | GPIO12 | EC11 B |
+| Encoder SW | D1 | GPIO0 | EC11 SW (to GND) — RTC GPIO, wakes from deep sleep |
+| Buzzer | D0 | GPIO1 | passive piezo; one lead to GND, other through 100 Ω to this pin |
+| — | 3V3 | 3.3 V | Display VCC, Encoder VCC |
+| — | GND | GND | Display GND, Encoder GND, buzzer |
+
+The encoder A/B/SW lines use the C5's internal pull-ups. USB-C is the C5's
+native USB (Serial/JTAG): flashing **and** the data stream both go over it.
+
+## Project structure
+
+Three layers, from *what you edit* to *what gets built*.
+
+| Path | What it is | In our repo? |
+| --- | --- | --- |
+| `src/main/sdr5/` | **Our code** — the screen front end: UI, FFT/DSP, encoder, display, battery, USB control, serial stream. **You edit here.** | tracked |
+| `patches/sdr5-c5.patch` | **The build recipe** — a self‑contained diff that turns stock upstream `esp-sdr` into the product: adds the `ESP_SDR_SDR5` build option, adds the `sdr5/` sources to the build, hooks the C5 `app_main` to run our UI, plus small RX/tuning tweaks. It also snapshots our code, so it builds on its own. | tracked |
+| `esp-sdr/` | **Upstream radio stack** — [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr): the receiver + DSP that does the actual SDR (on the C5 it uses the chip's Wi‑Fi radio). Cloned at a pinned commit by `build.sh`. | gitignored |
+| `build.sh` | **Glue** — clone esp‑sdr → apply patch → copy `src/main/sdr5/` in → build. | tracked |
+| `app/`, `tools/` | Phase‑2 desktop app (Python) + protocol test tools. | tracked |
+
+**How a build combines them:**
+
+```
+git clone <this repo>
+build.sh:
+  1. git clone ESPARGOS/esp-sdr  (pinned commit)        -> esp-sdr/
+  2. git apply patches/sdr5-c5.patch                     (wires our code in)
+  3. cp src/main/sdr5/*.c *.h -> esp-sdr/main/sdr5/     (your latest edits win)
+  4. idf.py build  -> esp-sdr/build/esp_sdr.bin
+```
+
+**Two sources of truth — keep them in sync:**
+
+- `src/main/sdr5/` is the source of truth for **editing** (our code lives here).
+- `patches/sdr5-c5.patch` is the source of truth for the **built product**: it is
+  self‑contained and, applied to a fresh pinned clone, reproduces the firmware
+  exactly (verified with a clean apply + a full build).
+
+Because step 3 overwrites the patch's copy of the `sdr5/` files, the *effective*
+`src/main/sdr5/` code is whatever is in `src/`. After editing `src/` (or the
+CMake/receiver wiring), **regenerate the patch** so it stays a faithful,
+self‑contained snapshot:
+
+```sh
+./build.sh   # (or: cp src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/)
+cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch
+# sanity: it must still apply cleanly to a fresh pinned clone
+rm -rf /tmp/es && git clone -q https://github.com/ESPARGOS/esp-sdr /tmp/es \
+  && git -C /tmp/es checkout -q 3ab3b65bb62f2d9427ee33c2c3b627427e729294 \
+  && git -C /tmp/es apply --check ../patches/sdr5-c5.patch && echo "patch OK"
+```
+
+## Serial protocol
+
+One binary spectrum record per frame on the USB port (console + stream share
+the port; the desktop app resyncs on the magic).
+
+### Spectrum frame (device → host)
+
+```
+offset  size  field
+------  ----  ---------------------------------------------------------
+0       4     magic "S5D1"
+4       4     centre frequency, Hz, little-endian u32
+8       4     span, Hz, little-endian u32
+12      2     number of bins (320), little-endian u16
+14      2*n   bins, little-endian i16, dBFS (uncalibrated)
+...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
+```
+
+### Control (host → device)
+
+A separate magic `S5C1`, with a matching ack `S5A1`:
+
+```
+command : "S5C1" | cmd u8 | arglen u8 | args[arglen] | crc32 u32 LE
+ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 range)
+
+  cmd   args
+  ----  --------------------------------------------------------------
+  0x01  u32 LE centre frequency, MHz
+  0x02  u8 span index (0=80M 1=40M 2=20M 3=10M 4=5M 5=1M)
+  0x03  u8 gain (0..80, or 255 = AGC)
+  0x04  u8 run (1=run, 0=pause)
+  0x06  u16 LE n_frames, u32 LE centre MHz, u8 span index, u8 gain
+        -> capture exactly n_frames spectra and stream them, then stop
+  0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
+```
+
+The device is idle (streaming off) until an ACQUIRE; it only receives commands
+while idle, so it never has to receive while streaming.
+
+Phase 1 test tool (prints live readout, optionally saves frames):
+
+```sh
+pip install pyserial
+python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
+```
+
+## Desktop app (Phase 2)
+
+`app/` — Python + PySide6 + pyqtgraph. The device is a live narrow‑span
+scanner; the app does what the device's CPU and memory can't:
+
+- **Whole‑band survey** — step across the band (default 400 MHz–6 GHz), max‑hold
+  every bin into one frequency grid, and show a **band‑occupancy map**:
+  where the air is busy, how strong, and which service is likely (Wi‑Fi /
+  cellular / GPS / LoRa). Range presets, step size, and frames‑per‑step are
+  adjustable; a focused single‑span capture is available as a secondary view.
+
+```bash
+pip install -r app/requirements.txt
+python app/sdr5_desktop.py /dev/cu.usbmodemXXX
+```
+
+The app drives the device in a **request/response** flow (no continuous
+streaming):
+
+1. On connect it sends `SET_USB` (0x07) to put the device in **USB mode** —
+   the live DSP stops and the device listens for commands. (You can do the same
+   from the device menu: **USB MODE**.)
+2. **Capture** sends `ACQUIRE` (0x06) with the centre/span/gain and a frame
+   count; the device retunes, captures that many spectrum frames and streams them
+   back as `S5D1` records, then returns to its idle screen. An **auto** checkbox
+   re‑captures every couple of seconds to keep the waterfall live.
+
+Because the C5's USB‑Serial‑JTAG only delivers RX reliably when the device is
+not streaming, the device only ever *receives* while idle and *sends* only in
+the bounded ACQUIRE burst — so there's no full‑duplex contention. Commands are
+still sent with a few retries; if a capture comes back short, just Capture
+again. The device streams **power spectrum only** (dBFS), so the app
+characterises what's present and how strong — it cannot decode SSIDs, cell
+IDs, modulation, or throughput.
+
+```sh
+python3 tools/sdr5_ctrl_test.py /dev/cu.usbmodemXXX   # raw protocol test
+```
