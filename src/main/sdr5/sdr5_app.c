@@ -1536,13 +1536,13 @@ static void handle_menu(encoder_t *e) {
 
 static void handle_encoder(encoder_t *e) {
     if (e->net) {
-        /* 1 detent = 1 MHz. A deliberate fast turn (6+ quick detents, < 300 ms
+        /* 1 detent = 1 MHz. A deliberate fast turn (6+ quick detents, < 150 ms
          * apart) engages 10 MHz/detent. Once engaged it stays (so the next burst
-         * is already fast); it reverts to 1x only after ~4 s of not turning. */
+         * is already fast); it reverts to 1x only after ~3 s of not turning. */
         uint32_t now = now_ms();
         uint32_t gap = (app->rot_last_ms == 0) ? 10000 : now - app->rot_last_ms;
         app->rot_last_ms = now;
-        if (gap < 300) {
+        if (gap < 150) {
             if (app->rot_fast < 500) app->rot_fast++;
             if (app->tune_speed < 10 && app->rot_fast >= 6)
                 app->tune_speed = 10;
@@ -1611,8 +1611,8 @@ void sdr5_app_run(void) {
     for (;;) {
         encoder_poll(&e);
 
-        /* Speed-up: revert to 1x only after ~4 s of not turning the encoder. */
-        if (app->tune_speed != 1 && now_ms() - app->rot_last_ms > 4000)
+        /* Speed-up: revert to 1x only after ~3 s of not turning the encoder. */
+        if (app->tune_speed != 1 && now_ms() - app->rot_last_ms > 3000)
             app->tune_speed = 1;
 
         /* Tactile tick on each encoder detent (skipped during a USB session). */
