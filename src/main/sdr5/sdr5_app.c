@@ -63,7 +63,7 @@ static const char *TAG = "sdr5";
 #define SAMPLES       SDR_MAX_SAMPLES
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
-#define HOLD_LONG_MS   800  /* press this long = "long press" */
+#define HOLD_LONG_MS   500  /* press this long = "long press" */
 #define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 #define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 

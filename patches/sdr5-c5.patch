@@ -270,7 +270,7 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..d1bd464
+index 0000000..683276d
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1772 @@
@@ -339,7 +339,7 @@ index 0000000..d1bd464
 +#define SAMPLES       SDR_MAX_SAMPLES
 +#define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 +#define TUNE_EVERY_MS  400  /* ...or this often while turning */
-+#define HOLD_LONG_MS   800  /* press this long = "long press" */
++#define HOLD_LONG_MS   500  /* press this long = "long press" */
 +#define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 +#define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 +
