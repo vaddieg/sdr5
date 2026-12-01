@@ -1611,8 +1611,8 @@ void sdr5_app_run(void) {
     for (;;) {
         encoder_poll(&e);
 
-        /* Speed-up: revert to 1x only after ~3 s of not turning the encoder. */
-        if (app->tune_speed != 1 && now_ms() - app->rot_last_ms > 3000)
+        /* Speed-up: revert to 1x only after ~2 s of not turning the encoder. */
+        if (app->tune_speed != 1 && now_ms() - app->rot_last_ms > 2000)
             app->tune_speed = 1;
 
         /* Tactile tick on each encoder detent (skipped during a USB session). */
