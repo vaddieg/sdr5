@@ -36,7 +36,6 @@ static volatile bool ev_pressed;
 static volatile bool ev_released;
 static volatile bool btn_down;
 static volatile uint32_t btn_held_ms;
-
 static void encoder_task(void *arg) {
     bool prev_a = (read_ab() & 2) != 0;
     bool sw_state = (gpio_get_level(SDR5_ENC_SW) == 0);

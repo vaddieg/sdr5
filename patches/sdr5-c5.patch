@@ -2710,10 +2710,10 @@ index 0000000..0a586ba
 +void lcd_sleep(void);
 diff --git a/main/sdr5/sdr5_encoder.c b/main/sdr5/sdr5_encoder.c
 new file mode 100644
-index 0000000..640bf10
+index 0000000..2bfd410
 --- /dev/null
 +++ b/main/sdr5/sdr5_encoder.c
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,113 @@
 +/* EC11 rotary encoder (20 detents/turn) with push button.
 + *
 + * A/B are sampled by a fast background task (~1 kHz) rather than in the UI
@@ -2752,7 +2752,6 @@ index 0000000..640bf10
 +static volatile bool ev_released;
 +static volatile bool btn_down;
 +static volatile uint32_t btn_held_ms;
-+
 +static void encoder_task(void *arg) {
 +    bool prev_a = (read_ab() & 2) != 0;
 +    bool sw_state = (gpio_get_level(SDR5_ENC_SW) == 0);
