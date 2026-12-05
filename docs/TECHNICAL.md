@@ -42,6 +42,39 @@ A smaller sibling build is planned from the same codebase:
 | Display | ST7789V 2.4", 320×240 | ST7789V 1.69", **280×240** |
 | Battery sense | on-board divider, gated by TPS22916 | **not present** — to be added: a 2:1 divider (2×100k) feeding a free ADC pin |
 
+Board data extracted from the schematic (`docs/c5mini.png`):
+
+- Two 9-pin headers: **[5V, GND, 3V3, EN, IO4, IO3, IO2, IO1, IO0]** and
+  **[IO5, IO6, IO7, IO8, IO9, IO10, RXD, TXD, IO15]**.
+- USB-C: D−/D+ on **IO13/IO14** (22 Ω series) — the C5 USB Serial/JTAG, so
+  flashing and the spectrum stream work exactly as on the XIAO.
+- User LED on IO23 (1 kΩ to 3V3, active-low); boot button on IO28 with 10 kΩ
+  pull-up (strapping pin — download-mode button; do not reuse).
+- ME6211 3.3 V LDO from USB 5 V; 32.768 kHz crystal present (RTC works, so
+  deep-sleep wake is fine).
+- Same diplexer (LFD182G45) 2.4G/5G RF front end as the XIAO.
+- No PSRAM; **IO11/IO12 are not broken out** (encoder A/B must move).
+- Strapping pins on the C5: GPIO7/25/26/27/28 — avoid, so IO7 is unused.
+
+Proposed Board B pin map (tentative, until the wiring is final):
+
+| Signal | Board B GPIO | Note |
+| --- | --- | --- |
+| SPI SCK | IO4 | |
+| SPI MOSI | IO3 | |
+| LCD CS | IO10 | |
+| LCD DC | IO8 | |
+| LCD RST | IO9 | |
+| Backlight | IO15 | |
+| Encoder A | IO5 | |
+| Encoder B | IO6 | |
+| Encoder SW | IO0 | kept: RTC GPIO, wakes from deep sleep |
+| Buzzer | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
+| Battery sense | IO2 | TBD: add 2:1 divider (2×100k) to this ADC1 pin; no load switch on this board |
+
+Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
+button), RXD/TXD (UART0).
+
 Notes and decisions:
 
 - **No PSRAM**: the smaller 280-wide waterfall (e.g. 128 history rows × 280 ×
@@ -53,12 +86,6 @@ Notes and decisions:
   280×240 is bonded → row offset 20 in the ST7789 init. `W`/`H` become
   per-board macros; the UI layout constants (status-bar columns, battery icon
   anchored to the right edge, menu box) must be re-derived from `W`.
-- **Pinout**: for now assume the same GPIO map as the XIAO variant
-  (SCK=23, MOSI=7, CS=24, DC=8, RST=9, BL=10, ENC A/B/SW=11/12/0, buzzer=1).
-  The encoder SW stays on GPIO0 so deep-sleep wake works (only GPIO0–6 on the
-  C5 are RTC/wake-capable). The battery divider will use a separate free ADC
-  pin (not GPIO26 — no load switch on Board B), avoiding strapping pins
-  (7, 25, 26, 27, 28). A real pin table will replace this once Board B is wired.
 - **Feature matrix**: everything in the app is shared; the battery icon is
   compiled in only if the divider is wired; buzzer optional.
 
