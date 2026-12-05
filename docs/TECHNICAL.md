@@ -31,6 +31,37 @@ D5=GPIO24 D6=GPIO11 D7=GPIO12 D8=GPIO8 D9=GPIO9 D10=GPIO10`.
 The encoder A/B/SW lines use the C5's internal pull-ups. USB-C is the C5's
 native USB (Serial/JTAG): flashing **and** the data stream both go over it.
 
+## Second hardware variant: Mini ESP32-C5 (planned)
+
+A smaller sibling build is planned from the same codebase:
+
+| | Board A (current) | Board B (planned) |
+| --- | --- | --- |
+| MCU | XIAO-ESP32-C5 | Mini ESP32-C5 devboard |
+| PSRAM | 8 MB | none |
+| Display | ST7789V 2.4", 320×240 | ST7789V 1.69", **280×240** |
+| Battery sense | on-board divider, gated by TPS22916 | **not present** — to be added: a 2:1 divider (2×100k) feeding a free ADC pin |
+
+Notes and decisions:
+
+- **No PSRAM**: the smaller 280-wide waterfall (e.g. 128 history rows × 280 ×
+  2 B ≈ 70 KB) should fit in internal SRAM; history depth becomes a per-board
+  constant. Board selection is planned as a Kconfig choice (`SDR5_BOARD_XIAO`
+  / `SDR5_BOARD_MINI`) with a matching `sdkconfig.defaults` and a `build.sh`
+  variant — no runtime detection (the pins differ).
+- **Display offsets**: the 1.69" panel's controller RAM is 240×320 but only
+  280×240 is bonded → row offset 20 in the ST7789 init. `W`/`H` become
+  per-board macros; the UI layout constants (status-bar columns, battery icon
+  anchored to the right edge, menu box) must be re-derived from `W`.
+- **Pinout**: for now assume the same GPIO map as the XIAO variant
+  (SCK=23, MOSI=7, CS=24, DC=8, RST=9, BL=10, ENC A/B/SW=11/12/0, buzzer=1).
+  The encoder SW stays on GPIO0 so deep-sleep wake works (only GPIO0–6 on the
+  C5 are RTC/wake-capable). The battery divider will use a separate free ADC
+  pin (not GPIO26 — no load switch on Board B), avoiding strapping pins
+  (7, 25, 26, 27, 28). A real pin table will replace this once Board B is wired.
+- **Feature matrix**: everything in the app is shared; the battery icon is
+  compiled in only if the divider is wired; buzzer optional.
+
 ## Project structure
 
 Three layers, from *what you edit* to *what gets built*.

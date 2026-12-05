@@ -17,7 +17,8 @@ Features:
 - Deep‑sleep power‑off, battery level, brightness + sound remembered (NVS)
 - Streams spectra over USB to a Phase‑2 desktop app
 
-Wiring, project structure, the serial protocol, and the desktop app are in
+Wiring, project structure, the serial protocol, the desktop app, and the
+planned Mini ESP32-C5 (280×240, no PSRAM) variant are in
 [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
 ## Hardware
