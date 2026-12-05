@@ -70,10 +70,13 @@ Proposed Board B pin map (tentative, until the wiring is final):
 | Encoder B | IO6 | |
 | Encoder SW | IO0 | kept: RTC GPIO, wakes from deep sleep |
 | Buzzer | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
-| Battery sense | IO2 | TBD: add 2:1 divider (2×100k) to this ADC1 pin; no load switch on this board |
+| Battery sense | IO2 | ADC1_CH1 (verified in IDF `soc/esp32c5` adc_channel.h); add 2:1 divider (2×100k); no load switch |
 
 Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
 button), RXD/TXD (UART0).
+
+ADC note: the C5's ADC1 lives on **GPIO1–GPIO6 only** (IO1=CH0 … IO6=CH5);
+GPIO0 is *not* an ADC pin on the C5 (unlike the C3).
 
 Notes and decisions:
 
