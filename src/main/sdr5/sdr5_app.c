@@ -1695,7 +1695,8 @@ void sdr5_app_run(void) {
     upres_load(); /* restore the 8 user preset slots from flash */
     app->rate_idx = 0;
     app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
-    app->lpf_idx = 0;   /* AUTO */
+    app->lpf_idx = 1;   /* LPF 0 (not AUTO): a defined filter from the start */
+    app->wf_mode = 1;   /* FAST waterfall by default (8 segments, 2-frame rows) */
     app->dc_notch = true;
     /* AGC by default: it keeps the level in view regardless of the band, and
      * the floor-tracking scale stays sensible. Users who want a stable
@@ -1714,7 +1715,7 @@ void sdr5_app_run(void) {
     lcd_backlight_set(bright_steps[app->bright_idx]);
     sdr5_buzzer_set_enabled(app->sound_on);
     sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
-    sdr_lpf(lpf_values[app->lpf_idx]);     /* AUTO */
+    sdr_lpf(lpf_values[app->lpf_idx]);     /* LPF 0 by default */
     sdr_tune(app->tuned_mhz);
     apply_gain();
     build_markers();
