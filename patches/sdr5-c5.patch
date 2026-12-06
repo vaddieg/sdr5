@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..a8d47bb
+index 0000000..804817e
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1798 @@
+@@ -0,0 +1,1823 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -319,7 +319,8 @@ index 0000000..a8d47bb
 +
 +static const char *TAG = "sdr5";
 +
-+#define NFFT 1024
++#define NFFT     1024 /* default FFT size */
++#define NFFT_BIG 4096 /* 1 MHz span: 4x finer bins (2.4 kHz), no column duplication */
 +#define W    LCD_WIDTH
 +#define H    LCD_HEIGHT
 +
@@ -756,29 +757,43 @@ index 0000000..a8d47bb
 + * accumulated in int64. Only the final per-column dB conversion touches float.
 + */
 +
-+static int32_t *tw_re, *tw_im; /* Q15 twiddle table, N/2+1 entries */
++static int32_t *tw_re, *tw_im;       /* Q15 twiddle table for NFFT */
++static int32_t *tw_re_b, *tw_im_b;   /* ...and for NFFT_BIG */
++static int16_t *win16_b;             /* Hann window for NFFT_BIG */
 +
 +static bool dsp_init(void) {
-+    iq16 = heap_caps_aligned_alloc(16, NFFT * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    /* Buffers are sized for the larger FFT; the 1 MHz span runs NFFT_BIG. */
++    iq16 = heap_caps_aligned_alloc(16, NFFT_BIG * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL);
 +    win16 = heap_caps_malloc(NFFT * sizeof(int16_t), MALLOC_CAP_INTERNAL);
-+    power64 = heap_caps_malloc(NFFT * sizeof(int64_t), MALLOC_CAP_INTERNAL);
++    win16_b = heap_caps_malloc(NFFT_BIG * sizeof(int16_t), MALLOC_CAP_INTERNAL);
++    power64 = heap_caps_malloc(NFFT_BIG * sizeof(int64_t), MALLOC_CAP_INTERNAL);
 +    tw_re = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
 +    tw_im = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    if (!iq16 || !win16 || !power64 || !tw_re || !tw_im) return false;
++    tw_re_b = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    tw_im_b = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    if (!iq16 || !win16 || !win16_b || !power64 || !tw_re || !tw_im || !tw_re_b || !tw_im_b)
++        return false;
 +    for (int i = 0; i <= NFFT / 2; i++) {
 +        double a = -2.0 * M_PI * i / NFFT;
 +        tw_re[i] = (int32_t)llrint(cos(a) * 32767.0);
 +        tw_im[i] = (int32_t)llrint(sin(a) * 32767.0);
 +    }
++    for (int i = 0; i <= NFFT_BIG / 2; i++) {
++        double a = -2.0 * M_PI * i / NFFT_BIG;
++        tw_re_b[i] = (int32_t)llrint(cos(a) * 32767.0);
++        tw_im_b[i] = (int32_t)llrint(sin(a) * 32767.0);
++    }
 +    for (int i = 0; i < NFFT; i++)
 +        win16[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT)) * 32767.0);
++    for (int i = 0; i < NFFT_BIG; i++)
++        win16_b[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT_BIG)) * 32767.0);
 +    return true;
 +}
 +
 +/* Iterative radix-2 complex FFT, in-place. d = 2*N int32 (re,im interleaved).
 + * Q15 twiddles looked up directly (tw[j*step]); result is the raw DFT (no 1/N).
 + * int64 used only for the twiddle products to avoid overflow. */
-+static void fft32(int32_t *d, int N) {
++static void fft32(int32_t *d, int N, const int32_t *tre, const int32_t *tim) {
 +    /* bit-reversal permutation */
 +    int bits = 0;
 +    for (int t = N; t > 1; t >>= 1) bits++;
@@ -800,7 +815,7 @@ index 0000000..a8d47bb
 +                int a = i + j, b = a + half;
 +                int32_t ar = d[2 * a], ai = d[2 * a + 1];
 +                int32_t br = d[2 * b], bi = d[2 * b + 1];
-+                int32_t wre = tw_re[j * step], wim = tw_im[j * step];
++                int32_t wre = tre[j * step], wim = tim[j * step];
 +                /* Q15 twiddle; int64 product so full-scale 10-bit input can't
 +                 * overflow (max bin ~ N*512, product ~ 32767*that). */
 +                int32_t tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
@@ -835,20 +850,30 @@ index 0000000..a8d47bb
 +    app->snap_gain = gsum / (float)n;
 +    int32_t mi = (int32_t)(si / n);
 +    int32_t mq = (int32_t)(sq / n);
-+    memset(power64, 0, NFFT * sizeof(int64_t));
-+    /* Waterfall speed modes: FINE 16 segments; FAST/TURBO 8 (half the capture).
-+     * TURBO differs from FAST only in row averaging (1 frame instead of 2). */
-+    unsigned segs = (n / NFFT) >> (app->wf_mode == 0 ? 0 : 1);
++    /* 1 MHz span: the 4x-larger FFT gives 2.4 kHz bins and 409 visible bins —
++     * finer than the 320 display columns, so no blocky column duplication.
++     * Windows overlap by 50% to keep the segment count up (16380 samples only
++     * fit 3 non-overlapping 4096-windows). */
++    unsigned nfft = (rates[app->rate_idx].span <= 1) ? NFFT_BIG : NFFT;
++    const int32_t *tre = (nfft == NFFT_BIG) ? tw_re_b : tw_re;
++    const int32_t *tim = (nfft == NFFT_BIG) ? tw_im_b : tw_im;
++    const int16_t *win = (nfft == NFFT_BIG) ? win16_b : win16;
++    unsigned hop = (nfft == NFFT_BIG) ? (NFFT_BIG / 2 - 4) : NFFT; /* -4: last window stays in-buffer */
++    unsigned max_segs = (nfft == NFFT_BIG) ? ((n - NFFT_BIG) / hop + 1) : (n / NFFT);
++    /* Waterfall speed modes: fewer segments = faster frames, noisier rows.
++     * FINE uses all windows; FAST/TURBO half of them. */
++    unsigned segs = (app->wf_mode == 0) ? max_segs : (max_segs >> 1);
++    memset(power64, 0, nfft * sizeof(int64_t));
 +    for (unsigned g = 0; g < segs; g++) {
-+        const uint32_t *p = s + g * NFFT;
-+        for (int k = 0; k < NFFT; k++) {
-+            int32_t re = (sext10(p[k]) - mi) * win16[k];
-+            int32_t im = (mq - (int32_t)sext10(p[k] >> 10)) * win16[k];
++        const uint32_t *p = s + g * hop;
++        for (int k = 0; k < (int)nfft; k++) {
++            int32_t re = (sext10(p[k]) - mi) * win[k];
++            int32_t im = (mq - (int32_t)sext10(p[k] >> 10)) * win[k];
 +            iq16[2 * k] = re >> 15;
 +            iq16[2 * k + 1] = im >> 15;
 +        }
-+        fft32(iq16, NFFT);
-+        for (int k = 0; k < NFFT; k++) {
++        fft32(iq16, (int)nfft, tre, tim);
++        for (int k = 0; k < (int)nfft; k++) {
 +            int64_t r = iq16[2 * k], ii = iq16[2 * k + 1];
 +            power64[k] += r * r + ii * ii;
 +        }
@@ -856,26 +881,26 @@ index 0000000..a8d47bb
 +    /* The residual DC/LO-leakage spike would dominate the scale: notch it (off
 +     * lets you see the raw DC spike at the centre). */
 +    if (app->dc_notch) {
-+        int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
-+        power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
++        int64_t edge = (power64[3] + power64[nfft - 3]) / 2;
++        power64[0] = power64[1] = power64[2] = power64[nfft - 1] = power64[nfft - 2] = edge;
 +    }
 +
 +    /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
 +     * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
-+    double norm = (double)segs * 512.0 * 512.0 * (NFFT / 2.0) * (NFFT / 2.0);
++    double norm = (double)segs * 512.0 * 512.0 * ((double)nfft / 2.0) * ((double)nfft / 2.0);
 +    /* The FFT spans the sample rate (rates[].sr); show the central `span` MHz
 +     * of it. When span == sr this is the whole FFT, as before. */
 +    unsigned sr = rates[app->rate_idx].sr;
 +    unsigned span = rates[app->rate_idx].span;
 +    if (span > sr) span = sr;
-+    unsigned vis = (unsigned)((long)NFFT * span / sr); /* visible FFT bins */
-+    int base = NFFT / 2 - vis / 2;
++    unsigned vis = (unsigned)((long)nfft * span / sr); /* visible FFT bins */
++    int base = (int)nfft / 2 - (int)vis / 2;
 +    for (int c = 0; c < W; c++) {
 +        int b0 = base + c * vis / W, b1 = base + (c + 1) * vis / W;
 +        if (b1 <= b0) b1 = b0 + 1; /* at least one bin even when vis < W */
 +        int64_t m = 0;
 +        for (int b = b0; b < b1; b++) {
-+            int64_t v = power64[(b + NFFT / 2) % NFFT]; /* fftshift */
++            int64_t v = power64[(b + (int)nfft / 2) % (int)nfft]; /* fftshift */
 +            if (v > m) m = v;
 +        }
 +        app->col_db[c] = 10.0f * log10f((float)((double)m / norm + 1e-9));
