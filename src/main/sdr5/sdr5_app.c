@@ -200,7 +200,7 @@ typedef enum {
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
-    ITEM_WF,     /* waterfall: FINE (16 seg, 3-frame rows) or FAST (8 seg, 2-frame rows) */
+    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (4 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -239,7 +239,7 @@ typedef struct {
     bool guard_detected;         /* latched: a signal was found */
     int detect;                  /* effective detection pattern (DET_*) */
     bool sound_on;               /* buzzer enabled (menu SOUND on/off) */
-    bool wf_fast;                /* FAST waterfall: half the FFT segments, 2-frame rows */
+    int wf_mode;                 /* 0=FINE (16 seg, avg 3) 1=FAST (8, avg 2) 2=TURBO (4, avg 1) */
     bool guard_ring[DET_MAX_WIN]; /* ring of recent signal-frame results */
     int guard_ring_pos;          /* next write index in guard_ring */
     int guard_ring_n;            /* how many results are in the ring */
@@ -560,9 +560,9 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     int32_t mi = (int32_t)(si / n);
     int32_t mq = (int32_t)(sq / n);
     memset(power64, 0, NFFT * sizeof(int64_t));
-    /* FAST waterfall mode: transform only the first half of the capture
-     * (8 segments instead of 16) — ~2x the frame rate, +3 dB row variance. */
-    unsigned segs = (app->wf_fast ? n / 2 : n) / NFFT;
+    /* Waterfall speed modes: fewer FFT segments = faster frames, noisier rows.
+     * FINE 16 segments, FAST 8, TURBO 4 (quarter of the capture). */
+    unsigned segs = (n / NFFT) >> app->wf_mode;
     for (unsigned g = 0; g < segs; g++) {
         const uint32_t *p = s + g * NFFT;
         for (int k = 0; k < NFFT; k++) {
@@ -651,8 +651,8 @@ static bool update_traces(void) {
     /* One snapshot is only a fraction of a millisecond of air time, so a
      * single frame per row flickers with every packet. Average a few. */
     for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
-    int wf_avg = app->wf_fast ? 2 : WF_AVG; /* FAST: 2-frame rows instead of 3 */
-    if (++app->wf_nacc < wf_avg) return false;
+    static const int wf_avgs[3] = {WF_AVG, 2, 1}; /* rows per waterfall row */
+    if (++app->wf_nacc < wf_avgs[app->wf_mode]) return false;
     app->wf_head = (app->wf_head + 1) % WF_STORED;
     uint8_t *row = app->wf + app->wf_head * W;
     for (int x = 0; x < W; x++) {
@@ -839,9 +839,11 @@ static void menu_text(void) {
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
-            case ITEM_WF:
-                snprintf(item, sizeof(item), "WATERFALL: %s", app->wf_fast ? "FAST" : "FINE");
+            case ITEM_WF: {
+                static const char *wf_names[] = {"FINE", "FAST", "TURBO"};
+                snprintf(item, sizeof(item), "WATERFALL: %s", wf_names[app->wf_mode]);
                 break;
+            }
             case ITEM_SLEEP:
                 snprintf(item, sizeof(item), "POWER OFF");
                 break;
@@ -1536,7 +1538,7 @@ static void handle_menu(encoder_t *e) {
             case ITEM_WF:
                 /* The scale basis is unchanged, so keep the waterfall history;
                  * just reset the partial row accumulator. */
-                app->wf_fast = !app->wf_fast;
+                app->wf_mode = (app->wf_mode + 1) % 3;
                 app->wf_nacc = 0;
                 app->redraw_full = true;
                 break;
