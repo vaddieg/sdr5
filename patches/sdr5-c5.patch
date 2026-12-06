@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..3864ddf
+index 0000000..81b5e23
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1822 @@
+@@ -0,0 +1,1826 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -757,31 +757,35 @@ index 0000000..3864ddf
 + * accumulated in int64. Only the final per-column dB conversion touches float.
 + */
 +
-+static int32_t *tw_re, *tw_im;       /* Q15 twiddle table for NFFT */
-+static int32_t *tw_re_b, *tw_im_b;   /* ...and for NFFT_BIG */
-+static int16_t *win16_b;             /* Hann window for NFFT_BIG */
++static int32_t *tw_re, *tw_im;   /* Q15 twiddle table, NFFT_BIG entries; serves
++                                  * any FFT size that divides NFFT_BIG (the
++                                  * butterfly index scales by NFFT_BIG/len). */
++static int16_t *win16_b;         /* Hann window for NFFT_BIG */
 +
 +static bool dsp_init(void) {
-+    /* Buffers are sized for the larger FFT; the 1 MHz span runs NFFT_BIG. */
++    /* Internal-RAM budget is tight (the radio stack takes most of it), so:
++     * one shared twiddle table for both FFT sizes, and the power accumulator
++     * in PSRAM (sequential access, cache-friendly). The FFT work buffer and
++     * windows stay internal (hot path). */
 +    iq16 = heap_caps_aligned_alloc(16, NFFT_BIG * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL);
 +    win16 = heap_caps_malloc(NFFT * sizeof(int16_t), MALLOC_CAP_INTERNAL);
-+    win16_b = heap_caps_malloc(NFFT_BIG * sizeof(int16_t), MALLOC_CAP_INTERNAL);
-+    power64 = heap_caps_malloc(NFFT_BIG * sizeof(int64_t), MALLOC_CAP_INTERNAL);
-+    tw_re = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    tw_im = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    tw_re_b = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    tw_im_b = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    if (!iq16 || !win16 || !win16_b || !power64 || !tw_re || !tw_im || !tw_re_b || !tw_im_b)
++    win16_b = heap_caps_malloc(NFFT_BIG * sizeof(int16_t), MALLOC_CAP_SPIRAM);
++    if (!win16_b) win16_b = heap_caps_malloc(NFFT_BIG * sizeof(int16_t), MALLOC_CAP_INTERNAL);
++    power64 = heap_caps_malloc(NFFT_BIG * sizeof(int64_t), MALLOC_CAP_SPIRAM);
++    if (!power64) power64 = heap_caps_malloc(NFFT_BIG * sizeof(int64_t), MALLOC_CAP_INTERNAL);
++    tw_re = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    tw_im = heap_caps_malloc((NFFT_BIG / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    if (!iq16 || !win16 || !win16_b || !power64 || !tw_re || !tw_im) {
++        printf("dsp_init OOM: int free=%u max=%u, psram free=%u\n",
++               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
++               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
++               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 +        return false;
-+    for (int i = 0; i <= NFFT / 2; i++) {
-+        double a = -2.0 * M_PI * i / NFFT;
-+        tw_re[i] = (int32_t)llrint(cos(a) * 32767.0);
-+        tw_im[i] = (int32_t)llrint(sin(a) * 32767.0);
 +    }
 +    for (int i = 0; i <= NFFT_BIG / 2; i++) {
 +        double a = -2.0 * M_PI * i / NFFT_BIG;
-+        tw_re_b[i] = (int32_t)llrint(cos(a) * 32767.0);
-+        tw_im_b[i] = (int32_t)llrint(sin(a) * 32767.0);
++        tw_re[i] = (int32_t)llrint(cos(a) * 32767.0);
++        tw_im[i] = (int32_t)llrint(sin(a) * 32767.0);
 +    }
 +    for (int i = 0; i < NFFT; i++)
 +        win16[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT)) * 32767.0);
@@ -793,6 +797,8 @@ index 0000000..3864ddf
 +/* Iterative radix-2 complex FFT, in-place. d = 2*N int32 (re,im interleaved).
 + * Q15 twiddles looked up directly (tw[j*step]); result is the raw DFT (no 1/N).
 + * int64 used only for the twiddle products to avoid overflow. */
++/* Twiddles come from the shared NFFT_BIG table: the index is j*(NFFT_BIG/len),
++ * which equals exp(-2*pi*i*j/len) for any N dividing NFFT_BIG. */
 +static void fft32(int32_t *d, int N, const int32_t *tre, const int32_t *tim) {
 +    /* bit-reversal permutation */
 +    int bits = 0;
@@ -809,7 +815,7 @@ index 0000000..3864ddf
 +    }
 +    for (int len = 2; len <= N; len <<= 1) {
 +        int half = len >> 1;
-+        int step = N / len;
++        int step = NFFT_BIG / len;
 +        for (int i = 0; i < N; i += len) {
 +            for (int j = 0; j < half; j++) {
 +                int a = i + j, b = a + half;
@@ -854,8 +860,6 @@ index 0000000..3864ddf
 +     * overlap by 50% to keep the segment count up (16380 samples only fit 7
 +     * non-overlapping 2048-windows; overlap gives 15, ~= the 16-segment calm). */
 +    unsigned nfft = (rates[app->rate_idx].span <= 1) ? NFFT_BIG : NFFT;
-+    const int32_t *tre = (nfft == NFFT_BIG) ? tw_re_b : tw_re;
-+    const int32_t *tim = (nfft == NFFT_BIG) ? tw_im_b : tw_im;
 +    const int16_t *win = (nfft == NFFT_BIG) ? win16_b : win16;
 +    unsigned hop = (nfft == NFFT_BIG) ? (NFFT_BIG / 2 - 4) : NFFT; /* -4: last window stays in-buffer */
 +    unsigned max_segs = (nfft == NFFT_BIG) ? ((n - NFFT_BIG) / hop + 1) : (n / NFFT);
@@ -871,7 +875,7 @@ index 0000000..3864ddf
 +            iq16[2 * k] = re >> 15;
 +            iq16[2 * k + 1] = im >> 15;
 +        }
-+        fft32(iq16, (int)nfft, tre, tim);
++        fft32(iq16, (int)nfft, tw_re, tw_im);
 +        for (int k = 0; k < (int)nfft; k++) {
 +            int64_t r = iq16[2 * k], ii = iq16[2 * k + 1];
 +            power64[k] += r * r + ii * ii;
