@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..71bcb8d
+index 0000000..23c03dd
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1800 @@
+@@ -0,0 +1,1915 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -354,6 +354,13 @@ index 0000000..71bcb8d
 +    {SDR_RATE_20M, 20, 20},
 +    {SDR_RATE_10M, 10, 10},
 +    {SDR_RATE_10M, 10, 5},
++    /* Sweep spans: wider than one instantaneous capture. The firmware builds
++     * each frame by stitching a short step-tune pass (see sweep_pass); the
++     * marker `span > sr` identifies them. */
++    {SDR_RATE_80M, 80, 256},
++    {SDR_RATE_80M, 80, 512},
++    {SDR_RATE_80M, 80, 1024},
++    {SDR_RATE_80M, 80, 2048},
 +}; /* 1 MHz span removed: 1024-point FFT gives only 102 bins for 320 columns
 +    * (blocky duplication); a bigger FFT needed RAM the radio stack leaves free. */
 +#define RATE_COUNT (sizeof(rates) / sizeof(rates[0]))
@@ -535,7 +542,7 @@ index 0000000..71bcb8d
 +    user_preset_t up[USER_SLOTS];
 +    int menu_sel, menu_top;
 +    float floor_db, bottom_db, top_db;
-+    float col_db[W], peak_db[W];
++    float col_db[W], cap_db[W], peak_db[W]; /* cap_db = one capture's columns */
 +    int16_t fill_h[W], line_lo[W], line_hi[W], peak_px[W];
 +    /* Waterfall: WF_H rows of W absolute levels, ring buffer. A level code c
 +     * is c/2 - 128 dBFS, so colours follow REF for the whole history. */
@@ -696,6 +703,18 @@ index 0000000..71bcb8d
 +
 +static unsigned span_mhz(void) {
 +    return rates[app->rate_idx].span;
++}
++
++/* A sweep span is wider than the radio captures at once (span > sr). */
++static bool rate_is_sweep(void) {
++    return rates[app->rate_idx].span > rates[app->rate_idx].sr;
++}
++
++/* "256M" / "1G" / "2G" */
++static const char *span_str(unsigned span, char *b, size_t n) {
++    if (span >= 1000) snprintf(b, n, "%uG", span / 1000);
++    else snprintf(b, n, "%uM", span);
++    return b;
 +}
 +
 +static int freq_to_x(float mhz) {
@@ -878,16 +897,85 @@ index 0000000..71bcb8d
 +            int64_t v = power64[(b + NFFT / 2) % NFFT]; /* fftshift */
 +            if (v > m) m = v;
 +        }
-+        app->col_db[c] = 10.0f * log10f((float)((double)m / norm + 1e-9));
++        app->cap_db[c] = 10.0f * log10f((float)((double)m / norm + 1e-9));
 +    }
++}
++
++/* ---- Sweep spans (span > sample rate): stitch several captures ----------
++ * Each display frame is a short step-tune pass: n = span/SWEEP_STEP captures
++ * of the underlying rate, step centers SWEEP_STEP apart (16 MHz overlap
++ * between 80 MHz captures), max-hold stitched into col_db by frequency.
++ * Runs at fixed gain: per-step AGC would normalise the levels apart and show
++ * seams in the stitched picture. */
++#define SWEEP_STEP       64 /* MHz between step centers */
++#define SWEEP_SETTLE_MS  15 /* LO/gain settle per step (the UI's 150 ms is too slow) */
++
++static void stitch_capture(int cc, int center, unsigned span) {
++    unsigned sr = rates[app->rate_idx].sr;
++    float d0 = (float)center - span / 2.0f; /* display left edge, MHz */
++    float cw = (float)span / W;             /* MHz per display column */
++    float kw = (float)sr / W;               /* MHz per capture column */
++    float c0 = (float)cc - sr / 2.0f;       /* capture left edge, MHz */
++    for (int k = 0; k < W; k++) {
++        int c = (int)(((c0 + (k + 0.5f) * kw) - d0) / cw);
++        if (c >= 0 && c < W && app->cap_db[k] > app->col_db[c])
++            app->col_db[c] = app->cap_db[k];
++    }
++}
++
++static void sweep_pass(void) {
++    unsigned span = rates[app->rate_idx].span;
++    unsigned sr = rates[app->rate_idx].sr;
++    int half = (int)sr / 2;
++    unsigned n = span / SWEEP_STEP;
++    int lo = (int)app->tuned_mhz - (int)span / 2;
++    for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
++    for (unsigned k = 0; k < n; k++) {
++        int c = lo + half + (int)k * SWEEP_STEP;
++        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
++        if (c > 6000 - half) c = 6000 - half;
++        if (!sdr_tune(c)) continue;
++        vTaskDelay(pdMS_TO_TICKS(SWEEP_SETTLE_MS));
++        const uint32_t *s = NULL;
++        uint32_t us = 0;
++        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
++            spectrum_from_samples(s, SAMPLES); /* -> cap_db */
++            stitch_capture(c, (int)app->tuned_mhz, span);
++        }
++    }
++}
++
++/* One display frame at the current rate: narrow spans capture once; sweep
++ * spans stitch a whole pass. False if the (single) capture failed. */
++static bool capture_frame(void) {
++    if (rate_is_sweep()) {
++        sweep_pass();
++        return true;
++    }
++    const uint32_t *s = NULL;
++    uint32_t us = 0;
++    if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK)
++        return false;
++    app->capture_us = us;
++    spectrum_from_samples(s, SAMPLES);
++    memcpy(app->col_db, app->cap_db, sizeof(app->col_db));
++    return true;
 +}
 +
 +
 +static void update_scale(void) {
 +    float sorted[W];
-+    memcpy(sorted, app->col_db, sizeof(sorted));
-+    qsort(sorted, W, sizeof(float), cmp_float);
-+    float floor_now = sorted[W / 4];
++    /* Sweep spans leave uncovered edge columns at -200 (no capture reached
++     * them); keep those out of the floor estimate. */
++    int nv = 0;
++    for (int x = 0; x < W; x++)
++        if (app->col_db[x] > -150.0f) sorted[nv++] = app->col_db[x];
++    if (nv == 0) { /* no real data at all: fall back to everything */
++        memcpy(sorted, app->col_db, sizeof(sorted));
++        nv = W;
++    }
++    qsort(sorted, nv, sizeof(float), cmp_float);
++    float floor_now = sorted[nv / 4];
 +    if (app->floor_db < -500.0f) {
 +        app->floor_db = floor_now;      /* seed from the first frame */
 +    } else if (app->agc && fabsf(floor_now - app->floor_db) > 0.5f) {
@@ -1068,9 +1156,12 @@ index 0000000..71bcb8d
 +            case ITEM_SAVE:
 +                snprintf(item, sizeof(item), "SAVE PRESET");
 +                break;
-+            case ITEM_SPAN:
-+                snprintf(item, sizeof(item), "SPAN: %u MHZ", rates[app->rate_idx].span);
++            case ITEM_SPAN: {
++                char sb[8];
++                snprintf(item, sizeof(item), "SPAN: %s",
++                         span_str(rates[app->rate_idx].span, sb, sizeof(sb)));
 +                break;
++            }
 +            case ITEM_BW: {
 +                int v = bw_values[app->bw_idx];
 +                snprintf(item, sizeof(item), v < 0 ? "BANDWIDTH: AUTO"
@@ -1140,7 +1231,8 @@ index 0000000..71bcb8d
 +    if (app->tune_speed >= 10)
 +        text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 +
-+    snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
++    char spb[8];
++    snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
 +    text_add(104, 2, 1, c_text, b);
 +
 +    if (app->agc)
@@ -1520,7 +1612,8 @@ index 0000000..71bcb8d
 +    snprintf(b, sizeof(b), "%u", app->target_mhz);
 +    text_add(4, 3, 2, c_text, b);
 +    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
-+    snprintf(b, sizeof(b), "SPAN %uM", span_mhz());
++    char spb[8];
++    snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
 +    text_add(104, 2, 1, c_text, b);
 +    int bw = bw_values[app->bw_idx];
 +    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
@@ -1603,10 +1696,8 @@ index 0000000..71bcb8d
 +    lcd_draw_rows(0, H, splash_row, NULL);
 +
 +    sdr_stream_enable(true);
-+    const uint32_t *s = NULL; uint32_t us = 0;
 +    for (unsigned i = 0; i < n; i++) {
-+        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
-+            spectrum_from_samples(s, SAMPLES);
++        if (capture_frame()) {
 +            sdr_stream_frame(app->col_db, W, app->tuned_mhz, rates[app->rate_idx].span);
 +        }
 +        vTaskDelay(pdMS_TO_TICKS(3)); /* let the USB TX ring drain between frames */
@@ -1629,6 +1720,11 @@ index 0000000..71bcb8d
 +        if (app->rate_idx != (int)idx) {
 +            app->rate_idx = (int)idx;
 +            for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
++            if (rate_is_sweep() && app->agc) {
++                app->agc = false;
++                app->gain_idx = DEFAULT_GAIN_IDX;
++                apply_gain();
++            }
 +            build_markers();
 +            wf_clear();
 +        }
@@ -1740,6 +1836,13 @@ index 0000000..71bcb8d
 +            case ITEM_SPAN:
 +                app->rate_idx = (app->rate_idx + 1) % RATE_COUNT;
 +                for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
++                if (rate_is_sweep() && app->agc) {
++                    /* Stitched spans need consistent levels across steps: run
++                     * them at fixed gain (the GAIN menu still works here). */
++                    app->agc = false;
++                    app->gain_idx = DEFAULT_GAIN_IDX;
++                    apply_gain();
++                }
 +                build_markers();
 +                wf_clear();
 +                break;
@@ -1976,10 +2079,7 @@ index 0000000..71bcb8d
 +                    sdr5_buzzer_alert();
 +                }
 +            } else {
-+                const uint32_t *s = NULL;
-+                uint32_t us = 0;
-+                if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
-+                    spectrum_from_samples(s, SAMPLES);
++                if (capture_frame()) {
 +                    update_scale();
 +                    if (app->guard_base_n < GUARD_BASE_FRAMES) {
 +                        /* Building the per-bin baseline (averaged spectrum line).
@@ -2027,25 +2127,40 @@ index 0000000..71bcb8d
 +            continue;
 +        }
 +
-+        retune_if_due(e.net != 0);
++        if (!rate_is_sweep()) retune_if_due(e.net != 0);
 +        bool wf_new = false;
 +        int64_t tp0 = esp_timer_get_time(), tp1 = tp0, tp2 = tp0;
 +        if (!app->paused) {
-+            const uint32_t *s = NULL;
-+            uint32_t us = 0;
-+            sdr_status_t st = sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us);
-+            tp1 = esp_timer_get_time();
-+            if (st == SDR_OK) {
-+                app->capture_us = us;
-+                spectrum_from_samples(s, SAMPLES);
++            if (rate_is_sweep()) {
++                /* Retune to the user's target if it moved, then stitch a pass. */
++                if (app->target_mhz != app->tuned_mhz) {
++                    app->tuned_mhz = app->target_mhz;
++                    sdr_tune(app->tuned_mhz);
++                    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
++                    build_markers();
++                    vTaskDelay(pdMS_TO_TICKS(TUNE_SETTLE_MS));
++                }
++                capture_frame();
 +                update_scale();
 +                wf_new = update_traces();
-+                tp2 = esp_timer_get_time();
-+                app->t_capture_us = (uint32_t)(tp1 - tp0);
-+                app->t_dsp_us = (uint32_t)(tp2 - tp1);
 +            } else {
-+                app->capture_errors++;
-+                ESP_LOGW(TAG, "capture failed: %d", (int)st);
++                const uint32_t *s = NULL;
++                uint32_t us = 0;
++                sdr_status_t st = sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us);
++                tp1 = esp_timer_get_time();
++                if (st == SDR_OK) {
++                    app->capture_us = us;
++                    spectrum_from_samples(s, SAMPLES);
++                    memcpy(app->col_db, app->cap_db, sizeof(app->col_db));
++                    update_scale();
++                    wf_new = update_traces();
++                    tp2 = esp_timer_get_time();
++                    app->t_capture_us = (uint32_t)(tp1 - tp0);
++                    app->t_dsp_us = (uint32_t)(tp2 - tp1);
++                } else {
++                    app->capture_errors++;
++                    ESP_LOGW(TAG, "capture failed: %d", (int)st);
++                }
 +            }
 +        } else {
 +            update_scale();
