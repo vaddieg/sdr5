@@ -78,13 +78,14 @@ static const struct {
     {SDR_RATE_20M, 20, 20},
     {SDR_RATE_10M, 10, 10},
     {SDR_RATE_10M, 10, 5},
-    /* Sweep spans: wider than one instantaneous capture. The firmware builds
-     * each frame by stitching a short step-tune pass (see sweep_pass); the
-     * marker `span > sr` identifies them. */
-    {SDR_RATE_80M, 80, 256},
-    {SDR_RATE_80M, 80, 512},
-    {SDR_RATE_80M, 80, 1024},
-    {SDR_RATE_80M, 80, 2048},
+    /* Sweep spans: wider than one instantaneous capture. Each frame stitches a
+     * short step-tune pass of 40 MHz captures tiled with NO overlap (the 40 MHz
+     * rate is flat edge-to-edge; the 80 MHz rate's band edges roll off and would
+     * seam the stitch). `span > sr` marks them; spans are multiples of the step. */
+    {SDR_RATE_40M, 40, 240},
+    {SDR_RATE_40M, 40, 480},
+    {SDR_RATE_40M, 40, 960},
+    {SDR_RATE_40M, 40, 1920},
 }; /* 1 MHz span removed: 1024-point FFT gives only 102 bins for 320 columns
     * (blocky duplication); a bigger FFT needed RAM the radio stack leaves free. */
 #define RATE_COUNT (sizeof(rates) / sizeof(rates[0]))
@@ -434,9 +435,10 @@ static bool rate_is_sweep(void) {
     return rates[app->rate_idx].span > rates[app->rate_idx].sr;
 }
 
-/* "256M" / "1G" / "2G" */
+/* "240M" / "1G" / "1.9G" */
 static const char *span_str(unsigned span, char *b, size_t n) {
-    if (span >= 1000) snprintf(b, n, "%uG", span / 1000);
+    if (span >= 1000 && span % 1000 == 0) snprintf(b, n, "%uG", span / 1000);
+    else if (span >= 1000) snprintf(b, n, "%u.%uG", span / 1000, (span % 1000) / 100);
     else snprintf(b, n, "%uM", span);
     return b;
 }
@@ -627,11 +629,11 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
 
 /* ---- Sweep spans (span > sample rate): stitch several captures ----------
  * Each display frame is a short step-tune pass: n = span/SWEEP_STEP captures
- * of the underlying rate, step centers SWEEP_STEP apart (16 MHz overlap
- * between 80 MHz captures), max-hold stitched into col_db by frequency.
- * Runs at fixed gain: per-step AGC would normalise the levels apart and show
- * seams in the stitched picture. */
-#define SWEEP_STEP       64 /* MHz between step centers */
+ * of 40 MHz, step centers SWEEP_STEP apart and tiled with NO overlap (the
+ * 40 MHz rate is flat edge-to-edge; the 80 MHz rate's band edges roll off and
+ * would seam the stitch). Max-hold into col_db by frequency. Runs at fixed
+ * gain: per-step AGC would normalise the levels apart and show seams. */
+#define SWEEP_STEP       40 /* MHz between step centers (= capture width) */
 #define SWEEP_SETTLE_MS  10 /* LO/gain settle per step (the UI's 150 ms is too slow) */
 
 static void stitch_capture(int cc, int center, unsigned span) {
