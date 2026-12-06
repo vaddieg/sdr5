@@ -61,6 +61,10 @@ static const char *TAG = "sdr5";
 #define FLOOR_BELOW   10.0f /* noise floor sits this far above the bottom */
 #define ABS_BOTTOM_DB -65.0f /* fixed-gain: absolute window bottom (top = 0 dBFS) */
 #define SAMPLES       SDR_MAX_SAMPLES
+/* Sweep-span tuning knobs (used by spectrum_from_samples and sweep_pass). */
+#define SWEEP_STEP       40 /* MHz between step centers (= capture width) */
+#define SWEEP_SETTLE_MS   5 /* LO/gain settle per step (the UI's 150 ms is too slow) */
+#define SWEEP_SEGS       2  /* averaged FFT segments per capture: speed over noise */
 #define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 #define TUNE_EVERY_MS  400  /* ...or this often while turning */
 #define HOLD_LONG_MS   500  /* press this long = "long press" */
@@ -584,6 +588,8 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     /* Waterfall speed modes: FINE 16 segments; FAST/TURBO 8 (half the capture).
      * TURBO differs from FAST only in row averaging (1 frame instead of 2). */
     unsigned segs = (n / NFFT) >> (app->wf_mode == 0 ? 0 : 1);
+    /* Sweep: trade noise for speed — fewer averaged segments per capture. */
+    if (rate_is_sweep() && (int)segs > SWEEP_SEGS) segs = SWEEP_SEGS;
     for (unsigned g = 0; g < segs; g++) {
         const uint32_t *p = s + g * NFFT;
         for (int k = 0; k < NFFT; k++) {
@@ -633,9 +639,6 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
  * 40 MHz rate is flat edge-to-edge; the 80 MHz rate's band edges roll off and
  * would seam the stitch). Max-hold into col_db by frequency. Runs at fixed
  * gain: per-step AGC would normalise the levels apart and show seams. */
-#define SWEEP_STEP       40 /* MHz between step centers (= capture width) */
-#define SWEEP_SETTLE_MS  10 /* LO/gain settle per step (the UI's 150 ms is too slow) */
-
 static void stitch_capture(int cc, int center, unsigned span) {
     unsigned sr = rates[app->rate_idx].sr;
     float d0 = (float)center - span / 2.0f; /* display left edge, MHz */
