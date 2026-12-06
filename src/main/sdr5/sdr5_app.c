@@ -275,6 +275,7 @@ typedef struct {
     float fps;
     uint32_t capture_us;
     unsigned capture_errors;
+    uint32_t t_capture_us, t_dsp_us, t_draw_us; /* frame-phase timings (profiling) */
     /* battery: sampled ~once a minute (sense path only enabled while reading) */
     int batt_mv;          /* last cell voltage in mV (0 = unknown) */
     int batt_pct;         /* 0..100, or -1 unknown */
@@ -1733,15 +1734,20 @@ void sdr5_app_run(void) {
 
         retune_if_due(e.net != 0);
         bool wf_new = false;
+        int64_t tp0 = esp_timer_get_time(), tp1 = tp0, tp2 = tp0;
         if (!app->paused) {
             const uint32_t *s = NULL;
             uint32_t us = 0;
             sdr_status_t st = sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us);
+            tp1 = esp_timer_get_time();
             if (st == SDR_OK) {
                 app->capture_us = us;
                 spectrum_from_samples(s, SAMPLES);
                 update_scale();
                 wf_new = update_traces();
+                tp2 = esp_timer_get_time();
+                app->t_capture_us = (uint32_t)(tp1 - tp0);
+                app->t_dsp_us = (uint32_t)(tp2 - tp1);
             } else {
                 app->capture_errors++;
                 ESP_LOGW(TAG, "capture failed: %d", (int)st);
@@ -1755,6 +1761,7 @@ void sdr5_app_run(void) {
         }
         draw_frame(wf_new);
         int64_t t = esp_timer_get_time();
+        app->t_draw_us = (uint32_t)(t - tp2);
         float inst = 1e6f / (float)(t - last);
         app->fps = app->fps ? app->fps + 0.1f * (inst - app->fps) : inst;
         last = t;
@@ -1763,9 +1770,11 @@ void sdr5_app_run(void) {
             last_stats = t;
             float top = -1000.0f;
             for (int x = 0; x < W; x++) top = app->col_db[x] > top ? app->col_db[x] : top;
-            ESP_LOGI(TAG, "%u MHz span %u, gain %s %.0f, %.1f fps, capture %u us, floor %.1f dB, peak %.1f dB, errors %u",
+            ESP_LOGI(TAG, "%u MHz span %u, gain %s %.0f, %.1f fps, capture %u us, floor %.1f dB, peak %.1f dB, errors %u"
+                     " | phase: cap %u us, dsp %u us, draw %u us",
                      app->tuned_mhz, rates[app->rate_idx].span, app->agc ? "agc" : "fixed", app->snap_gain, app->fps,
-                     (unsigned)app->capture_us, app->floor_db, top, (unsigned)app->capture_errors);
+                     (unsigned)app->capture_us, app->floor_db, top, (unsigned)app->capture_errors,
+                     (unsigned)app->t_capture_us, (unsigned)app->t_dsp_us, (unsigned)app->t_draw_us);
         }
         vTaskDelay(1);
     }
