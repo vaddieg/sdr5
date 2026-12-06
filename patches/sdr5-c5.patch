@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..c96e7f7
+index 0000000..43a948e
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1919 @@
+@@ -0,0 +1,1920 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1232,8 +1232,9 @@ index 0000000..c96e7f7
 +        text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 +
 +    char spb[8];
-+    snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
-+    text_add(104, 2, 1, c_text, b);
++    snprintf(b, sizeof(b), "%s %s", rate_is_sweep() ? "SWEEP" : "SPAN",
++             span_str(span_mhz(), spb, sizeof(spb)));
++    text_add(94, 2, 1, c_text, b);
 +
 +    if (app->agc)
 +        snprintf(b, sizeof(b), "GAIN AGC");
@@ -1251,7 +1252,7 @@ index 0000000..c96e7f7
 +    if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
 +    else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
 +    else snprintf(b, sizeof(b), "BW %dM", bw);
-+    text_add(104, 11, 1, c_text, b);
++    text_add(94, 11, 1, c_text, b);
 +
 +    int lpf = lpf_values[app->lpf_idx];
 +    if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");

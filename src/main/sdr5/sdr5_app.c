@@ -956,8 +956,9 @@ static void build_text(void) {
         text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 
     char spb[8];
-    snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
-    text_add(104, 2, 1, c_text, b);
+    snprintf(b, sizeof(b), "%s %s", rate_is_sweep() ? "SWEEP" : "SPAN",
+             span_str(span_mhz(), spb, sizeof(spb)));
+    text_add(94, 2, 1, c_text, b);
 
     if (app->agc)
         snprintf(b, sizeof(b), "GAIN AGC");
@@ -975,7 +976,7 @@ static void build_text(void) {
     if (bw < 0) snprintf(b, sizeof(b), "BW AUTO");
     else if (bw == 0) snprintf(b, sizeof(b), "BW WIDE");
     else snprintf(b, sizeof(b), "BW %dM", bw);
-    text_add(104, 11, 1, c_text, b);
+    text_add(94, 11, 1, c_text, b);
 
     int lpf = lpf_values[app->lpf_idx];
     if (lpf < 0) snprintf(b, sizeof(b), "LPF AUTO");
