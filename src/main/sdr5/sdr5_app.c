@@ -588,8 +588,12 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     /* Waterfall speed modes: FINE 16 segments; FAST/TURBO 8 (half the capture).
      * TURBO differs from FAST only in row averaging (1 frame instead of 2). */
     unsigned segs = (n / NFFT) >> (app->wf_mode == 0 ? 0 : 1);
-    /* Sweep: trade noise for speed — fewer averaged segments per capture. */
-    if (rate_is_sweep() && (int)segs > SWEEP_SEGS) segs = SWEEP_SEGS;
+    /* Sweep: a fixed small number of averaged segments (the capture is sized
+     * to match), trading noise for speed. */
+    if (rate_is_sweep()) {
+        unsigned avail = n / NFFT; /* segments this capture can supply */
+        segs = SWEEP_SEGS < avail ? SWEEP_SEGS : avail;
+    }
     for (unsigned g = 0; g < segs; g++) {
         const uint32_t *p = s + g * NFFT;
         for (int k = 0; k < NFFT; k++) {
@@ -667,8 +671,12 @@ static void sweep_pass(void) {
         vTaskDelay(pdMS_TO_TICKS(SWEEP_SETTLE_MS));
         const uint32_t *s = NULL;
         uint32_t us = 0;
-        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
-            spectrum_from_samples(s, SAMPLES); /* -> cap_db */
+        /* Capture only what the FFT will use (SWEEP_SEGS segments), not the
+         * full SAMPLES: shrinks the radio capture and the DC/gain sum loop. */
+        unsigned ncap = SWEEP_SEGS * NFFT;
+        if (sdr_capture(ncap, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+            app->capture_us = us;
+            spectrum_from_samples(s, ncap); /* -> cap_db */
             stitch_capture(c, (int)app->tuned_mhz, span);
         }
     }
