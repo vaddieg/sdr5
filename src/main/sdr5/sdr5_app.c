@@ -1854,7 +1854,10 @@ void sdr5_app_run(void) {
         if (!rate_is_sweep()) retune_if_due(e.net != 0);
         bool wf_new = false;
         int64_t tp0 = esp_timer_get_time(), tp1 = tp0, tp2 = tp0;
-        if (!app->paused) {
+        /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
+         * and would make menu navigation clanky. The last frame stays up (the
+         * else branch keeps fill_h/peak_px consistent with it). */
+        if (!app->paused && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
                 if (app->target_mhz != app->tuned_mhz) {
