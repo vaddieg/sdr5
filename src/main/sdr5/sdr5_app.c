@@ -632,7 +632,7 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
  * Runs at fixed gain: per-step AGC would normalise the levels apart and show
  * seams in the stitched picture. */
 #define SWEEP_STEP       64 /* MHz between step centers */
-#define SWEEP_SETTLE_MS  15 /* LO/gain settle per step (the UI's 150 ms is too slow) */
+#define SWEEP_SETTLE_MS  10 /* LO/gain settle per step (the UI's 150 ms is too slow) */
 
 static void stitch_capture(int cc, int center, unsigned span) {
     unsigned sr = rates[app->rate_idx].sr;
