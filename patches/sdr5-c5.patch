@@ -270,10 +270,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..ecb49bc
+index 0000000..2600880
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1941 @@
+@@ -0,0 +1,1964 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -320,6 +320,7 @@ index 0000000..ecb49bc
 +static const char *TAG = "sdr5";
 +
 +#define NFFT 1024
++#define NFFT_SWEEP 512 /* smaller FFT for sweep spans: faster, coarser bins */
 +#define W    LCD_WIDTH
 +#define H    LCD_HEIGHT
 +
@@ -339,7 +340,7 @@ index 0000000..ecb49bc
 +#define SAMPLES       SDR_MAX_SAMPLES
 +/* Sweep-span tuning knobs (used by spectrum_from_samples and sweep_pass). */
 +#define SWEEP_STEP       40 /* MHz between step centers (= capture width) */
-+#define SWEEP_SETTLE_MS   5 /* LO/gain settle per step (the UI's 150 ms is too slow) */
++#define SWEEP_SETTLE_MS   2 /* LO/gain settle per step (the UI's 150 ms is too slow) */
 +#define SWEEP_SEGS       2  /* averaged FFT segments per capture: speed over noise */
 +#define TUNE_SETTLE_MS 150  /* retune after the frequency stops changing */
 +#define TUNE_EVERY_MS  400  /* ...or this often while turning */
@@ -579,6 +580,7 @@ index 0000000..ecb49bc
 +static app_t *app;
 +static int32_t *iq16;    /* FFT work buffer, 2*NFFT int32 */
 +static int16_t *win16;   /* Q15 Hann window */
++static int16_t *win16_s; /* NFFT_SWEEP Hann window (sweep) */
 +static int64_t *power64; /* Welch power accumulator */
 +
 +static int64_t now_ms(void) {
@@ -715,6 +717,11 @@ index 0000000..ecb49bc
 +    return rates[app->rate_idx].span > rates[app->rate_idx].sr;
 +}
 +
++/* FFT size for the current rate: sweep spans use the smaller/faster FFT. */
++static int cur_nfft(void) {
++    return rate_is_sweep() ? NFFT_SWEEP : (int)NFFT;
++}
++
 +/* "240M" / "1G" / "1.9G" */
 +static const char *span_str(unsigned span, char *b, size_t n) {
 +    if (span >= 1000 && span % 1000 == 0) snprintf(b, n, "%uG", span / 1000);
@@ -781,7 +788,8 @@ index 0000000..ecb49bc
 + * accumulated in int64. Only the final per-column dB conversion touches float.
 + */
 +
-+static int32_t *tw_re, *tw_im; /* Q15 twiddle table, N/2+1 entries */
++static int32_t *tw_re, *tw_im;   /* Q15 twiddle table, N/2+1 entries */
++static int32_t *tw_re_s, *tw_im_s; /* NFFT_SWEEP twiddle table */
 +
 +static bool dsp_init(void) {
 +    iq16 = heap_caps_aligned_alloc(16, NFFT * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL);
@@ -789,7 +797,11 @@ index 0000000..ecb49bc
 +    power64 = heap_caps_malloc(NFFT * sizeof(int64_t), MALLOC_CAP_INTERNAL);
 +    tw_re = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
 +    tw_im = heap_caps_malloc((NFFT / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
-+    if (!iq16 || !win16 || !power64 || !tw_re || !tw_im) return false;
++    win16_s = heap_caps_malloc(NFFT_SWEEP * sizeof(int16_t), MALLOC_CAP_INTERNAL);
++    tw_re_s = heap_caps_malloc((NFFT_SWEEP / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    tw_im_s = heap_caps_malloc((NFFT_SWEEP / 2 + 1) * sizeof(int32_t), MALLOC_CAP_INTERNAL);
++    if (!iq16 || !win16 || !power64 || !tw_re || !tw_im || !win16_s || !tw_re_s || !tw_im_s)
++        return false;
 +    for (int i = 0; i <= NFFT / 2; i++) {
 +        double a = -2.0 * M_PI * i / NFFT;
 +        tw_re[i] = (int32_t)llrint(cos(a) * 32767.0);
@@ -797,13 +809,20 @@ index 0000000..ecb49bc
 +    }
 +    for (int i = 0; i < NFFT; i++)
 +        win16[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT)) * 32767.0);
++    for (int i = 0; i <= NFFT_SWEEP / 2; i++) {
++        double a = -2.0 * M_PI * i / NFFT_SWEEP;
++        tw_re_s[i] = (int32_t)llrint(cos(a) * 32767.0);
++        tw_im_s[i] = (int32_t)llrint(sin(a) * 32767.0);
++    }
++    for (int i = 0; i < NFFT_SWEEP; i++)
++        win16_s[i] = (int16_t)llrint((0.5 - 0.5 * cos(2.0 * M_PI * i / NFFT_SWEEP)) * 32767.0);
 +    return true;
 +}
 +
 +/* Iterative radix-2 complex FFT, in-place. d = 2*N int32 (re,im interleaved).
 + * Q15 twiddles looked up directly (tw[j*step]); result is the raw DFT (no 1/N).
 + * int64 used only for the twiddle products to avoid overflow. */
-+static void fft32(int32_t *d, int N) {
++static void fft32(int32_t *d, int N, const int32_t *re, const int32_t *im) {
 +    /* bit-reversal permutation */
 +    int bits = 0;
 +    for (int t = N; t > 1; t >>= 1) bits++;
@@ -825,7 +844,7 @@ index 0000000..ecb49bc
 +                int a = i + j, b = a + half;
 +                int32_t ar = d[2 * a], ai = d[2 * a + 1];
 +                int32_t br = d[2 * b], bi = d[2 * b + 1];
-+                int32_t wre = tw_re[j * step], wim = tw_im[j * step];
++                int32_t wre = re[j * step], wim = im[j * step];
 +                /* Q15 twiddle; int64 product so full-scale 10-bit input can't
 +                 * overflow (max bin ~ N*512, product ~ 32767*that). */
 +                int32_t tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
@@ -850,6 +869,10 @@ index 0000000..ecb49bc
 +
 +/* Welch-average the snapshot into power[] (natural FFT order, DC at 0). */
 +static void spectrum_from_samples(const uint32_t *s, unsigned n) {
++    int nfft = cur_nfft();
++    const int16_t *win = (nfft == NFFT) ? win16 : win16_s;
++    const int32_t *tre = (nfft == NFFT) ? tw_re : tw_re_s;
++    const int32_t *tim = (nfft == NFFT) ? tw_im : tw_im_s;
 +    int64_t si = 0, sq = 0;
 +    unsigned gsum = 0;
 +    for (unsigned j = 0; j < n; j++) {
@@ -860,26 +883,26 @@ index 0000000..ecb49bc
 +    app->snap_gain = gsum / (float)n;
 +    int32_t mi = (int32_t)(si / n);
 +    int32_t mq = (int32_t)(sq / n);
-+    memset(power64, 0, NFFT * sizeof(int64_t));
++    memset(power64, 0, nfft * sizeof(int64_t));
 +    /* Waterfall speed modes: FINE 16 segments; FAST/TURBO 8 (half the capture).
 +     * TURBO differs from FAST only in row averaging (1 frame instead of 2). */
-+    unsigned segs = (n / NFFT) >> (app->wf_mode == 0 ? 0 : 1);
++    unsigned segs = (n / nfft) >> (app->wf_mode == 0 ? 0 : 1);
 +    /* Sweep: a fixed small number of averaged segments (the capture is sized
 +     * to match), trading noise for speed. */
 +    if (rate_is_sweep()) {
-+        unsigned avail = n / NFFT; /* segments this capture can supply */
++        unsigned avail = n / nfft; /* segments this capture can supply */
 +        segs = SWEEP_SEGS < avail ? SWEEP_SEGS : avail;
 +    }
 +    for (unsigned g = 0; g < segs; g++) {
-+        const uint32_t *p = s + g * NFFT;
-+        for (int k = 0; k < NFFT; k++) {
-+            int32_t re = (sext10(p[k]) - mi) * win16[k];
-+            int32_t im = (mq - (int32_t)sext10(p[k] >> 10)) * win16[k];
++        const uint32_t *p = s + g * nfft;
++        for (int k = 0; k < nfft; k++) {
++            int32_t re = (sext10(p[k]) - mi) * win[k];
++            int32_t im = (mq - (int32_t)sext10(p[k] >> 10)) * win[k];
 +            iq16[2 * k] = re >> 15;
 +            iq16[2 * k + 1] = im >> 15;
 +        }
-+        fft32(iq16, NFFT);
-+        for (int k = 0; k < NFFT; k++) {
++        fft32(iq16, nfft, tre, tim);
++        for (int k = 0; k < nfft; k++) {
 +            int64_t r = iq16[2 * k], ii = iq16[2 * k + 1];
 +            power64[k] += r * r + ii * ii;
 +        }
@@ -887,26 +910,26 @@ index 0000000..ecb49bc
 +    /* The residual DC/LO-leakage spike would dominate the scale: notch it (off
 +     * lets you see the raw DC spike at the centre). */
 +    if (app->dc_notch) {
-+        int64_t edge = (power64[3] + power64[NFFT - 3]) / 2;
-+        power64[0] = power64[1] = power64[2] = power64[NFFT - 1] = power64[NFFT - 2] = edge;
++        int64_t edge = (power64[3] + power64[nfft - 3]) / 2;
++        power64[0] = power64[1] = power64[2] = power64[nfft - 1] = power64[nfft - 2] = edge;
 +    }
 +
 +    /* dBFS: raw DFT, 10-bit full scale is 512, Hann coherent gain is N/2, so a
 +     * full-scale tone at a bin has power 512^2 * (N/2)^2 per segment. */
-+    double norm = (double)segs * 512.0 * 512.0 * (NFFT / 2.0) * (NFFT / 2.0);
++    double norm = (double)segs * 512.0 * 512.0 * (nfft / 2.0) * (nfft / 2.0);
 +    /* The FFT spans the sample rate (rates[].sr); show the central `span` MHz
 +     * of it. When span == sr this is the whole FFT, as before. */
 +    unsigned sr = rates[app->rate_idx].sr;
 +    unsigned span = rates[app->rate_idx].span;
 +    if (span > sr) span = sr;
-+    unsigned vis = (unsigned)((long)NFFT * span / sr); /* visible FFT bins */
-+    int base = NFFT / 2 - vis / 2;
++    unsigned vis = (unsigned)((long)nfft * span / sr); /* visible FFT bins */
++    int base = nfft / 2 - vis / 2;
 +    for (int c = 0; c < W; c++) {
 +        int b0 = base + c * vis / W, b1 = base + (c + 1) * vis / W;
 +        if (b1 <= b0) b1 = b0 + 1; /* at least one bin even when vis < W */
 +        int64_t m = 0;
 +        for (int b = b0; b < b1; b++) {
-+            int64_t v = power64[(b + NFFT / 2) % NFFT]; /* fftshift */
++            int64_t v = power64[(b + nfft / 2) % nfft]; /* fftshift */
 +            if (v > m) m = v;
 +        }
 +        app->cap_db[c] = 10.0f * log10f((float)((double)m / norm + 1e-9));
@@ -951,7 +974,7 @@ index 0000000..ecb49bc
 +        uint32_t us = 0;
 +        /* Capture only what the FFT will use (SWEEP_SEGS segments), not the
 +         * full SAMPLES: shrinks the radio capture and the DC/gain sum loop. */
-+        unsigned ncap = SWEEP_SEGS * NFFT;
++        unsigned ncap = SWEEP_SEGS * cur_nfft();
 +        int64_t tc0 = esp_timer_get_time();
 +        if (sdr_capture(ncap, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
 +            cap_sum += (uint32_t)(esp_timer_get_time() - tc0);
