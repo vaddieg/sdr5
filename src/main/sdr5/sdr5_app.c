@@ -200,7 +200,7 @@ typedef enum {
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
-    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (4 seg/1-frame rows) */
+    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -239,7 +239,7 @@ typedef struct {
     bool guard_detected;         /* latched: a signal was found */
     int detect;                  /* effective detection pattern (DET_*) */
     bool sound_on;               /* buzzer enabled (menu SOUND on/off) */
-    int wf_mode;                 /* 0=FINE (16 seg, avg 3) 1=FAST (8, avg 2) 2=TURBO (4, avg 1) */
+    int wf_mode;                 /* 0=FINE (16 seg, avg 3) 1=FAST (8, avg 2) 2=TURBO (8, avg 1) */
     bool guard_ring[DET_MAX_WIN]; /* ring of recent signal-frame results */
     int guard_ring_pos;          /* next write index in guard_ring */
     int guard_ring_n;            /* how many results are in the ring */
@@ -560,9 +560,9 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     int32_t mi = (int32_t)(si / n);
     int32_t mq = (int32_t)(sq / n);
     memset(power64, 0, NFFT * sizeof(int64_t));
-    /* Waterfall speed modes: fewer FFT segments = faster frames, noisier rows.
-     * FINE 16 segments, FAST 8, TURBO 4 (quarter of the capture). */
-    unsigned segs = (n / NFFT) >> app->wf_mode;
+    /* Waterfall speed modes: FINE 16 segments; FAST/TURBO 8 (half the capture).
+     * TURBO differs from FAST only in row averaging (1 frame instead of 2). */
+    unsigned segs = (n / NFFT) >> (app->wf_mode == 0 ? 0 : 1);
     for (unsigned g = 0; g < segs; g++) {
         const uint32_t *p = s + g * NFFT;
         for (int k = 0; k < NFFT; k++) {
