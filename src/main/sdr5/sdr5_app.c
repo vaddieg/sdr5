@@ -44,7 +44,7 @@
 static const char *TAG = "sdr5";
 
 #define NFFT     1024 /* default FFT size */
-#define NFFT_BIG 4096 /* 1 MHz span: 4x finer bins (2.4 kHz), no column duplication */
+#define NFFT_BIG 2048 /* 1 MHz span: 2x finer bins (4.9 kHz) */
 #define W    LCD_WIDTH
 #define H    LCD_HEIGHT
 
@@ -574,10 +574,9 @@ static void spectrum_from_samples(const uint32_t *s, unsigned n) {
     app->snap_gain = gsum / (float)n;
     int32_t mi = (int32_t)(si / n);
     int32_t mq = (int32_t)(sq / n);
-    /* 1 MHz span: the 4x-larger FFT gives 2.4 kHz bins and 409 visible bins —
-     * finer than the 320 display columns, so no blocky column duplication.
-     * Windows overlap by 50% to keep the segment count up (16380 samples only
-     * fit 3 non-overlapping 4096-windows). */
+    /* 1 MHz span: the 2x-larger FFT gives 4.9 kHz bins (204 visible). Windows
+     * overlap by 50% to keep the segment count up (16380 samples only fit 7
+     * non-overlapping 2048-windows; overlap gives 15, ~= the 16-segment calm). */
     unsigned nfft = (rates[app->rate_idx].span <= 1) ? NFFT_BIG : NFFT;
     const int32_t *tre = (nfft == NFFT_BIG) ? tw_re_b : tw_re;
     const int32_t *tim = (nfft == NFFT_BIG) ? tw_im_b : tw_im;
