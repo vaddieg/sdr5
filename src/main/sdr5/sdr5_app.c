@@ -663,6 +663,8 @@ static void sweep_pass(void) {
     unsigned n = span / SWEEP_STEP;
     int lo = (int)app->tuned_mhz - (int)span / 2;
     for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
+    uint32_t cap_sum = 0;
+    int64_t t0 = esp_timer_get_time();
     for (unsigned k = 0; k < n; k++) {
         int c = lo + half + (int)k * SWEEP_STEP;
         if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
@@ -674,12 +676,17 @@ static void sweep_pass(void) {
         /* Capture only what the FFT will use (SWEEP_SEGS segments), not the
          * full SAMPLES: shrinks the radio capture and the DC/gain sum loop. */
         unsigned ncap = SWEEP_SEGS * NFFT;
+        int64_t tc0 = esp_timer_get_time();
         if (sdr_capture(ncap, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+            cap_sum += (uint32_t)(esp_timer_get_time() - tc0);
             app->capture_us = us;
             spectrum_from_samples(s, ncap); /* -> cap_db */
             stitch_capture(c, (int)app->tuned_mhz, span);
         }
     }
+    /* Profiling: cap = sdr_capture total; dsp = the rest (tune+settle+FFT+stitch). */
+    app->t_capture_us = cap_sum;
+    app->t_dsp_us = (uint32_t)((esp_timer_get_time() - t0) - cap_sum);
 }
 
 /* One display frame at the current rate: narrow spans capture once; sweep
@@ -1885,6 +1892,7 @@ void sdr5_app_run(void) {
                 capture_frame();
                 update_scale();
                 wf_new = update_traces();
+                tp2 = esp_timer_get_time(); /* so t_draw_us measures draw only */
             } else {
                 const uint32_t *s = NULL;
                 uint32_t us = 0;
