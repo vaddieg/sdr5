@@ -15,7 +15,7 @@
  *
  * Commands:
  *   SET_FREQ   0x01  arg = u32 LE centre MHz
- *   SET_SPAN   0x02  arg = u8 span index (0..5; see rates[])
+ *   SET_SPAN   0x02  arg = u8 span index (0..8; see rates[], ascending)
  *   SET_GAIN   0x03  arg = u8 0..80 fixed, 255 = AGC
  *   SET_RUN    0x04  arg = u8 0/1
  *   SET_USB    0x07  arg = u8 0/1  enter/exit USB mode (stop DSP, listen)

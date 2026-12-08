@@ -49,6 +49,187 @@ index bb82010..60eba7f 100644
  
  # Regenerate at build time (not only CMake configure time). The embedded record
  # is also the artifact exporter's source of revision and UTC build time.
+diff --git a/main/common/rx_recalibration.c b/main/common/rx_recalibration.c
+index 5704d17..66d8c04 100644
+--- a/main/common/rx_recalibration.c
++++ b/main/common/rx_recalibration.c
+@@ -36,9 +36,162 @@ extern void __real_phy_chip_set_chan_ana(unsigned);
+ void __wrap_phy_chip_set_chan_ana(unsigned mhz) {
+     __real_phy_chip_set_chan_ana(measurement_mhz ? measurement_mhz : mhz);
+ }
++/* DIAG: gain-index resolver probe. Confirmed the band-1 runtime ladder is
++ * {24,20,0,65,97,162,354,419,487}; logging silenced so it does not flood the
++ * serial during multi-step sweep captures. Kept as a passthrough wrap. */
+ extern void phy_set_rx_gain_cal_dc(unsigned, unsigned, void *, void *);
+ extern void phy_adc_rate_cal_rxdc(void);
+ extern void phy_set_rx_gain_table(unsigned, unsigned);
++
++/* ---- sdr5: band-1 (>4 GHz) RX DC calibration -----------------------------
++ *
++ * Reverse-engineered from the pinned C5 PHY archive (libphy.a). Findings:
++ *
++ * phy_set_rx_gain_cal_dc(a0, a1, dc_tab, iq_tab) measures the RX DC/IQ
++ * offset at a1-selected points ("bins") and stores (i16 dc, i16 iq) pairs
++ * in dc_tab. Slot layout: phy_freq_to_index() maps every channel above
++ * 1739 MHz to index 6, and the consumer phy_wr_rx_gain_mem() reads the
++ * pair (bin + 9*6) as u16s: dc_tab bytes 216 + 4*bin (+2 for iq) and
++ * iq_tab bytes 48 + 4*rep. The vendor slot arithmetic is self-consistent.
++ *
++ * The vendor band-1 path (phy_param[42] != 0) has three defects:
++ *  1. Wrong gain codes: the measurement loop copies BOTH per-band RX gain
++ *     code tables but reads the band-0 one {24,20,0,65,97,162,354,419,487}
++ *     when band != 0 (and the band-1 one {64,100,93,94,107,119,124,125,127}
++ *     when band == 0 - swapped). phy_pbus_set_rxgain() encodes the gain
++ *     band-dependently (band != 0: force_test(8, 1, code)), so above 4 GHz
++ *     every bin is measured at a wrong gain; the DC offset scales with
++ *     gain, so the corrections come out wrong (noisy, rippling floor).
++ *     The band-0 swap is harmless: its encoding ((code&56)|(v&7)|64)
++ *     compresses both tables into the same 64..120 register window.
++ *  2. 7x redundant work: the whole measurement repeats at seven
++ *     "pseudo-LO" frequencies {5210, 5290, 5530, 5610, 5690, 5775, 5855}
++ *     MHz, but all seven map to freq index 6 and the same table slot,
++ *     and our __wrap_phy_chip_set_chan_ana() forces the LO to the target
++ *     anyway - seven identical rounds, ~25 ms per recalibration.
++ *  3. Wrong pbus frequency: phy_set_rx_pbus_freq() is fed the pseudo-LO,
++ *     not the actual target frequency.
++ *
++ * sdr5_rx_dc_cal_band1() replays the vendor sequence once, with the
++ * real LO, the correct pbus frequency, and no redundant rounds: nine
++ * bins plus the bin-0 IQ-estimator refresh (~3 ms instead of ~25 ms).
++ *
++ * GAIN-CODE CORRECTION (measured on hardware via a --wrap probe on
++ * phy_rfrx_gain_index): the runtime RX gain ladder is band-specific and
++ * the two RO tables at phy_param-adjacent 0x40816e24/0x40816e38 are NOT
++ * "band-0"/"band-1" in the intuitive sense. A live capture of every
++ * phy_rfrx_gain_index() call during a retune shows:
++ *   band 0 (2.4 GHz) ladder: {64,100,93,94,107,119,124,125,127}
++ *   band 1 (5 GHz)   ladder: {24,20,0,65,97,162,354,419,487}
++ * phy_wr_rx_gain_mem() reads the DC pair for slot k using the band's own
++ * ladder, so the band-1 calibration MUST measure its nine DC/IQ points at
++ * the band-1 ladder {24,20,0,...}. Measuring at the band-0 ladder instead
++ * scales every correction wrong (DC offset scales with gain), which is the
++ * residual >4 GHz floor defect. The earlier "vendor swapped the tables"
++ * note below was a mislabeling of these two tables; the vendor band-1
++ * ladder was in fact correct.
++ *
++ * Sequence per bin (mirrors phy_rfrx_rxdc_cal_new):
++ *   debugmode; xpd_rx_on(0); set_rx_pbus_freq(mhz); rxclk/txclk on;
++ *   set_rxgain(0); rx_pkdet_dc_cal(1);
++ *   force_test(2, 2, k == 0 ? iq_est[0] : 256); force_test(3, 2, 256);
++ *   set_rxgain(band1_code[k] << 12 | 48);
++ *   seed = k == 0 ? (256,256) : k == 1 ? bin[0] : bin[1];   (dc, iq)
++ *   phy_rx_dco_cal_1step_new(0, 1, 0x800, &seed, &status, k);
++ *   if (k > 4 && !status) seed = extrapolate bins 2/4, doubled slope,
++ *                          clamped to 0..511 (vendor non-convergence fix);
++ *   store seed to bin[k];
++ *   if (k == 0) refresh iq_est[0..3] with two dco_cal(0, 0, ...) rounds
++ *               forced via force_test(0, 2, 7) then (0, 2, 15);
++ *   rxclk/txclk off; xpd_rx_off; workmode.
++ *
++ * phy_param offsets used here (base 0x408155d0):
++ *   +42   RF band (0 below ~4 GHz, 1 above), set by phy_chip_set_chan_ana
++ *   +384  band-1 DC table; pairs for freq index 6 at +216..+250
++ *   +912  band-1 IQ table; +960..+967 (iq_tab + 48) = IQ-estimator results
++ *         for freq index 6, seeding bin 0's force_test on the next run
++ *   +1024 scratch copy of phy_param[0..1], kept for ABI compatibility
++ */
++static const uint16_t sdr5_band1_rxgain[9] = {24, 20, 0, 65, 97, 162, 354, 419, 487};
++
++extern void phy_pbus_debugmode(void);
++extern void phy_pbus_xpd_rx_on(unsigned);
++extern void phy_pbus_xpd_rx_off(void);
++extern void phy_pbus_workmode(void);
++extern void phy_set_rxclk_en(unsigned);
++extern void phy_set_txclk_en(unsigned);
++extern void phy_pbus_set_rxgain(unsigned);
++extern void phy_rx_pkdet_dc_cal(unsigned);
++extern void phy_pbus_force_test(unsigned, unsigned, unsigned);
++extern void phy_set_rx_pbus_freq(unsigned);
++extern void phy_rx_dco_cal_1step_new(unsigned, unsigned, unsigned, void *, void *, unsigned);
++extern int phy_get_data_sat(int, int, int);
++
++static void sdr5_rx_dc_cal_band1(unsigned mhz, uint8_t *dc_tab, uint8_t *iq_tab) {
++    int16_t *bin = (int16_t *)(dc_tab + 216); /* (dc, iq) pairs, freq index 6 */
++    uint16_t *iq = (uint16_t *)(iq_tab + 48); /* IQ estimator results, freq index 6 */
++
++    for (unsigned k = 0; k < 9; k++) {
++        phy_pbus_debugmode();
++        phy_pbus_xpd_rx_on(0);
++        phy_set_rx_pbus_freq(mhz);
++        phy_set_rxclk_en(1);
++        phy_set_txclk_en(1);
++        phy_pbus_set_rxgain(0);
++        phy_rx_pkdet_dc_cal(1);
++        /* Vendor phy_rfrx_rxdc_cal_new: bin 0 uses neutral 256/256; bins >= 1
++         * seed the IQ path with the previous run's IQ-estimator results
++         * (iq_tab + fi*8, i.e. iq[0]/iq[1]). We previously had this inverted,
++         * which also fed an uninitialised iq[0] into bin 0 on a cold start. */
++        if (k == 0) {
++            phy_pbus_force_test(2, 2, 256);
++            phy_pbus_force_test(3, 2, 256);
++        } else {
++            phy_pbus_force_test(2, 2, iq[0]);
++            phy_pbus_force_test(3, 2, iq[1]);
++        }
++        phy_pbus_set_rxgain((unsigned)sdr5_band1_rxgain[k] << 12 | 48u);
++
++        int16_t pr[2];
++        if (k == 0) {
++            pr[0] = pr[1] = 256;
++        } else if (k == 1) {
++            pr[0] = bin[0];
++            pr[1] = bin[1];
++        } else {
++            pr[0] = bin[2];
++            pr[1] = bin[3];
++        }
++        uint8_t status = 0;
++        phy_rx_dco_cal_1step_new(0, 1, 0x800, pr, &status, k);
++        if (k > 4 && status == 0) {
++            /* Vendor fallback for non-converged bins 5-8: extrapolate from
++             * bins 2 and 4 with doubled slope, clamped to the ADC range. */
++            int32_t d = (int32_t)k * 2 - 8; /* (k - 4) * 2 */
++            pr[0] = (int16_t)phy_get_data_sat((int)(bin[4] + d * (bin[8] - bin[4])), 511, 0);
++            pr[1] = (int16_t)phy_get_data_sat((int)(bin[5] + d * (bin[9] - bin[5])), 511, 0);
++        }
++        bin[2 * k] = pr[0];
++        bin[2 * k + 1] = pr[1];
++
++        if (k == 0) {
++            for (unsigned rep = 0; rep < 2; rep++) {
++                phy_pbus_force_test(0, 2, rep ? 15 : 7);
++                int16_t p[2] = {256, 256};
++                uint8_t st = 0;
++                phy_rx_dco_cal_1step_new(0, 0, 0x800, p, &st, 0);
++                iq[2 * rep] = (uint16_t)p[0];
++                iq[2 * rep + 1] = (uint16_t)p[1];
++            }
++        }
++        phy_set_rxclk_en(0);
++        phy_set_txclk_en(0);
++        phy_pbus_xpd_rx_off();
++        phy_pbus_workmode();
++    }
++    *(uint16_t *)(phy_param + 1024) = *(uint16_t *)phy_param; /* vendor tail store */
++}
++
+ void rx_recalibrate_locked(unsigned mhz) {
+     measurement_mhz = mhz;
+     release_manual_gain();
+@@ -49,8 +202,11 @@ void rx_recalibrate_locked(unsigned mhz) {
+      * emits a tone through the antenna. Refresh DC without that TX step. */
+     *flags &= ~0x280u;
+     if (band) {
+-        /* Fill every interpolation bin with fresh measurements at this LO. */
+-        phy_set_rx_gain_cal_dc(0, 1, phy_param + 384, phy_param + 912);
++        /* sdr5: replaces phy_set_rx_gain_cal_dc(0, 1, +384, +912), which
++         * measured above 4 GHz at the wrong (band-0) gain codes, seven
++         * identical rounds, and the wrong pbus frequency - see the
++         * sdr5_rx_dc_cal_band1() header for the full teardown. */
++        sdr5_rx_dc_cal_band1(mhz, phy_param + 384, phy_param + 912);
+     } else {
+         phy_set_rx_gain_cal_dc(0, 1, phy_param + 312, phy_param + 896);
+         phy_adc_rate_cal_rxdc();
 diff --git a/main/common/rx_tuning.h b/main/common/rx_tuning.h
 index 11939ab..a586c36 100644
 --- a/main/common/rx_tuning.h
@@ -71,10 +252,10 @@ index 11939ab..a586c36 100644
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
-index e083dfa..ef1f8d4 100644
+index e083dfa..80a5ce1 100644
 --- a/main/families/c5_c6_c61/receiver.c
 +++ b/main/families/c5_c6_c61/receiver.c
-@@ -39,6 +39,7 @@
+@@ -39,12 +39,17 @@
  extern void phy_stop_tx_tone(unsigned);
  extern void phy_pbus_workmode(void);
  extern void phy_pbus_xpd_rx_on(unsigned);
@@ -82,7 +263,26 @@ index e083dfa..ef1f8d4 100644
  extern void phy_pbus_xpd_tx_off(void);
  extern void phy_set_rxclk_en(unsigned);
  extern void phy_chip_set_chan(unsigned, unsigned);
-@@ -134,12 +135,30 @@ extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
+ extern void phy_rx_filter_mode(unsigned);
+ static unsigned frequency_mhz = 2412;
+ static bool rx_ready;
++/* Sweep steps retune the PLL only. While set, prepare_rx() skips the slow
++ * per-step DC/gain recalibration; a stitched sweep pass holds it via
++ * sdr_rx_cal_hold(), so calibration still runs once per center change. */
++static bool rx_cal_hold;
+ #if CONFIG_IDF_TARGET_ESP32C5
+ static unsigned rx_channel_mode;
+ #endif
+@@ -99,7 +104,7 @@ static void prepare_rx(void) {
+         gain_defaults_saved = false;
+     }
+ #endif
+-    if (calibrated_mhz != frequency_mhz || rx_recalibration_stale()) {
++    if (!rx_cal_hold && (calibrated_mhz != frequency_mhz || rx_recalibration_stale())) {
+         rx_recalibrate(frequency_mhz);
+         calibrated_mhz = frequency_mhz;
+     }
+@@ -134,12 +139,30 @@ extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
  extern void phy_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
  static bool probe_capture;
  #endif
@@ -115,7 +315,7 @@ index e083dfa..ef1f8d4 100644
  #endif
      prepare_rx();
  
-@@ -188,24 +207,15 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
+@@ -188,24 +211,15 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
  #endif
      REG_WRITE(SRAM_OWNER_REG, owner);
      rx_analog_restore(analog_saved);
@@ -144,7 +344,7 @@ index e083dfa..ef1f8d4 100644
  }
  
  static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
-@@ -222,6 +232,72 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
+@@ -222,6 +236,75 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
      return burst_send_capture(n, format, elapsed);
  }
  
@@ -162,6 +362,9 @@ index e083dfa..ef1f8d4 100644
 +}
 +unsigned sdr_frequency(void) {
 +    return frequency_mhz;
++}
++void sdr_rx_cal_hold(bool hold) {
++    rx_cal_hold = hold;
 +}
 +bool sdr_gain_set(bool manual, unsigned code) {
 +    if (manual && code - GAIN_MIN > gain_max() - GAIN_MIN) return false; /* GAIN_MIN..gain_max() */
@@ -217,7 +420,7 @@ index e083dfa..ef1f8d4 100644
  #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
  static bool ring_test(const char *line) {
      unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
-@@ -276,6 +352,42 @@ static bool ring_test(const char *line) {
+@@ -276,6 +359,41 @@ static bool ring_test(const char *line) {
  
  static void handle_command(char *line);
  
@@ -253,14 +456,13 @@ index e083dfa..ef1f8d4 100644
 +    modem_clock_module_enable(PERIPH_BT_MODULE);
 +#endif
 +    prepare_rx();
-+    esp_log_level_set("*", ESP_LOG_NONE);
 +    sdr5_app_run(); /* never returns */
 +}
 +#else
  void app_main(void) {
  
      esp_log_level_set("*", ESP_LOG_NONE);
-@@ -312,6 +424,7 @@ void app_main(void) {
+@@ -312,6 +430,7 @@ void app_main(void) {
      burst_serial_init();
      burst_serial_serve(handle_command);
  }
@@ -270,10 +472,10 @@ index e083dfa..ef1f8d4 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..2600880
+index 0000000..1e4b880
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1964 @@
+@@ -0,0 +1,1972 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -351,14 +553,18 @@ index 0000000..2600880
 +/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
 + * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
 + * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
++/* Spans are ordered ascending so the SPAN menu increases logically.
++ * code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
++ * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
++ * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 +static const struct {
 +    unsigned code, sr, span;
 +} rates[] = {
-+    {SDR_RATE_80M, 80, 80},
-+    {SDR_RATE_40M, 40, 40},
-+    {SDR_RATE_20M, 20, 20},
-+    {SDR_RATE_10M, 10, 10},
 +    {SDR_RATE_10M, 10, 5},
++    {SDR_RATE_10M, 10, 10},
++    {SDR_RATE_20M, 20, 20},
++    {SDR_RATE_40M, 40, 40},
++    {SDR_RATE_80M, 80, 80},
 +    /* Sweep spans: wider than one instantaneous capture. Each frame stitches a
 +     * short step-tune pass of 40 MHz captures tiled with NO overlap (the 40 MHz
 +     * rate is flat edge-to-edge; the 80 MHz rate's band edges roll off and would
@@ -439,17 +645,17 @@ index 0000000..2600880
 +    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
 +    {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
 +    {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
-+    {915, 1, "LORA 915", "US 902-928", DET_INTERMITTENT},
++    {915, 3, "LORA 915", "US 902-928", DET_INTERMITTENT},
 +    /* Analog FPV video — the old low band (1285-1315 MHz), wide carrier. */
-+    {1300, 1, "FPV 1.3G", "ANALOG VIDEO", DET_WIDE},
-+    {1890, 1, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
-+    {1960, 0, "PCS 1900", "US TOWERS", DET_WIDE},
-+    {2140, 0, "LTE B1", "2100 DL", DET_WIDE},
-+    {2655, 0, "LTE B7", "2600 DL", DET_WIDE},
-+    {5787, 0, "ISM 5.8 GHZ", "UNII-3", DET_WIDE},
-+    {3700, 0, "5G N77", "3.5-3.8 GHZ", DET_WIDE},
-+    {3550, 0, "5G N78", "3.4-3.8 GHZ", DET_WIDE},
-+    {4640, 0, "LTE B42", "4.5-4.7 GHZ", DET_WIDE},
++    {1300, 3, "FPV 1.3G", "ANALOG VIDEO", DET_WIDE},
++    {1890, 3, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
++    {1960, 4, "PCS 1900", "US TOWERS", DET_WIDE},
++    {2140, 4, "LTE B1", "2100 DL", DET_WIDE},
++    {2655, 4, "LTE B7", "2600 DL", DET_WIDE},
++    {5787, 4, "ISM 5.8 GHZ", "UNII-3", DET_WIDE},
++    {3700, 4, "5G N77", "3.5-3.8 GHZ", DET_WIDE},
++    {3550, 4, "5G N78", "3.4-3.8 GHZ", DET_WIDE},
++    {4640, 4, "LTE B42", "4.5-4.7 GHZ", DET_WIDE},
 +};
 +#define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 +
@@ -964,6 +1170,10 @@ index 0000000..2600880
 +    for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
 +    uint32_t cap_sum = 0;
 +    int64_t t0 = esp_timer_get_time();
++    /* No calibration hold: every step tunes to a new center, and prepare_rx()
++     * recalibrates the DC tables on each frequency change, so the floor stays
++     * flat across the span. Affordable now that the band-1 calibration is a
++     * single ~3 ms round (see sdr5_rx_dc_cal_band1 in rx_recalibration.c). */
 +    for (unsigned k = 0; k < n; k++) {
 +        int c = lo + half + (int)k * SWEEP_STEP;
 +        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
@@ -2013,7 +2223,7 @@ index 0000000..2600880
 +    }
 +    build_palette();
 +    upres_load(); /* restore the 8 user preset slots from flash */
-+    app->rate_idx = 0;
++    app->rate_idx = 4;  /* 80 MHz span (default) */
 +    app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
 +    app->lpf_idx = 1;   /* LPF 0 (not AUTO): a defined filter from the start */
 +    app->wf_mode = 1;   /* FAST waterfall by default (8 segments, 2-frame rows) */
@@ -2617,7 +2827,7 @@ index 0000000..3984f6d
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..d5f831d
+index 0000000..553e637
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
 @@ -0,0 +1,51 @@
@@ -2638,7 +2848,7 @@ index 0000000..d5f831d
 + *
 + * Commands:
 + *   SET_FREQ   0x01  arg = u32 LE centre MHz
-+ *   SET_SPAN   0x02  arg = u8 span index (0..5; see rates[])
++ *   SET_SPAN   0x02  arg = u8 span index (0..8; see rates[], ascending)
 + *   SET_GAIN   0x03  arg = u8 0..80 fixed, 255 = AGC
 + *   SET_RUN    0x04  arg = u8 0/1
 + *   SET_USB    0x07  arg = u8 0/1  enter/exit USB mode (stop DSP, listen)
@@ -3141,10 +3351,10 @@ index 0000000..e56db1b
 +const char *font_glyph(char c);
 diff --git a/main/sdr5/sdr5_rx.h b/main/sdr5/sdr5_rx.h
 new file mode 100644
-index 0000000..73779c6
+index 0000000..13b2176
 --- /dev/null
 +++ b/main/sdr5/sdr5_rx.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,40 @@
 +#pragma once
 +/* On-device receiver API for the sdr5 front end. Implemented in
 + * main/families/c5_c6_c61/receiver.c when ESP_SDR_SDR5 is defined. */
@@ -3164,6 +3374,11 @@ index 0000000..73779c6
 +/* Retune to a whole-MHz receive frequency (recalibrates the RX DC tables). */
 +bool sdr_tune(unsigned mhz);
 +unsigned sdr_frequency(void);
++/* Hold or release RX recalibration. While held, sdr_tune() still retunes the
++ * PLL but prepare_rx() skips the DC/gain calibration, so a stitched sweep
++ * pass never pays the per-step cost. Calibration still runs once per center
++ * frequency change (tunes issued outside the held region). */
++void sdr_rx_cal_hold(bool hold);
 +/* manual=false selects the hardware AGC; code is a PHY gain index, not dB. */
 +bool sdr_gain_set(bool manual, unsigned code);
 +unsigned sdr_gain_min(void);

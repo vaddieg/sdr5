@@ -124,7 +124,7 @@ class MainWindow(QMainWindow):
         self.fspan_cb = QComboBox()
         for i, s in enumerate(SPAN_TABLE):
             self.fspan_cb.addItem(f"{s:g} MHz", i)
-        self.fspan_cb.setCurrentIndex(1)  # 40 MHz
+        self.fspan_cb.setCurrentIndex(3)  # 40 MHz
         frow.addWidget(self.fspan_cb)
         self.focused_btn = QPushButton("Capture")
         self.focused_btn.clicked.connect(self._focused_capture)

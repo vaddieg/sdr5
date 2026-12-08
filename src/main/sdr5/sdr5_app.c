@@ -75,14 +75,18 @@ static const char *TAG = "sdr5";
 /* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
  * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
  * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
+/* Spans are ordered ascending so the SPAN menu increases logically.
+ * code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
+ * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
+ * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 static const struct {
     unsigned code, sr, span;
 } rates[] = {
-    {SDR_RATE_80M, 80, 80},
-    {SDR_RATE_40M, 40, 40},
-    {SDR_RATE_20M, 20, 20},
-    {SDR_RATE_10M, 10, 10},
     {SDR_RATE_10M, 10, 5},
+    {SDR_RATE_10M, 10, 10},
+    {SDR_RATE_20M, 20, 20},
+    {SDR_RATE_40M, 40, 40},
+    {SDR_RATE_80M, 80, 80},
     /* Sweep spans: wider than one instantaneous capture. Each frame stitches a
      * short step-tune pass of 40 MHz captures tiled with NO overlap (the 40 MHz
      * rate is flat edge-to-edge; the 80 MHz rate's band edges roll off and would
@@ -163,17 +167,17 @@ static const preset_t presets[] = {
     /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
     {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
     {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
-    {915, 1, "LORA 915", "US 902-928", DET_INTERMITTENT},
+    {915, 3, "LORA 915", "US 902-928", DET_INTERMITTENT},
     /* Analog FPV video — the old low band (1285-1315 MHz), wide carrier. */
-    {1300, 1, "FPV 1.3G", "ANALOG VIDEO", DET_WIDE},
-    {1890, 1, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
-    {1960, 0, "PCS 1900", "US TOWERS", DET_WIDE},
-    {2140, 0, "LTE B1", "2100 DL", DET_WIDE},
-    {2655, 0, "LTE B7", "2600 DL", DET_WIDE},
-    {5787, 0, "ISM 5.8 GHZ", "UNII-3", DET_WIDE},
-    {3700, 0, "5G N77", "3.5-3.8 GHZ", DET_WIDE},
-    {3550, 0, "5G N78", "3.4-3.8 GHZ", DET_WIDE},
-    {4640, 0, "LTE B42", "4.5-4.7 GHZ", DET_WIDE},
+    {1300, 3, "FPV 1.3G", "ANALOG VIDEO", DET_WIDE},
+    {1890, 3, "DECT", "CORDLESS, EU", DET_INTERMITTENT},
+    {1960, 4, "PCS 1900", "US TOWERS", DET_WIDE},
+    {2140, 4, "LTE B1", "2100 DL", DET_WIDE},
+    {2655, 4, "LTE B7", "2600 DL", DET_WIDE},
+    {5787, 4, "ISM 5.8 GHZ", "UNII-3", DET_WIDE},
+    {3700, 4, "5G N77", "3.5-3.8 GHZ", DET_WIDE},
+    {3550, 4, "5G N78", "3.4-3.8 GHZ", DET_WIDE},
+    {4640, 4, "LTE B42", "4.5-4.7 GHZ", DET_WIDE},
 };
 #define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
 
@@ -688,6 +692,10 @@ static void sweep_pass(void) {
     for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
     uint32_t cap_sum = 0;
     int64_t t0 = esp_timer_get_time();
+    /* No calibration hold: every step tunes to a new center, and prepare_rx()
+     * recalibrates the DC tables on each frequency change, so the floor stays
+     * flat across the span. Affordable now that the band-1 calibration is a
+     * single ~3 ms round (see sdr5_rx_dc_cal_band1 in rx_recalibration.c). */
     for (unsigned k = 0; k < n; k++) {
         int c = lo + half + (int)k * SWEEP_STEP;
         if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
@@ -1737,7 +1745,7 @@ void sdr5_app_run(void) {
     }
     build_palette();
     upres_load(); /* restore the 8 user preset slots from flash */
-    app->rate_idx = 0;
+    app->rate_idx = 4;  /* 80 MHz span (default) */
     app->bw_idx = 0;    /* WIDE (sdr_bandwidth(0) below) */
     app->lpf_idx = 1;   /* LPF 0 (not AUTO): a defined filter from the start */
     app->wf_mode = 1;   /* FAST waterfall by default (8 segments, 2-frame rows) */

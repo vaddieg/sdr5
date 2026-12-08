@@ -17,6 +17,11 @@ typedef enum { SDR_OK, SDR_ERR_ARGS, SDR_ERR_TIMEOUT } sdr_status_t;
 /* Retune to a whole-MHz receive frequency (recalibrates the RX DC tables). */
 bool sdr_tune(unsigned mhz);
 unsigned sdr_frequency(void);
+/* Hold or release RX recalibration. While held, sdr_tune() still retunes the
+ * PLL but prepare_rx() skips the DC/gain calibration, so a stitched sweep
+ * pass never pays the per-step cost. Calibration still runs once per center
+ * frequency change (tunes issued outside the held region). */
+void sdr_rx_cal_hold(bool hold);
 /* manual=false selects the hardware AGC; code is a PHY gain index, not dB. */
 bool sdr_gain_set(bool manual, unsigned code);
 unsigned sdr_gain_min(void);

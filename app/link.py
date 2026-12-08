@@ -25,7 +25,7 @@ CMD_ACQUIRE = 0x06
 CMD_SET_USB = 0x07
 
 # Span index -> MHz (must match rates[] order in sdr5_app.c)
-SPAN_TABLE = [80.0, 40.0, 20.0, 10.0, 5.0, 1.0]
+SPAN_TABLE = [5.0, 10.0, 20.0, 40.0, 80.0, 240.0, 480.0, 960.0, 1920.0]
 
 
 def _command(cmd: int, args: bytes) -> bytes:
