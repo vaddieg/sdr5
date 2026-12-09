@@ -1,6 +1,11 @@
 #pragma once
-/* sdr5 hardware map: Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320
- * (8-pin) + EC11 rotary encoder with push button.
+/* sdr5 hardware map. Two boards, one codebase (Kconfig: SDR5_BOARD_XIAO /
+ * SDR5_BOARD_MINI, default XIAO):
+ *
+ *   Board A - Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320 (8-pin),
+ *             8 MB flash + 8 MB PSRAM, battery divider behind a TPS22916.
+ *   Board B - Mini ESP32-C5 devboard + ST7789V 1.69" 280x240, 4 MB flash,
+ *             no PSRAM, bare 2:1 battery divider (no load switch).
  *
  * XIAO-C5 edge pins (see the wiring table in README.md):
  *   D0=GPIO1  D1=GPIO0  D2=GPIO25  D3=GPIO7  D4=GPIO23
@@ -9,7 +14,47 @@
  * D1 (GPIO0) is a boot-strap pin and is left unused. D6/D7 are the UART0
  * pins; the app streams over native USB instead, so they are free for the
  * encoder.
+ *
+ * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO6, IO8-IO10, IO15.
+ * IO7/IO25-28 are strapping pins and stay unused; IO13/IO14 are USB;
+ * IO23 is the user LED; IO11/IO12 are not broken out.
  */
+
+#ifdef CONFIG_SDR5_BOARD_MINI
+/* ---------- Board B: Mini ESP32-C5 ---------- */
+
+/* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
+#define SDR5_BL          15 /* IO15 */
+/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO2 (ADC1 ch1).
+ * No load switch on this board: the divider is always connected. */
+#define SDR5_BATT_SENSE    2  /* ADC1 ch1, sense voltage = Vbatt / 2 */
+#define SDR5_BATT_SENSE_EN (-1) /* no TPS22916 - sense path is hardwired */
+#define SDR5_BATT_ADC_CHAN 1
+/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
+#define SDR5_ENC_A       5  /* IO5 */
+#define SDR5_ENC_B       6  /* IO6 */
+#define SDR5_ENC_SW      0  /* IO0 - RTC GPIO: can wake from deep sleep */
+/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
+ * this GPIO (LEDC PWM tone). IO1. */
+#define SDR5_BUZZER      1  /* IO1 - free pin; drive with LEDC PWM (TIMER_1) */
+/* Display SPI (write-only). */
+#define SDR5_SPI_SCK     4  /* IO4 */
+#define SDR5_SPI_MOSI    3  /* IO3 */
+#define SDR5_DISPLAY_DC  8  /* IO8 */
+#define SDR5_DISPLAY_CS  10 /* IO10 */
+#define SDR5_DISPLAY_RST 9  /* IO9 */
+
+/* ST7789V 1.69", landscape 280x240. The controller RAM is 240x320 but only
+ * 280x240 of it is bonded, so the framebuffer window starts 20 rows in
+ * (portrait coordinates); with MADCTL 0xA0 that yields 280 wide x 240 tall. */
+#define LCD_WIDTH    280
+#define LCD_HEIGHT   240
+#define LCD_MADCTL   0xA0
+#define LCD_X_OFFSET 0
+#define LCD_Y_OFFSET 20
+
+#else
+/* ---------- Board A: XIAO ESP32-C5 (default) ---------- */
 
 /* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
 #define SDR5_BL          10 /* D10 */
@@ -18,12 +63,13 @@
  * drive EN HIGH to connect the divider, then read GPIO6 = Vbatt / 2. */
 #define SDR5_BATT_SENSE    6  /* ADC1 ch5, sense voltage = Vbatt / 2 */
 #define SDR5_BATT_SENSE_EN 26 /* TPS22916 EN - drive HIGH to enable the sense path */
+#define SDR5_BATT_ADC_CHAN 5
 /* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 #define SDR5_ENC_A       11 /* D6  */
 #define SDR5_ENC_B       12 /* D7  */
 #define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
-/* Passive buzzer: one lead to GND, other through a 100 R current-limit to this
- * GPIO (LEDC PWM tone). D0. */
+/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
+ * this GPIO (LEDC PWM tone). D0. */
 #define SDR5_BUZZER      1  /* D0  - free pin; drive with LEDC PWM (TIMER_1) */
 /* Display SPI (write-only). */
 #define SDR5_SPI_SCK     23 /* D4  */
@@ -39,3 +85,5 @@
 #define LCD_MADCTL   0xA0
 #define LCD_X_OFFSET 0
 #define LCD_Y_OFFSET 0
+
+#endif

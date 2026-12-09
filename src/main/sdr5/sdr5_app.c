@@ -278,9 +278,11 @@ typedef struct {
     float floor_db, bottom_db, top_db;
     float col_db[W], cap_db[W], peak_db[W]; /* cap_db = one capture's columns */
     int16_t fill_h[W], line_lo[W], line_hi[W], peak_px[W];
-    /* Waterfall: WF_H rows of W absolute levels, ring buffer. A level code c
-     * is c/2 - 128 dBFS, so colours follow REF for the whole history. */
+    /* Waterfall: up to WF_H rows of W absolute levels, ring buffer. A level
+     * code c is c/2 - 128 dBFS, so colours follow REF for the whole history.
+     * wf_rows = rows actually allocated (halved if internal RAM is tight). */
     uint8_t *wf;
+    unsigned wf_rows;
     int wf_head;
     float wf_acc[W];
     int wf_nacc;
@@ -386,7 +388,7 @@ static void colours_init(void) {
 /* Battery icon in the status bar: a small cell with a fill proportional to
  * state of charge, colour-coded by level. Drawn per row like the text. */
 /* Battery icon in the top-right corner of the status bar; FPS sits under it. */
-#define BAT_X0 294
+#define BAT_X0 (W - BAT_W - BAT_NUB - 8)
 #define BAT_Y0 2
 #define BAT_W  16
 #define BAT_H  6
@@ -792,7 +794,7 @@ static bool update_traces(void) {
     for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
     static const int wf_avgs[3] = {WF_AVG, 2, 1}; /* rows per waterfall row */
     if (++app->wf_nacc < wf_avgs[app->wf_mode]) return false;
-    app->wf_head = (app->wf_head + 1) % WF_STORED;
+    app->wf_head = (app->wf_head + 1) % app->wf_rows;
     uint8_t *row = app->wf + app->wf_head * W;
     for (int x = 0; x < W; x++) {
         float db = 10.0f * log10f(app->wf_acc[x] / app->wf_nacc + 1e-13f);
@@ -805,7 +807,7 @@ static bool update_traces(void) {
 }
 
 static void wf_clear(void) {
-    memset(app->wf, 0, (size_t)WF_STORED * W);
+    memset(app->wf, 0, (size_t)app->wf_rows * W);
     memset(app->wf_acc, 0, sizeof(app->wf_acc));
     app->wf_nacc = 0;
     app->redraw_full = true;
@@ -863,7 +865,7 @@ static void render_row(int y, uint16_t *row, void *ctx) {
         }
     } else {
         int r = y - WF_Y; /* 0 = newest */
-        const uint8_t *src = app->wf + ((app->wf_head - r + WF_STORED) % WF_STORED) * W;
+        const uint8_t *src = app->wf + ((app->wf_head - r + app->wf_rows) % app->wf_rows) * W;
         for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
     }
     if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
@@ -1128,12 +1130,19 @@ static void splash_row(int y, uint16_t *row, void *ctx) {
 void sdr5_early_init(void) {
     app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
     assert(app);
-    /* Waterfall history is large (38 KB) and not in the hot DSP path, so put
-     * it in PSRAM to keep internal RAM free for the DSP buffers. Fall back to
-     * internal RAM if PSRAM is not present/working. */
-    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_SPIRAM);
-    if (!app->wf) app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
+    /* Waterfall history is large and not in the hot DSP path, so put it in
+     * PSRAM to keep internal RAM free for the DSP buffers. Boards without
+     * PSRAM (mini) fall back to internal RAM; if even that is tight, store
+     * fewer history rows rather than crash. */
+    unsigned wf_rows = WF_STORED;
+    app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_SPIRAM);
+    if (!app->wf) app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_INTERNAL);
+    while (!app->wf && wf_rows > 16) {
+        wf_rows /= 2;
+        app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_INTERNAL);
+    }
     assert(app->wf);
+    app->wf_rows = wf_rows;
     colours_init();
     encoder_init();
     lcd_backlight_init();
@@ -1150,7 +1159,11 @@ void sdr5_early_init(void) {
     };
     app->ntext = 0;
     text_add(20, 14, 3, c_accent, "SDR5");
+#ifdef CONFIG_SDR5_BOARD_MINI
+    text_add(20, 42, 1, c_dim, "SPECTRUM ANALYZER ON THE C5 WI-FI RADIO");
+#else
     text_add(20, 42, 1, c_dim, "SPECTRUM ANALYZER ON THE ESP32-C5 WI-FI RADIO");
+#endif
     const int nhelp = (int)(sizeof(help) / sizeof(help[0]));
     for (int i = 0; i < nhelp; i++) text_add(20, 66 + i * 13, 1, c_text, help[i]);
     text_add(20, 66 + nhelp * 13 + 8, 1, c_dim, "STARTING RADIO...");

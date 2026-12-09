@@ -49,6 +49,30 @@ index bb82010..60eba7f 100644
  
  # Regenerate at build time (not only CMake configure time). The embedded record
  # is also the artifact exporter's source of revision and UTC build time.
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index a259644..0a50218 100644
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -55,3 +55,19 @@ menu "ESP-SDR transport"
+         default 44
+ 
+ endmenu
++
++menu "sdr5 board"
++
++    choice
++        prompt "sdr5 board"
++        default SDR5_BOARD_XIAO
++
++        config SDR5_BOARD_XIAO
++            bool "XIAO-ESP32-C5: 2.4\" 320x240 ST7789V, 8 MB flash, PSRAM"
++
++        config SDR5_BOARD_MINI
++            bool "Mini ESP32-C5: 1.69\" 280x240 ST7789V, 4 MB flash, no PSRAM"
++
++    endchoice
++
++endmenu
 diff --git a/main/common/rx_recalibration.c b/main/common/rx_recalibration.c
 index 5704d17..66d8c04 100644
 --- a/main/common/rx_recalibration.c
@@ -472,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..1e4b880
+index 0000000..08897fa
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1972 @@
+@@ -0,0 +1,1985 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -756,9 +780,11 @@ index 0000000..1e4b880
 +    float floor_db, bottom_db, top_db;
 +    float col_db[W], cap_db[W], peak_db[W]; /* cap_db = one capture's columns */
 +    int16_t fill_h[W], line_lo[W], line_hi[W], peak_px[W];
-+    /* Waterfall: WF_H rows of W absolute levels, ring buffer. A level code c
-+     * is c/2 - 128 dBFS, so colours follow REF for the whole history. */
++    /* Waterfall: up to WF_H rows of W absolute levels, ring buffer. A level
++     * code c is c/2 - 128 dBFS, so colours follow REF for the whole history.
++     * wf_rows = rows actually allocated (halved if internal RAM is tight). */
 +    uint8_t *wf;
++    unsigned wf_rows;
 +    int wf_head;
 +    float wf_acc[W];
 +    int wf_nacc;
@@ -864,7 +890,7 @@ index 0000000..1e4b880
 +/* Battery icon in the status bar: a small cell with a fill proportional to
 + * state of charge, colour-coded by level. Drawn per row like the text. */
 +/* Battery icon in the top-right corner of the status bar; FPS sits under it. */
-+#define BAT_X0 294
++#define BAT_X0 (W - BAT_W - BAT_NUB - 8)
 +#define BAT_Y0 2
 +#define BAT_W  16
 +#define BAT_H  6
@@ -1270,7 +1296,7 @@ index 0000000..1e4b880
 +    for (int x = 0; x < W; x++) app->wf_acc[x] += powf(10.0f, app->col_db[x] * 0.1f);
 +    static const int wf_avgs[3] = {WF_AVG, 2, 1}; /* rows per waterfall row */
 +    if (++app->wf_nacc < wf_avgs[app->wf_mode]) return false;
-+    app->wf_head = (app->wf_head + 1) % WF_STORED;
++    app->wf_head = (app->wf_head + 1) % app->wf_rows;
 +    uint8_t *row = app->wf + app->wf_head * W;
 +    for (int x = 0; x < W; x++) {
 +        float db = 10.0f * log10f(app->wf_acc[x] / app->wf_nacc + 1e-13f);
@@ -1283,7 +1309,7 @@ index 0000000..1e4b880
 +}
 +
 +static void wf_clear(void) {
-+    memset(app->wf, 0, (size_t)WF_STORED * W);
++    memset(app->wf, 0, (size_t)app->wf_rows * W);
 +    memset(app->wf_acc, 0, sizeof(app->wf_acc));
 +    app->wf_nacc = 0;
 +    app->redraw_full = true;
@@ -1341,7 +1367,7 @@ index 0000000..1e4b880
 +        }
 +    } else {
 +        int r = y - WF_Y; /* 0 = newest */
-+        const uint8_t *src = app->wf + ((app->wf_head - r + WF_STORED) % WF_STORED) * W;
++        const uint8_t *src = app->wf + ((app->wf_head - r + app->wf_rows) % app->wf_rows) * W;
 +        for (int x = 0; x < W; x++) row[x] = app->wf_lut[src[x]];
 +    }
 +    if (app->menu_open && y >= MENU_Y0 && y < MENU_Y1) {
@@ -1606,12 +1632,19 @@ index 0000000..1e4b880
 +void sdr5_early_init(void) {
 +    app = heap_caps_calloc(1, sizeof(app_t), MALLOC_CAP_INTERNAL);
 +    assert(app);
-+    /* Waterfall history is large (38 KB) and not in the hot DSP path, so put
-+     * it in PSRAM to keep internal RAM free for the DSP buffers. Fall back to
-+     * internal RAM if PSRAM is not present/working. */
-+    app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_SPIRAM);
-+    if (!app->wf) app->wf = heap_caps_calloc(WF_STORED, W, MALLOC_CAP_INTERNAL);
++    /* Waterfall history is large and not in the hot DSP path, so put it in
++     * PSRAM to keep internal RAM free for the DSP buffers. Boards without
++     * PSRAM (mini) fall back to internal RAM; if even that is tight, store
++     * fewer history rows rather than crash. */
++    unsigned wf_rows = WF_STORED;
++    app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_SPIRAM);
++    if (!app->wf) app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_INTERNAL);
++    while (!app->wf && wf_rows > 16) {
++        wf_rows /= 2;
++        app->wf = heap_caps_calloc(wf_rows, W, MALLOC_CAP_INTERNAL);
++    }
 +    assert(app->wf);
++    app->wf_rows = wf_rows;
 +    colours_init();
 +    encoder_init();
 +    lcd_backlight_init();
@@ -1628,7 +1661,11 @@ index 0000000..1e4b880
 +    };
 +    app->ntext = 0;
 +    text_add(20, 14, 3, c_accent, "SDR5");
++#ifdef CONFIG_SDR5_BOARD_MINI
++    text_add(20, 42, 1, c_dim, "SPECTRUM ANALYZER ON THE C5 WI-FI RADIO");
++#else
 +    text_add(20, 42, 1, c_dim, "SPECTRUM ANALYZER ON THE ESP32-C5 WI-FI RADIO");
++#endif
 +    const int nhelp = (int)(sizeof(help) / sizeof(help[0]));
 +    for (int i = 0; i < nhelp; i++) text_add(20, 66 + i * 13, 1, c_text, help[i]);
 +    text_add(20, 66 + nhelp * 13 + 8, 1, c_dim, "STARTING RADIO...");
@@ -2450,18 +2487,16 @@ index 0000000..1e4b880
 +}
 diff --git a/main/sdr5/sdr5_battery.c b/main/sdr5/sdr5_battery.c
 new file mode 100644
-index 0000000..18a2717
+index 0000000..ac450d7
 --- /dev/null
 +++ b/main/sdr5/sdr5_battery.c
 @@ -0,0 +1,104 @@
-+/* Battery level on the XIAO-ESP32-C5.
++/* Battery level: the cell is divided 2:1 on a fixed board divider.
 + *
-+ * The cell is divided 2:1 (100k/100k) to GPIO6 (ADC1 ch5 on the C5). That
-+ * sense node is gated by a TPS22916 load switch whose EN is GPIO26 — so the
-+ * measurement path is disconnected (GPIO6 reads ~0) until we drive EN HIGH.
-+ * Sequence: drive GPIO26 HIGH (enable), then read GPIO6 = Vbatt / 2.
-+ *
-+ * No extra hardware is needed — the divider and load switch are on the board. */
++ * Board A (XIAO): divider on GPIO6 (ADC1 ch5), gated by a TPS22916 load
++ * switch (EN on GPIO26) — drive EN HIGH, then read GPIO6 = Vbatt / 2.
++ * Board B (mini): divider on GPIO2 (ADC1 ch1), no load switch — always live.
++ * Pin/switch come from sdr5_board.h (SDR5_BATT_SENSE_EN < 0 = no switch). */
 +#include "sdr5_battery.h"
 +
 +#include "sdr5_board.h"
@@ -2477,7 +2512,7 @@ index 0000000..18a2717
 +static const char *TAG = "sdr5_batt";
 +
 +#define BAT_UNIT   ADC_UNIT_1
-+#define BAT_CHAN   5                          /* SDR5_BATT_SENSE (GPIO6) -> ADC1 channel 5 */
++#define BAT_CHAN   SDR5_BATT_ADC_CHAN         /* board divider -> ADC1 channel */
 +#define BAT_ATTEN  ADC_ATTEN_DB_12
 +#define BAT_BITS   ADC_BITWIDTH_12
 +#define BAT_DIVIDER 2                         /* board's fixed divider */
@@ -2489,16 +2524,18 @@ index 0000000..18a2717
 +    if (s_unit) return true;
 +    esp_log_level_set(TAG, ESP_LOG_INFO);
 +
-+    /* Enable the battery sense path (TPS22916 EN). */
-+    gpio_config_t gc = {
-+        .pin_bit_mask = 1ULL << SDR5_BATT_SENSE_EN,
-+        .mode = GPIO_MODE_OUTPUT,
-+        .pull_up_en = GPIO_PULLUP_DISABLE,
-+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-+        .intr_type = GPIO_INTR_DISABLE,
-+    };
-+    if (gpio_config(&gc) != ESP_OK) return false;
-+    gpio_set_level(SDR5_BATT_SENSE_EN, 1);
++    /* Enable the battery sense path (TPS22916 EN; absent on the mini board). */
++    if (SDR5_BATT_SENSE_EN >= 0) {
++        gpio_config_t gc = {
++            .pin_bit_mask = 1ULL << SDR5_BATT_SENSE_EN,
++            .mode = GPIO_MODE_OUTPUT,
++            .pull_up_en = GPIO_PULLUP_DISABLE,
++            .pull_down_en = GPIO_PULLDOWN_DISABLE,
++            .intr_type = GPIO_INTR_DISABLE,
++        };
++        if (gpio_config(&gc) != ESP_OK) return false;
++        gpio_set_level(SDR5_BATT_SENSE_EN, 1);
++    }
 +
 +    adc_oneshot_unit_init_cfg_t ic = {
 +        .unit_id  = BAT_UNIT,
@@ -2560,15 +2597,16 @@ index 0000000..18a2717
 +}
 diff --git a/main/sdr5/sdr5_battery.h b/main/sdr5/sdr5_battery.h
 new file mode 100644
-index 0000000..d97c1d4
+index 0000000..bc5653a
 --- /dev/null
 +++ b/main/sdr5/sdr5_battery.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +#pragma once
 +#include <stdbool.h>
 +
-+/* Battery level via the board's fixed 2:1 divider on GPIO6 (ADC1 channel 5).
-+ * No extra hardware needed — the divider is already on the XIAO-C5.
++/* Battery level via the board's fixed 2:1 divider (XIAO: GPIO6/ADC1 ch5,
++ * behind a TPS22916 load switch; mini: GPIO2/ADC1 ch1, direct). No extra
++ * hardware needed — the divider is already on the board.
 + *
 + * Call sdr5_battery_init() once at startup. Returns false if the ADC can't be
 + * brought up (in which case the battery APIs report "unknown"). */
@@ -2586,13 +2624,18 @@ index 0000000..d97c1d4
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..7402d2f
+index 0000000..4544262
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,89 @@
 +#pragma once
-+/* sdr5 hardware map: Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320
-+ * (8-pin) + EC11 rotary encoder with push button.
++/* sdr5 hardware map. Two boards, one codebase (Kconfig: SDR5_BOARD_XIAO /
++ * SDR5_BOARD_MINI, default XIAO):
++ *
++ *   Board A - Seeed Studio XIAO ESP32-C5 + ST7789V 2.4" 240x320 (8-pin),
++ *             8 MB flash + 8 MB PSRAM, battery divider behind a TPS22916.
++ *   Board B - Mini ESP32-C5 devboard + ST7789V 1.69" 280x240, 4 MB flash,
++ *             no PSRAM, bare 2:1 battery divider (no load switch).
 + *
 + * XIAO-C5 edge pins (see the wiring table in README.md):
 + *   D0=GPIO1  D1=GPIO0  D2=GPIO25  D3=GPIO7  D4=GPIO23
@@ -2601,7 +2644,47 @@ index 0000000..7402d2f
 + * D1 (GPIO0) is a boot-strap pin and is left unused. D6/D7 are the UART0
 + * pins; the app streams over native USB instead, so they are free for the
 + * encoder.
++ *
++ * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO6, IO8-IO10, IO15.
++ * IO7/IO25-28 are strapping pins and stay unused; IO13/IO14 are USB;
++ * IO23 is the user LED; IO11/IO12 are not broken out.
 + */
++
++#ifdef CONFIG_SDR5_BOARD_MINI
++/* ---------- Board B: Mini ESP32-C5 ---------- */
++
++/* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
++#define SDR5_BL          15 /* IO15 */
++/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO2 (ADC1 ch1).
++ * No load switch on this board: the divider is always connected. */
++#define SDR5_BATT_SENSE    2  /* ADC1 ch1, sense voltage = Vbatt / 2 */
++#define SDR5_BATT_SENSE_EN (-1) /* no TPS22916 - sense path is hardwired */
++#define SDR5_BATT_ADC_CHAN 1
++/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
++#define SDR5_ENC_A       5  /* IO5 */
++#define SDR5_ENC_B       6  /* IO6 */
++#define SDR5_ENC_SW      0  /* IO0 - RTC GPIO: can wake from deep sleep */
++/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
++ * this GPIO (LEDC PWM tone). IO1. */
++#define SDR5_BUZZER      1  /* IO1 - free pin; drive with LEDC PWM (TIMER_1) */
++/* Display SPI (write-only). */
++#define SDR5_SPI_SCK     4  /* IO4 */
++#define SDR5_SPI_MOSI    3  /* IO3 */
++#define SDR5_DISPLAY_DC  8  /* IO8 */
++#define SDR5_DISPLAY_CS  10 /* IO10 */
++#define SDR5_DISPLAY_RST 9  /* IO9 */
++
++/* ST7789V 1.69", landscape 280x240. The controller RAM is 240x320 but only
++ * 280x240 of it is bonded, so the framebuffer window starts 20 rows in
++ * (portrait coordinates); with MADCTL 0xA0 that yields 280 wide x 240 tall. */
++#define LCD_WIDTH    280
++#define LCD_HEIGHT   240
++#define LCD_MADCTL   0xA0
++#define LCD_X_OFFSET 0
++#define LCD_Y_OFFSET 20
++
++#else
++/* ---------- Board A: XIAO ESP32-C5 (default) ---------- */
 +
 +/* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
 +#define SDR5_BL          10 /* D10 */
@@ -2610,12 +2693,13 @@ index 0000000..7402d2f
 + * drive EN HIGH to connect the divider, then read GPIO6 = Vbatt / 2. */
 +#define SDR5_BATT_SENSE    6  /* ADC1 ch5, sense voltage = Vbatt / 2 */
 +#define SDR5_BATT_SENSE_EN 26 /* TPS22916 EN - drive HIGH to enable the sense path */
++#define SDR5_BATT_ADC_CHAN 5
 +/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 +#define SDR5_ENC_A       11 /* D6  */
 +#define SDR5_ENC_B       12 /* D7  */
 +#define SDR5_ENC_SW      0  /* D1  - RTC GPIO: can wake from deep sleep */
-+/* Passive buzzer: one lead to GND, other through a 100 R current-limit to this
-+ * GPIO (LEDC PWM tone). D0. */
++/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
++ * this GPIO (LEDC PWM tone). D0. */
 +#define SDR5_BUZZER      1  /* D0  - free pin; drive with LEDC PWM (TIMER_1) */
 +/* Display SPI (write-only). */
 +#define SDR5_SPI_SCK     23 /* D4  */
@@ -2631,6 +2715,8 @@ index 0000000..7402d2f
 +#define LCD_MADCTL   0xA0
 +#define LCD_X_OFFSET 0
 +#define LCD_Y_OFFSET 0
++
++#endif
 diff --git a/main/sdr5/sdr5_buzzer.c b/main/sdr5/sdr5_buzzer.c
 new file mode 100644
 index 0000000..35906c7

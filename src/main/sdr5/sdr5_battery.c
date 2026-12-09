@@ -1,11 +1,9 @@
-/* Battery level on the XIAO-ESP32-C5.
+/* Battery level: the cell is divided 2:1 on a fixed board divider.
  *
- * The cell is divided 2:1 (100k/100k) to GPIO6 (ADC1 ch5 on the C5). That
- * sense node is gated by a TPS22916 load switch whose EN is GPIO26 — so the
- * measurement path is disconnected (GPIO6 reads ~0) until we drive EN HIGH.
- * Sequence: drive GPIO26 HIGH (enable), then read GPIO6 = Vbatt / 2.
- *
- * No extra hardware is needed — the divider and load switch are on the board. */
+ * Board A (XIAO): divider on GPIO6 (ADC1 ch5), gated by a TPS22916 load
+ * switch (EN on GPIO26) — drive EN HIGH, then read GPIO6 = Vbatt / 2.
+ * Board B (mini): divider on GPIO2 (ADC1 ch1), no load switch — always live.
+ * Pin/switch come from sdr5_board.h (SDR5_BATT_SENSE_EN < 0 = no switch). */
 #include "sdr5_battery.h"
 
 #include "sdr5_board.h"
@@ -21,7 +19,7 @@
 static const char *TAG = "sdr5_batt";
 
 #define BAT_UNIT   ADC_UNIT_1
-#define BAT_CHAN   5                          /* SDR5_BATT_SENSE (GPIO6) -> ADC1 channel 5 */
+#define BAT_CHAN   SDR5_BATT_ADC_CHAN         /* board divider -> ADC1 channel */
 #define BAT_ATTEN  ADC_ATTEN_DB_12
 #define BAT_BITS   ADC_BITWIDTH_12
 #define BAT_DIVIDER 2                         /* board's fixed divider */
@@ -33,16 +31,18 @@ bool sdr5_battery_init(void) {
     if (s_unit) return true;
     esp_log_level_set(TAG, ESP_LOG_INFO);
 
-    /* Enable the battery sense path (TPS22916 EN). */
-    gpio_config_t gc = {
-        .pin_bit_mask = 1ULL << SDR5_BATT_SENSE_EN,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    if (gpio_config(&gc) != ESP_OK) return false;
-    gpio_set_level(SDR5_BATT_SENSE_EN, 1);
+    /* Enable the battery sense path (TPS22916 EN; absent on the mini board). */
+    if (SDR5_BATT_SENSE_EN >= 0) {
+        gpio_config_t gc = {
+            .pin_bit_mask = 1ULL << SDR5_BATT_SENSE_EN,
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        if (gpio_config(&gc) != ESP_OK) return false;
+        gpio_set_level(SDR5_BATT_SENSE_EN, 1);
+    }
 
     adc_oneshot_unit_init_cfg_t ic = {
         .unit_id  = BAT_UNIT,

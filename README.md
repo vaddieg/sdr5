@@ -35,8 +35,10 @@ planned Mini ESP32-C5 (280×240, no PSRAM) variant are in
 Requires git and Python 3.10+; the script clones/installs the rest.
 
 ```sh
-./build.sh            # clone esp-sdr (pinned), set up ESP-IDF, build
+./build.sh            # clone esp-sdr (pinned), set up ESP-IDF, build (XIAO board)
+./build.sh mini       # build the Mini ESP32-C5 variant (280x240, no PSRAM)
 ./build.sh flash      # also flash + open the monitor
+./build.sh mini flash /dev/cu.usbmodemXXX
 ```
 
 Flash manually (any port the board shows):
@@ -83,6 +85,7 @@ sdr5/
 ├── case.scad                     # enclosure (OpenSCAD)
 ├── build.sh                      # one-shot build (IDF + esp-sdr + patch)
 ├── sdkconfig.defaults.sdr5       # 8 MB flash / PSRAM for the XIAO-C5
+├── sdkconfig.defaults.sdr5mini   # 4 MB flash / no PSRAM, board B selection
 ├── docs/TECHNICAL.md             # wiring, structure, serial protocol, app
 ├── src/main/sdr5/                # OUR CODE — the front end (source of truth)
 ├── patches/sdr5-c5.patch         # build recipe (self-contained)
