@@ -75,7 +75,7 @@ larger panel — wire by function, not by name):
 | LCD RST | RES | IO9 | |
 | Backlight | BLK | IO15 | anode; cathode to GND (1 kΩ if needed) |
 | Encoder A | — | IO5 | EC11 A |
-| Encoder B | — | IO6 | EC11 B |
+| Encoder B | — | IO7 | EC11 B (IO6 measured stuck low, 0.3 V) |
 | Encoder SW | — | IO0 | kept: RTC GPIO, wakes from deep sleep |
 | Buzzer | — | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
 | Battery sense | — | IO2 | ADC1_CH1 (verified in IDF `soc/esp32c5` adc_channel.h); add 2:1 divider (2×100k); no load switch |

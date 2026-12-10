@@ -2629,7 +2629,7 @@ index 0000000..bc5653a
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..368a9e1
+index 0000000..21f2cf8
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
 @@ -0,0 +1,90 @@
@@ -2667,7 +2667,7 @@ index 0000000..368a9e1
 +#define SDR5_BATT_ADC_CHAN 1
 +/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 +#define SDR5_ENC_A       5  /* IO5 */
-+#define SDR5_ENC_B       6  /* IO6 */
++#define SDR5_ENC_B       7  /* IO7 - strapping pin; B line stuck low on IO6 */
 +#define SDR5_ENC_SW      0  /* IO0 - RTC GPIO: can wake from deep sleep */
 +/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
 + * this GPIO (LEDC PWM tone). IO1. */
