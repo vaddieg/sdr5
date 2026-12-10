@@ -387,8 +387,13 @@ static void colours_init(void) {
 
 /* Battery icon in the status bar: a small cell with a fill proportional to
  * state of charge, colour-coded by level. Drawn per row like the text. */
-/* Battery icon in the top-right corner of the status bar; FPS sits under it. */
+/* Battery icon in the top-right corner of the status bar; FPS sits under it.
+ * The mini's rounded corner eats the right edge, so sit 20 px in there. */
+#ifdef CONFIG_SDR5_BOARD_MINI
+#define BAT_X0 (W - BAT_W - BAT_NUB - 8 - 20)
+#else
 #define BAT_X0 (W - BAT_W - BAT_NUB - 8)
+#endif
 #define BAT_Y0 2
 #define BAT_W  16
 #define BAT_H  6
@@ -1026,8 +1031,10 @@ static void build_text(void) {
         snprintf(b, sizeof(b), "GAIN %u", gain_steps[app->gain_idx]);
     text_add(156, 2, 1, c_accent, b);
 
+#ifndef CONFIG_SDR5_BOARD_MINI
     snprintf(b, sizeof(b), "REF %+d", ref_steps[app->ref_idx]);
     text_add(208, 2, 1, c_text, b);
+#endif
 
     /* RF filter chain on the second row. */
     int bw = bw_values[app->bw_idx];
