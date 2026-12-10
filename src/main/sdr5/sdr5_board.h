@@ -45,13 +45,14 @@
 #define SDR5_DISPLAY_RST 9  /* IO9 */
 
 /* ST7789V 1.69", landscape 280x240. The controller RAM is 240x320 but only
- * 280x240 of it is bonded, so the framebuffer window starts 20 rows in
- * (portrait coordinates); with MADCTL 0xA0 that yields 280 wide x 240 tall. */
+ * 280x240 of it is bonded (portrait rows 20..299). With MADCTL 0xA0 the
+ * portrait row axis becomes the landscape x axis, so the 20-row offset is a
+ * CASET (x) offset, not a RASET (y) offset. Verified on the panel 2026-12-10: */
 #define LCD_WIDTH    280
 #define LCD_HEIGHT   240
 #define LCD_MADCTL   0xA0
-#define LCD_X_OFFSET 0
-#define LCD_Y_OFFSET 20
+#define LCD_X_OFFSET 20
+#define LCD_Y_OFFSET 0
 
 #else
 /* ---------- Board A: XIAO ESP32-C5 (default) ---------- */

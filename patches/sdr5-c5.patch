@@ -496,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..08897fa
+index 0000000..a699fea
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1985 @@
+@@ -0,0 +1,1990 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1502,13 +1502,18 @@ index 0000000..08897fa
 +
 +static void build_text(void) {
 +    char b[24];
++#ifdef CONFIG_SDR5_BOARD_MINI
++    const int fx = 14; /* clear the rounded corner of the 1.69" panel */
++#else
++    const int fx = 4;
++#endif
 +    app->ntext = 0;
 +    bool tuning = app->target_mhz != app->tuned_mhz;
 +    snprintf(b, sizeof(b), "%u", app->target_mhz);
-+    text_add(4, 3, 2, tuning ? c_peak : c_text, b);
-+    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
++    text_add(fx, 3, 2, tuning ? c_peak : c_text, b);
++    text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
 +    if (app->tune_speed >= 10)
-+        text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
++        text_add(fx + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 +
 +    char spb[8];
 +    snprintf(b, sizeof(b), "%s %s", rate_is_sweep() ? "SWEEP" : "SPAN",
@@ -2624,10 +2629,10 @@ index 0000000..bc5653a
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..4544262
+index 0000000..368a9e1
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,90 @@
 +#pragma once
 +/* sdr5 hardware map. Two boards, one codebase (Kconfig: SDR5_BOARD_XIAO /
 + * SDR5_BOARD_MINI, default XIAO):
@@ -2675,13 +2680,14 @@ index 0000000..4544262
 +#define SDR5_DISPLAY_RST 9  /* IO9 */
 +
 +/* ST7789V 1.69", landscape 280x240. The controller RAM is 240x320 but only
-+ * 280x240 of it is bonded, so the framebuffer window starts 20 rows in
-+ * (portrait coordinates); with MADCTL 0xA0 that yields 280 wide x 240 tall. */
++ * 280x240 of it is bonded (portrait rows 20..299). With MADCTL 0xA0 the
++ * portrait row axis becomes the landscape x axis, so the 20-row offset is a
++ * CASET (x) offset, not a RASET (y) offset. Verified on the panel 2026-12-10: */
 +#define LCD_WIDTH    280
 +#define LCD_HEIGHT   240
 +#define LCD_MADCTL   0xA0
-+#define LCD_X_OFFSET 0
-+#define LCD_Y_OFFSET 20
++#define LCD_X_OFFSET 20
++#define LCD_Y_OFFSET 0
 +
 +#else
 +/* ---------- Board A: XIAO ESP32-C5 (default) ---------- */

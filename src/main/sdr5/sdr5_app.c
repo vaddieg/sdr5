@@ -1000,13 +1000,18 @@ static void menu_text(void) {
 
 static void build_text(void) {
     char b[24];
+#ifdef CONFIG_SDR5_BOARD_MINI
+    const int fx = 14; /* clear the rounded corner of the 1.69" panel */
+#else
+    const int fx = 4;
+#endif
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
     snprintf(b, sizeof(b), "%u", app->target_mhz);
-    text_add(4, 3, 2, tuning ? c_peak : c_text, b);
-    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+    text_add(fx, 3, 2, tuning ? c_peak : c_text, b);
+    text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
     if (app->tune_speed >= 10)
-        text_add(4 + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
+        text_add(fx + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
 
     char spb[8];
     snprintf(b, sizeof(b), "%s %s", rate_is_sweep() ? "SWEEP" : "SPAN",

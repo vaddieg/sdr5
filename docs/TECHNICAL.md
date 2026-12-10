@@ -61,21 +61,24 @@ Board data extracted from the schematic (`docs/c5mini.png`):
 - No PSRAM; **IO11/IO12 are not broken out** (encoder A/B must move).
 - Strapping pins on the C5: GPIO7/25/26/27/28 — avoid, so IO7 is unused.
 
-Board B pin map (as implemented in `src/main/sdr5/sdr5_board.h`):
+Board B pin map (as implemented in `src/main/sdr5/sdr5_board.h`). The 1.69"
+module's header is labelled `GND VCC SCL SDA RES DC CS BLK`; **`SCL` and `SDA`
+are the SPI clock and data, not I2C** (the same misleading labelling as the
+larger panel — wire by function, not by name):
 
-| Signal | Board B GPIO | Note |
-| --- | --- | --- |
-| SPI SCK | IO4 | |
-| SPI MOSI | IO3 | |
-| LCD CS | IO10 | |
-| LCD DC | IO8 | |
-| LCD RST | IO9 | |
-| Backlight | IO15 | |
-| Encoder A | IO5 | |
-| Encoder B | IO6 | |
-| Encoder SW | IO0 | kept: RTC GPIO, wakes from deep sleep |
-| Buzzer | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
-| Battery sense | IO2 | ADC1_CH1 (verified in IDF `soc/esp32c5` adc_channel.h); add 2:1 divider (2×100k); no load switch |
+| Signal | Display pin | Board B GPIO | Note |
+| --- | --- | --- | --- |
+| SPI clock (SCK) | SCL | IO4 | "SCL" = SPI clock |
+| SPI data (MOSI) | SDA | IO3 | "SDA" = SPI data |
+| LCD CS | CS | IO10 | |
+| LCD DC | DC | IO8 | |
+| LCD RST | RES | IO9 | |
+| Backlight | BLK | IO15 | anode; cathode to GND (1 kΩ if needed) |
+| Encoder A | — | IO5 | EC11 A |
+| Encoder B | — | IO6 | EC11 B |
+| Encoder SW | — | IO0 | kept: RTC GPIO, wakes from deep sleep |
+| Buzzer | — | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
+| Battery sense | — | IO2 | ADC1_CH1 (verified in IDF `soc/esp32c5` adc_channel.h); add 2:1 divider (2×100k); no load switch |
 
 Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
 button), RXD/TXD (UART0).
@@ -93,7 +96,9 @@ Notes and decisions:
   `SDR5_BOARD_MINI`), set by the matching `sdkconfig.defaults` and a `build.sh`
   variant — no runtime detection (the pins differ).
 - **Display offsets**: the 1.69" panel's controller RAM is 240×320 but only
-  280×240 is bonded → `LCD_Y_OFFSET 20` (row offset in the ST7789 init).
+  280×240 is bonded (portrait rows 20..299). With MADCTL 0xA0 the portrait
+  row axis becomes the landscape x axis, so the offset is `LCD_X_OFFSET 20`
+  (CASET), not a RASET offset — verified on the panel (2026-12-10).
   `W`/`H` are per-board macros; the battery icon and splash text are derived
   from `W` (the splash subtitle is shortened for the 280-wide panel).
 - **Feature matrix**: everything in the app is shared; the battery path is
