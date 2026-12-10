@@ -496,7 +496,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..a699fea
+index 0000000..431b02c
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1990 @@
@@ -647,25 +647,25 @@ index 0000000..a699fea
 +static const preset_t presets[] = {
 +    /* 2.4 GHz: the whole-band HUNT preset already spans ch 1-13; ch 6 (2437)
 +     * is the most common single channel. */
-+    {2442, 0, "ISM 2.4 GHZ", "WHOLE BAND", DET_HUNT},
-+    {2437, 1, "WIFI CH 6", "2.4 MID", DET_WIDE},
++    {2442, 4, "ISM 2.4 GHZ", "WHOLE BAND", DET_HUNT},
++    {2437, 3, "WIFI CH 6", "2.4 MID", DET_WIDE},
 +    /* 5 GHz: one representative per distinct sub-band, incl. the DFS bands
 +     * (ch 52 UNII-2e, ch 100 UNII-2) and UNII-3. 40 MHz span covers the
 +     * channel and its neighbours. */
-+    {5180, 1, "WIFI 36", "UNII-1", DET_WIDE},
-+    {5260, 1, "WIFI 52", "UNII-2E DFS", DET_RADAR},
-+    {5500, 1, "WIFI 100", "UNII-2 DFS", DET_RADAR},
-+    {5745, 1, "WIFI 149", "UNII-3", DET_WIDE},
-+    {5805, 1, "WIFI 161", "UNII-3 HI", DET_WIDE},
-+    {2402, 3, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
-+    {2426, 3, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
-+    {2480, 3, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
-+    {2425, 3, "ZIGBEE 15", "SMART HOME", DET_NARROW},
-+    {2450, 3, "ZIGBEE 20", "SMART HOME", DET_NARROW},
-+    {2475, 3, "ZIGBEE 25", "SMART HOME", DET_NARROW},
-+    {2332, 1, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
-+    {2492, 3, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
-+    {2405, 3, "QO-100 UP", "HAM SAT", DET_NARROW},
++    {5180, 3, "WIFI 36", "UNII-1", DET_WIDE},
++    {5260, 3, "WIFI 52", "UNII-2E DFS", DET_RADAR},
++    {5500, 3, "WIFI 100", "UNII-2 DFS", DET_RADAR},
++    {5745, 3, "WIFI 149", "UNII-3", DET_WIDE},
++    {5805, 3, "WIFI 161", "UNII-3 HI", DET_WIDE},
++    {2402, 1, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
++    {2426, 1, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
++    {2480, 1, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
++    {2425, 1, "ZIGBEE 15", "SMART HOME", DET_NARROW},
++    {2450, 1, "ZIGBEE 20", "SMART HOME", DET_NARROW},
++    {2475, 1, "ZIGBEE 25", "SMART HOME", DET_NARROW},
++    {2332, 3, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
++    {2492, 1, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
++    {2405, 1, "QO-100 UP", "HAM SAT", DET_NARROW},
 +    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
 +    {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
 +    {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
