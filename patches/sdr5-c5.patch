@@ -496,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..df6e8bd
+index 0000000..936222c
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1997 @@
+@@ -0,0 +1,1998 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1559,9 +1559,10 @@ index 0000000..df6e8bd
 +
 +    if (app->msg_until_ms > now_ms())
 +        text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
-+    /* FPS under the battery icon (top-right). */
++    /* FPS under the battery icon (top-right); stays at the right edge even
++     * on the mini, where the icon itself sits inboard of the corner. */
 +    snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
-+    text_add(BAT_X0 + BAT_W + BAT_NUB - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
++    text_add(W - 8 - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
 +
 +    if (app->menu_open) {
 +        menu_text();

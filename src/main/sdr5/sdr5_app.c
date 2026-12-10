@@ -1057,9 +1057,10 @@ static void build_text(void) {
 
     if (app->msg_until_ms > now_ms())
         text_add(W - 10 - text_width(app->msg, 1), 11, 1, c_peak, app->msg);
-    /* FPS under the battery icon (top-right). */
+    /* FPS under the battery icon (top-right); stays at the right edge even
+     * on the mini, where the icon itself sits inboard of the corner. */
     snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
-    text_add(BAT_X0 + BAT_W + BAT_NUB - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
+    text_add(W - 8 - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
 
     if (app->menu_open) {
         menu_text();
