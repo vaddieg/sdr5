@@ -496,7 +496,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..0bd2373
+index 0000000..2f4b9b8
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,2135 @@
@@ -1527,7 +1527,7 @@ index 0000000..0bd2373
 +static void build_text(void) {
 +    char b[24];
 +#ifdef CONFIG_SDR5_BOARD_MINI
-+    const int fx = 14; /* clear the rounded corner of the 1.69" panel */
++    const int fx = 19; /* clear the rounded corner of the 1.69" panel */
 +#else
 +    const int fx = 4;
 +#endif

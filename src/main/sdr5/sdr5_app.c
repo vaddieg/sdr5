@@ -1025,7 +1025,7 @@ static void menu_text(void) {
 static void build_text(void) {
     char b[24];
 #ifdef CONFIG_SDR5_BOARD_MINI
-    const int fx = 14; /* clear the rounded corner of the 1.69" panel */
+    const int fx = 19; /* clear the rounded corner of the 1.69" panel */
 #else
     const int fx = 4;
 #endif
