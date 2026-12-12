@@ -39,6 +39,7 @@
 #include "sdr5_encoder.h"
 #include "sdr5_font.h"
 #include "sdr5_rx.h"
+#include "sdr5_scan.h"
 #include "sdr5_stream.h"
 
 static const char *TAG = "sdr5";
@@ -216,6 +217,7 @@ typedef enum {
     ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
+    ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -246,6 +248,11 @@ typedef struct {
     unsigned pending_freq;      /* centre MHz */
     unsigned pending_span_idx;  /* index into rates[] */
     unsigned pending_gain;      /* 0..80 or 255=AGC */
+    /* Wi-Fi SSID scan (menu WI-FI SCAN / host SCAN): radio handed to the
+     * Wi-Fi driver, then restored to the burst RX path when the scan lands. */
+    bool scan_active;          /* a scan was started; waiting for it to land */
+    bool scan_have;            /* a completed scan's results should be drawn */
+    bool scan_host;            /* the scan was host-driven -> reply over USB */
     /* view */
     int ref_idx;
     int bright_idx;
@@ -290,6 +297,7 @@ typedef struct {
     float snap_gain;
     bool grid_row[SPEC_H];
     uint8_t marker[W]; /* 1 minor (Wi-Fi channel), 2 major (1/6/11), 3 centre */
+    uint8_t apmark[W]; /* 1 = a scanned Wi-Fi network sits at this column */
     uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
     uint16_t palette[256];
     /* stats */
@@ -857,6 +865,7 @@ static void render_row(int y, uint16_t *row, void *ctx) {
                 c = c_marker;
             else if (grid)
                 c = c_grid;
+            if (app->apmark[x] && h > 2) c = c_peak; /* scanned network marker */
             if (h <= app->fill_h[x]) c = c_fill;
             if (h > app->line_lo[x] && h <= app->line_hi[x]) c = c_line;
             if (h == app->peak_px[x] || h == app->peak_px[x] + 1) c = c_peak;
@@ -985,6 +994,9 @@ static void menu_text(void) {
             case ITEM_DETECT:
                 snprintf(item, sizeof(item), "DETECT: %s", det_names[app->detect]);
                 break;
+            case ITEM_SCAN:
+                snprintf(item, sizeof(item), "WI-FI SCAN");
+                break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1083,6 +1095,32 @@ static void build_text(void) {
             int x = freq_to_x((float)f[i]);
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
+        }
+    }
+    /* Detected Wi-Fi networks (from a SCAN): a marker line + SSID at each
+     * network's channel frequency, within the current span. */
+    memset(app->apmark, 0, sizeof(app->apmark));
+    if (app->scan_have) {
+        int n = sdr5_scan_count();
+        int shown = 0;
+        for (int i = 0; i < n; i++) {
+            sdr5_ap_t ap;
+            if (!sdr5_scan_ap(i, &ap)) continue;
+            if (ap.freq_mhz <= 0) continue;
+            int x = freq_to_x((float)ap.freq_mhz);
+            if (x < 0) continue;
+            app->apmark[x] = 1; /* marker line for every in-range network */
+            if (shown >= 12) continue; /* cap the labels to keep it readable */
+            char lab[24];
+            const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
+            snprintf(lab, sizeof(lab), "%.*s", (int)(sizeof(lab) - 1), sid);
+            /* keep the label on-screen */
+            int lx = x + 1;
+            int lw = text_width(lab, 1);
+            if (lx + lw >= W) lx = W - lw - 1;
+            if (lx < 0) lx = 0;
+            text_add(lx, SPEC_Y + 2, 1, c_peak, lab);
+            shown++;
         }
     }
     /* Frequency labels */
@@ -1551,6 +1589,18 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->pending_capture = true;
         return SDR5_ACK_OK;
     }
+    case SDR5_CMD_SCAN: {
+        /* Start a Wi-Fi SSID scan; the result is streamed back as an S5S1 frame
+         * when it lands (the live display is held meanwhile). */
+        if (app->scan_active) return SDR5_ACK_ERR_PARAM; /* already scanning */
+        if (!sdr5_scan_start()) return SDR5_ACK_ERR_PARAM;
+        app->scan_active = true;
+        app->scan_have = false;
+        app->scan_host = true;
+        app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
     default:
         return SDR5_ACK_ERR_PARAM;
     }
@@ -1711,6 +1761,19 @@ static void handle_menu(encoder_t *e) {
                 app->detect = (app->detect + 1) % DET_COUNT;
                 app->redraw_full = true;
                 break;
+            case ITEM_SCAN:
+                /* Kick off an SSID scan; the main loop shows "SCANNING..." and
+                 * then draws the networks on the spectrum. */
+                app->menu_open = false;
+                app->scan_host = false; /* a button press, not a host command */
+                if (!sdr5_scan_start())
+                    show_message("SCAN BUSY");
+                else {
+                    app->scan_active = true;
+                    app->scan_have = false;
+                    app->redraw_full = true;
+                }
+                break;
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -1769,6 +1832,7 @@ void sdr5_app_run(void) {
         ESP_LOGE(TAG, "out of memory for DSP buffers");
         abort();
     }
+    sdr5_scan_init(); /* Wi-Fi SSID scan (menu + host SCAN command) */
     build_palette();
     upres_load(); /* restore the 8 user preset slots from flash */
     app->rate_idx = 4;  /* 80 MHz span (default) */
@@ -1838,9 +1902,12 @@ void sdr5_app_run(void) {
             app->redraw_full = true;
         }
 
-        if (app->menu_open)
+        if (app->scan_active) {
+            /* A scan owns the radio; hold the last picture up and show status.
+             * Handled fully below (no encoder retune, no capture). */
+        } else if (app->menu_open) {
             handle_menu(&e);
-        else if (app->guard_mode) {
+        } else if (app->guard_mode) {
             if (e.released)
                 set_guard_mode(false);    /* short press: exit guard */
         } else if (!app->usb_mode)
@@ -1855,6 +1922,38 @@ void sdr5_app_run(void) {
         sdr5_control_poll(); /* read the USB RX into the ring (no-op if nothing pending) */
         sdr5_cmd_t hcmd;
         while (sdr5_control_take(&hcmd)) sdr5_control_ack(hcmd.id, (uint8_t)apply_host_cmd(&hcmd));
+
+        /* Wi-Fi SSID scan: it owns the radio, so no live capture meanwhile. When
+         * it lands, restore the burst RX path, show the networks, and (if a host
+         * asked) stream the results back as an S5S1 frame. */
+        if (app->scan_active) {
+            sdr5_scan_state_t st = sdr5_scan_state();
+            if (st == SDR5_SCAN_DONE || st == SDR5_SCAN_ERROR) {
+                app->scan_active = false;
+                sdr_tune(app->tuned_mhz); /* re-establish the burst RX path */
+                vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
+                sdr5_scan_finish();          /* re-enable promiscuous RX */
+                if (st == SDR5_SCAN_DONE) {
+                    app->scan_have = true;
+                    char m[24];
+                    snprintf(m, sizeof(m), "%d NETWORKS", sdr5_scan_count());
+                    show_message(m);
+                } else {
+                    app->scan_have = false;
+                    show_message("SCAN FAILED");
+                }
+                if (app->scan_host) sdr5_scan_frame(st == SDR5_SCAN_DONE ? 0 : 1);
+                app->redraw_full = true;
+            } else {
+                app->ntext = 0;
+                text_add(16, 88, 3, c_accent, "SCANNING...");
+                text_add(16, 120, 1, c_dim, "LOOKING FOR WI-FI NETWORKS");
+                text_add(16, 136, 1, c_dim, "2.4 GHZ + 5 GHZ");
+                lcd_draw_rows(0, H, splash_row, NULL);
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
 
         /* Host-driven capture: run the pending ACQUIRE now (blocking), then
          * return to the listening screen (or the live display if USB mode was off). */

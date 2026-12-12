@@ -24,6 +24,14 @@
  *           The device retunes to the given parameters, then captures exactly
  *           n_frames spectrum frames and streams them as S5D1 records, then
  *           stops. Streaming is otherwise off and never runs continuously.
+ *   SCAN       0x08  arg = none
+ *           Start a Wi-Fi SSID scan (2.4 + 5 GHz). The device holds the live
+ *           display while it runs, then streams the results as an S5S1 frame:
+ *             "S5S1" | status u8 | count u8
+ *              [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]*
+ *              | crc32 u32 LE        (crc over the bytes after the magic)
+ *           status 0 = ok, 1 = error/failed. auth is a wifi_auth_mode_t value
+ *           (0 open, 1 WEP, 2 WPA, 3 WPA2, 4 WPA/WPA2, 5 WPA2-ent, 6 WPA3).
  */
 
 #define SDR5_CMD_SET_FREQ   0x01
@@ -32,6 +40,7 @@
 #define SDR5_CMD_SET_RUN    0x04
 #define SDR5_CMD_SET_USB    0x07
 #define SDR5_CMD_ACQUIRE    0x06
+#define SDR5_CMD_SCAN       0x08
 
 #define SDR5_ACK_OK         0
 #define SDR5_ACK_ERR_PARAM  1

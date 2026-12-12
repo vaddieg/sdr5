@@ -23,6 +23,7 @@ CMD_SET_GAIN = 0x03
 CMD_SET_RUN = 0x04
 CMD_ACQUIRE = 0x06
 CMD_SET_USB = 0x07
+CMD_SCAN = 0x08
 
 # Span index -> MHz (must match rates[] order in sdr5_app.c)
 SPAN_TABLE = [5.0, 10.0, 20.0, 40.0, 80.0, 240.0, 480.0, 960.0, 1920.0]
@@ -31,6 +32,57 @@ SPAN_TABLE = [5.0, 10.0, 20.0, 40.0, 80.0, 240.0, 480.0, 960.0, 1920.0]
 def _command(cmd: int, args: bytes) -> bytes:
     body = bytes([cmd, len(args)]) + args
     return b"S5C1" + body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def _scan_auth_str(auth: int) -> str:
+    return {0: "OPEN", 1: "WEP", 2: "WPA", 3: "WPA2", 4: "WPA/WPA2", 5: "WPA2-ENT",
+            6: "WPA3", 7: "WPA2/WPA3", 8: "WAPI", 9: "OWE", 10: "WPA3-192", 13: "DPP",
+            14: "WPA3-ENT", 15: "WPA2/3-ENT", 16: "WPA-ENT"}.get(auth, "-")
+
+
+def _channel_freq(ch: int) -> float:
+    if 1 <= ch <= 13:
+        return 2407 + 5 * ch
+    if ch == 14:
+        return 2484.0
+    if 36 <= ch <= 165:
+        return 5000 + 5 * ch
+    return 0.0
+
+
+def _valid_scan_frame(buf: bytearray, i: int):
+    """Parse an S5S1 frame at i. Return (status, [ap dict]) or None if incomplete."""
+    if buf[i:i + 4] != b"S5S1":
+        return None
+    if len(buf) < i + 6:
+        return None
+    status = buf[i + 4]
+    count = buf[i + 5]
+    o = i + 6
+    aps = []
+    for _ in range(count):
+        if o >= len(buf):
+            return None
+        sl = buf[o]
+        o += 1
+        if o + sl + 3 > len(buf):
+            return None
+        ssid = bytes(buf[o:o + sl]).decode("utf-8", "replace")
+        o += sl
+        channel = buf[o]
+        rssi = buf[o + 1] if buf[o + 1] < 128 else buf[o + 1] - 256
+        auth = buf[o + 2]
+        o += 3
+        aps.append({"ssid": ssid, "channel": channel,
+                    "freq_mhz": _channel_freq(channel), "rssi": rssi,
+                    "auth": auth, "auth_str": _scan_auth_str(auth)})
+    total = o + 4
+    if len(buf) < total:
+        return None
+    crc = int.from_bytes(buf[total - 4:total], "little")
+    if (zlib.crc32(bytes(buf[i:total - 4])) & 0xFFFFFFFF) != crc:
+        return None
+    return status, aps, total - i
 
 
 def _valid_frame(buf: bytearray, i: int):
@@ -139,6 +191,38 @@ class SdrLink:
 
     def set_run(self, run: bool) -> int:
         return self._send_command(CMD_SET_RUN, bytes([1 if run else 0]))
+
+    def scan(self, timeout: float = 15.0):
+        """Start a Wi-Fi SSID scan and wait for the S5S1 result frame.
+        Returns (status, [ap dict]) or (status, None) on no ack/timeout."""
+        import time as _t
+        if not self._ser:
+            return (1, None)
+        status = self._send_command(CMD_SCAN, b"", retries=4, wait=0.4)
+        if status == -1:
+            return (1, None)
+        ser = self._ser
+        buf = bytearray()
+        deadline = _t.time() + timeout
+        while _t.time() < deadline:
+            try:
+                d = ser.read(8192)
+            except Exception:
+                break
+            if d:
+                buf += d
+            i = buf.find(b"S5S1")
+            if i != -1:
+                if i > 0:
+                    del buf[:i]
+                res = _valid_scan_frame(buf, 0)
+                if res is None:
+                    if len(buf) > 4000:
+                        del buf[:]
+                    continue
+                return (res[0], res[1])
+            _t.sleep(0.01)
+        return (status if status != -1 else 1, None)
 
     # ---- capture ----
     def acquire_burst(self, n_frames: int, mhz: int, span_index: int, gain,

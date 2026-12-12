@@ -20,3 +20,8 @@
 void sdr_stream_enable(bool on);
 bool sdr_stream_enabled(void);
 void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, unsigned span_mhz);
+
+/* Wi-Fi SSID scan results ("S5S1"), one record carrying the scanned network
+ * list. status 0 = ok, 1 = error. Reads the current scan results (from
+ * sdr5_scan.c) and streams one record if a host is attached. */
+void sdr5_scan_frame(uint8_t status);

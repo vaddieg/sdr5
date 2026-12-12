@@ -11,7 +11,7 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..60eba7f 100644
+index bb82010..a9a3c4b 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
@@ -34,7 +34,7 @@ index bb82010..60eba7f 100644
 +    if(NOT IDF_TARGET STREQUAL "esp32c5")
 +        message(FATAL_ERROR "ESP_SDR_SDR5 requires ESP32-C5")
 +    endif()
-+    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_stream.c")
++    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_scan.c" "sdr5/sdr5_stream.c")
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -496,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..5ce9805
+index 0000000..59617f9
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,1998 @@
+@@ -0,0 +1,2097 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -541,6 +541,7 @@ index 0000000..5ce9805
 +#include "sdr5_encoder.h"
 +#include "sdr5_font.h"
 +#include "sdr5_rx.h"
++#include "sdr5_scan.h"
 +#include "sdr5_stream.h"
 +
 +static const char *TAG = "sdr5";
@@ -718,6 +719,7 @@ index 0000000..5ce9805
 +    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
 +    ITEM_GUARD, /* guard the current freq+span for a steady signal */
 +    ITEM_DETECT, /* which detection pattern guard mode uses */
++    ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
 +    ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
 +    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
 +    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -748,6 +750,11 @@ index 0000000..5ce9805
 +    unsigned pending_freq;      /* centre MHz */
 +    unsigned pending_span_idx;  /* index into rates[] */
 +    unsigned pending_gain;      /* 0..80 or 255=AGC */
++    /* Wi-Fi SSID scan (menu WI-FI SCAN / host SCAN): radio handed to the
++     * Wi-Fi driver, then restored to the burst RX path when the scan lands. */
++    bool scan_active;          /* a scan was started; waiting for it to land */
++    bool scan_have;            /* a completed scan's results should be drawn */
++    bool scan_host;            /* the scan was host-driven -> reply over USB */
 +    /* view */
 +    int ref_idx;
 +    int bright_idx;
@@ -792,6 +799,7 @@ index 0000000..5ce9805
 +    float snap_gain;
 +    bool grid_row[SPEC_H];
 +    uint8_t marker[W]; /* 1 minor (Wi-Fi channel), 2 major (1/6/11), 3 centre */
++    uint8_t apmark[W]; /* 1 = a scanned Wi-Fi network sits at this column */
 +    uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
 +    uint16_t palette[256];
 +    /* stats */
@@ -1359,6 +1367,7 @@ index 0000000..5ce9805
 +                c = c_marker;
 +            else if (grid)
 +                c = c_grid;
++            if (app->apmark[x] && h > 2) c = c_peak; /* scanned network marker */
 +            if (h <= app->fill_h[x]) c = c_fill;
 +            if (h > app->line_lo[x] && h <= app->line_hi[x]) c = c_line;
 +            if (h == app->peak_px[x] || h == app->peak_px[x] + 1) c = c_peak;
@@ -1487,6 +1496,9 @@ index 0000000..5ce9805
 +            case ITEM_DETECT:
 +                snprintf(item, sizeof(item), "DETECT: %s", det_names[app->detect]);
 +                break;
++            case ITEM_SCAN:
++                snprintf(item, sizeof(item), "WI-FI SCAN");
++                break;
 +            case ITEM_SOUND:
 +                snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
 +                break;
@@ -1585,6 +1597,32 @@ index 0000000..5ce9805
 +            int x = freq_to_x((float)f[i]);
 +            if (x < 0) continue;
 +            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
++        }
++    }
++    /* Detected Wi-Fi networks (from a SCAN): a marker line + SSID at each
++     * network's channel frequency, within the current span. */
++    memset(app->apmark, 0, sizeof(app->apmark));
++    if (app->scan_have) {
++        int n = sdr5_scan_count();
++        int shown = 0;
++        for (int i = 0; i < n; i++) {
++            sdr5_ap_t ap;
++            if (!sdr5_scan_ap(i, &ap)) continue;
++            if (ap.freq_mhz <= 0) continue;
++            int x = freq_to_x((float)ap.freq_mhz);
++            if (x < 0) continue;
++            app->apmark[x] = 1; /* marker line for every in-range network */
++            if (shown >= 12) continue; /* cap the labels to keep it readable */
++            char lab[24];
++            const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
++            snprintf(lab, sizeof(lab), "%.*s", (int)(sizeof(lab) - 1), sid);
++            /* keep the label on-screen */
++            int lx = x + 1;
++            int lw = text_width(lab, 1);
++            if (lx + lw >= W) lx = W - lw - 1;
++            if (lx < 0) lx = 0;
++            text_add(lx, SPEC_Y + 2, 1, c_peak, lab);
++            shown++;
 +        }
 +    }
 +    /* Frequency labels */
@@ -2053,6 +2091,18 @@ index 0000000..5ce9805
 +        app->pending_capture = true;
 +        return SDR5_ACK_OK;
 +    }
++    case SDR5_CMD_SCAN: {
++        /* Start a Wi-Fi SSID scan; the result is streamed back as an S5S1 frame
++         * when it lands (the live display is held meanwhile). */
++        if (app->scan_active) return SDR5_ACK_ERR_PARAM; /* already scanning */
++        if (!sdr5_scan_start()) return SDR5_ACK_ERR_PARAM;
++        app->scan_active = true;
++        app->scan_have = false;
++        app->scan_host = true;
++        app->menu_open = false;
++        app->redraw_full = true;
++        return SDR5_ACK_OK;
++    }
 +    default:
 +        return SDR5_ACK_ERR_PARAM;
 +    }
@@ -2213,6 +2263,19 @@ index 0000000..5ce9805
 +                app->detect = (app->detect + 1) % DET_COUNT;
 +                app->redraw_full = true;
 +                break;
++            case ITEM_SCAN:
++                /* Kick off an SSID scan; the main loop shows "SCANNING..." and
++                 * then draws the networks on the spectrum. */
++                app->menu_open = false;
++                app->scan_host = false; /* a button press, not a host command */
++                if (!sdr5_scan_start())
++                    show_message("SCAN BUSY");
++                else {
++                    app->scan_active = true;
++                    app->scan_have = false;
++                    app->redraw_full = true;
++                }
++                break;
 +            case ITEM_SOUND:
 +                app->sound_on = !app->sound_on;
 +                sdr5_buzzer_set_enabled(app->sound_on);
@@ -2271,6 +2334,7 @@ index 0000000..5ce9805
 +        ESP_LOGE(TAG, "out of memory for DSP buffers");
 +        abort();
 +    }
++    sdr5_scan_init(); /* Wi-Fi SSID scan (menu + host SCAN command) */
 +    build_palette();
 +    upres_load(); /* restore the 8 user preset slots from flash */
 +    app->rate_idx = 4;  /* 80 MHz span (default) */
@@ -2340,9 +2404,12 @@ index 0000000..5ce9805
 +            app->redraw_full = true;
 +        }
 +
-+        if (app->menu_open)
++        if (app->scan_active) {
++            /* A scan owns the radio; hold the last picture up and show status.
++             * Handled fully below (no encoder retune, no capture). */
++        } else if (app->menu_open) {
 +            handle_menu(&e);
-+        else if (app->guard_mode) {
++        } else if (app->guard_mode) {
 +            if (e.released)
 +                set_guard_mode(false);    /* short press: exit guard */
 +        } else if (!app->usb_mode)
@@ -2357,6 +2424,38 @@ index 0000000..5ce9805
 +        sdr5_control_poll(); /* read the USB RX into the ring (no-op if nothing pending) */
 +        sdr5_cmd_t hcmd;
 +        while (sdr5_control_take(&hcmd)) sdr5_control_ack(hcmd.id, (uint8_t)apply_host_cmd(&hcmd));
++
++        /* Wi-Fi SSID scan: it owns the radio, so no live capture meanwhile. When
++         * it lands, restore the burst RX path, show the networks, and (if a host
++         * asked) stream the results back as an S5S1 frame. */
++        if (app->scan_active) {
++            sdr5_scan_state_t st = sdr5_scan_state();
++            if (st == SDR5_SCAN_DONE || st == SDR5_SCAN_ERROR) {
++                app->scan_active = false;
++                sdr_tune(app->tuned_mhz); /* re-establish the burst RX path */
++                vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
++                sdr5_scan_finish();          /* re-enable promiscuous RX */
++                if (st == SDR5_SCAN_DONE) {
++                    app->scan_have = true;
++                    char m[24];
++                    snprintf(m, sizeof(m), "%d NETWORKS", sdr5_scan_count());
++                    show_message(m);
++                } else {
++                    app->scan_have = false;
++                    show_message("SCAN FAILED");
++                }
++                if (app->scan_host) sdr5_scan_frame(st == SDR5_SCAN_DONE ? 0 : 1);
++                app->redraw_full = true;
++            } else {
++                app->ntext = 0;
++                text_add(16, 88, 3, c_accent, "SCANNING...");
++                text_add(16, 120, 1, c_dim, "LOOKING FOR WI-FI NETWORKS");
++                text_add(16, 136, 1, c_dim, "2.4 GHZ + 5 GHZ");
++                lcd_draw_rows(0, H, splash_row, NULL);
++            }
++            vTaskDelay(pdMS_TO_TICKS(5));
++            continue;
++        }
 +
 +        /* Host-driven capture: run the pending ACQUIRE now (blocking), then
 +         * return to the listening screen (or the live display if USB mode was off). */
@@ -2956,10 +3055,10 @@ index 0000000..3984f6d
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..553e637
+index 0000000..4638cfc
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,60 @@
 +#ifndef SDR5_CONTROL_H
 +#define SDR5_CONTROL_H
 +
@@ -2986,6 +3085,14 @@ index 0000000..553e637
 + *           The device retunes to the given parameters, then captures exactly
 + *           n_frames spectrum frames and streams them as S5D1 records, then
 + *           stops. Streaming is otherwise off and never runs continuously.
++ *   SCAN       0x08  arg = none
++ *           Start a Wi-Fi SSID scan (2.4 + 5 GHz). The device holds the live
++ *           display while it runs, then streams the results as an S5S1 frame:
++ *             "S5S1" | status u8 | count u8
++ *              [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]*
++ *              | crc32 u32 LE        (crc over the bytes after the magic)
++ *           status 0 = ok, 1 = error/failed. auth is a wifi_auth_mode_t value
++ *           (0 open, 1 WEP, 2 WPA, 3 WPA2, 4 WPA/WPA2, 5 WPA2-ent, 6 WPA3).
 + */
 +
 +#define SDR5_CMD_SET_FREQ   0x01
@@ -2994,6 +3101,7 @@ index 0000000..553e637
 +#define SDR5_CMD_SET_RUN    0x04
 +#define SDR5_CMD_SET_USB    0x07
 +#define SDR5_CMD_ACQUIRE    0x06
++#define SDR5_CMD_SCAN       0x08
 +
 +#define SDR5_ACK_OK         0
 +#define SDR5_ACK_ERR_PARAM  1
@@ -3524,17 +3632,261 @@ index 0000000..13b2176
 +/* Provided by main/sdr5/sdr5_app.c */
 +void sdr5_early_init(void);
 +void sdr5_app_run(void);
+diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
+new file mode 100644
+index 0000000..95a74bd
+--- /dev/null
++++ b/main/sdr5/sdr5_scan.c
+@@ -0,0 +1,170 @@
++#include "sdr5_scan.h"
++
++#include <string.h>
++#include "esp_event.h"
++#include "esp_log.h"
++#include "esp_wifi.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++
++static const char *TAG = "sdr5scan";
++
++static SemaphoreHandle_t s_lock;
++static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
++static sdr5_ap_t s_aps[SDR5_SCAN_MAX];
++static int s_count = 0;
++static bool s_init = false;
++static bool s_host_reply = false; /* set by the app when a host asked for the scan */
++
++int sdr5_channel_freq(int ch) {
++    if (ch >= 1 && ch <= 13) return 2407 + 5 * ch; /* 2412 .. 2472 */
++    if (ch == 14) return 2484;                      /* Japan-only */
++    if (ch >= 36 && ch <= 165) return 5000 + 5 * ch; /* 5 GHz: 5180 .. 5825 */
++    return 0;
++}
++
++const char *sdr5_scan_auth_str(int auth) {
++    switch ((wifi_auth_mode_t)auth) {
++    case WIFI_AUTH_OPEN:              return "OPEN";
++    case WIFI_AUTH_WEP:               return "WEP";
++    case WIFI_AUTH_WPA_PSK:           return "WPA";
++    case WIFI_AUTH_WPA2_PSK:          return "WPA2";
++    case WIFI_AUTH_WPA_WPA2_PSK:      return "WPA/WPA2";
++    case WIFI_AUTH_WPA2_ENTERPRISE:   return "WPA2-ENT";
++    case WIFI_AUTH_WPA3_PSK:          return "WPA3";
++    case WIFI_AUTH_WPA2_WPA3_PSK:     return "WPA2/WPA3";
++    case WIFI_AUTH_OWE:               return "OWE";
++    case WIFI_AUTH_WPA3_ENT_192:      return "WPA3-192";
++    case WIFI_AUTH_DPP:               return "DPP";
++    case WIFI_AUTH_WPA3_ENTERPRISE:   return "WPA3-ENT";
++    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE: return "WPA2/3-ENT";
++    case WIFI_AUTH_WPA_ENTERPRISE:    return "WPA-ENT";
++    default:                          return "-";
++    }
++}
++
++bool sdr5_scan_busy(void) { return s_state == SDR5_SCAN_RUNNING; }
++
++sdr5_scan_state_t sdr5_scan_state(void) { return s_state; }
++
++int sdr5_scan_count(void) {
++    if (s_state != SDR5_SCAN_DONE) return 0;
++    return s_count;
++}
++
++bool sdr5_scan_ap(int i, sdr5_ap_t *out) {
++    if (s_state != SDR5_SCAN_DONE || i < 0 || i >= s_count) return false;
++    *out = s_aps[i];
++    return true;
++}
++
++/* The app sets this before a host-driven scan so it can know whether to send
++ * an S5S1 reply over USB when the scan lands. */
++void sdr5_scan_set_host(bool host) { s_host_reply = host; }
++bool sdr5_scan_host(void) { return s_host_reply; }
++
++/* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
++ * locked buffer and flip the state. No radio work here. */
++static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
++    (void)arg;
++    (void)base;
++    if (id != WIFI_EVENT_SCAN_DONE) return;
++
++    const wifi_event_sta_scan_done_t *ev = (const wifi_event_sta_scan_done_t *)data;
++    if (ev->status != 0) { /* 0 = success, 1 = failure */
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_state = SDR5_SCAN_ERROR;
++        xSemaphoreGive(s_lock);
++        return;
++    }
++
++    uint16_t n = 0;
++    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK) n = 0;
++    uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
++    if (want == 0) {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_count = 0;
++        s_state = SDR5_SCAN_DONE; /* success, just no networks in range */
++        xSemaphoreGive(s_lock);
++        return;
++    }
++
++    /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
++     * get_ap_records() takes the max count in and returns the actual count,
++     * and frees the driver's AP list, so it is called exactly once. */
++    wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
++    uint16_t got = want;
++    if (recs && esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        for (int i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
++            sdr5_ap_t *a = &s_aps[i];
++            int sl = (int)strlen((const char *)recs[i].ssid);
++            if (sl > 32) sl = 32;
++            memcpy(a->ssid, (const char *)recs[i].ssid, (size_t)sl);
++            a->ssid[sl] = 0;
++            a->channel = recs[i].primary;
++            a->freq_mhz = sdr5_channel_freq(recs[i].primary);
++            a->rssi = recs[i].rssi;
++            a->auth = (int)recs[i].authmode;
++            a->hidden = (sl == 0);
++        }
++        s_count = got;
++        s_state = SDR5_SCAN_DONE;
++        xSemaphoreGive(s_lock);
++        ESP_LOGI(TAG, "scan done: %d networks", s_count);
++    } else {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_state = SDR5_SCAN_ERROR;
++        xSemaphoreGive(s_lock);
++    }
++    free(recs);
++}
++
++void sdr5_scan_init(void) {
++    if (s_init) return;
++    s_lock = xSemaphoreCreateMutex();
++    if (!s_lock) {
++        ESP_LOGE(TAG, "no mutex for scan");
++        return;
++    }
++    esp_event_handler_instance_t inst = NULL;
++    esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_wifi_event, NULL, &inst);
++    s_init = true;
++}
++
++bool sdr5_scan_start(void) {
++    if (s_state == SDR5_SCAN_RUNNING) return false;
++
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    s_state = SDR5_SCAN_RUNNING;
++    s_count = 0;
++    xSemaphoreGive(s_lock);
++
++    /* Promiscuous RX (used by the SDR front end) would let the driver treat
++     * beacons as data frames; disable it for a clean scan and re-enable after. */
++    esp_wifi_set_promiscuous(false);
++
++    wifi_scan_config_t cfg = {
++        .show_hidden = true,
++        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
++        .channel = 0, /* all channels (2.4 + 5 GHz) */
++        .scan_time = {.active = {.min = 80, .max = 160}},
++    };
++    esp_err_t e = esp_wifi_scan_start(&cfg, false);
++    if (e != ESP_OK) {
++        esp_wifi_set_promiscuous(true);
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_state = SDR5_SCAN_ERROR;
++        xSemaphoreGive(s_lock);
++        ESP_LOGW(TAG, "scan start failed: %s", esp_err_to_name(e));
++        return false;
++    }
++    return true;
++}
++
++/* Called by the app once after the scan lands and the burst RX path is
++ * restored: re-enables promiscuous RX (disabled for a clean scan). The results
++ * stay readable via count()/ap() until the next scan starts. */
++void sdr5_scan_finish(void) {
++    esp_wifi_set_promiscuous(true);
++}
+diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
+new file mode 100644
+index 0000000..4e986f5
+--- /dev/null
++++ b/main/sdr5/sdr5_scan.h
+@@ -0,0 +1,59 @@
++#pragma once
++/* Wi-Fi SSID scan (2.4 GHz + 5 GHz).
++ *
++ * The handheld's radio is normally driven in esp-sdr's low-level "burst" RX
++ * mode (raw ADC dumps). A Wi-Fi scan needs the radio in the ordinary Wi-Fi
++ * RX path, so a scan temporarily hands the radio to the Wi-Fi driver. The
++ * results are stored here and polled by the main loop, which then restores
++ * the burst RX path (sdr5_app.c) before resuming the spectrum.
++ *
++ * Threading: the Wi-Fi stack fires the scan-done event in its own task; that
++ * handler only copies results into a locked buffer. All radio state changes
++ * (start + restore) happen on the main task. */
++#include <stdbool.h>
++#include <stdint.h>
++
++#define SDR5_SCAN_MAX 24 /* most APs kept from one scan */
++
++typedef struct {
++    char ssid[33]; /* NUL-terminated, up to 32 chars (WIFI_SSID_MAX_LENGTH) */
++    int channel;   /* Wi-Fi channel number (1-14, 36-165) */
++    int freq_mhz;  /* centre frequency in MHz (0 if the channel is unknown) */
++    int rssi;      /* signal level, dBm (negative) */
++    int auth;      /* wifi_auth_mode_t value (encryption type) */
++    bool hidden;   /* SSID was empty (hidden network) */
++} sdr5_ap_t;
++
++typedef enum {
++    SDR5_SCAN_IDLE = 0,
++    SDR5_SCAN_RUNNING,
++    SDR5_SCAN_DONE,
++    SDR5_SCAN_ERROR,
++} sdr5_scan_state_t;
++
++/* Register the Wi-Fi scan-done handler. Call once, after esp_wifi_start(). */
++void sdr5_scan_init(void);
++
++/* Start an asynchronous active scan of all channels. Returns false if a scan
++ * is already running (or the Wi-Fi stack rejected the start). */
++bool sdr5_scan_start(void);
++
++/* Current state. */
++sdr5_scan_state_t sdr5_scan_state(void);
++bool sdr5_scan_busy(void); /* true while a scan is in flight */
++
++/* Valid once the state is SDR5_SCAN_DONE: how many APs were found, and per-AP
++ * accessors (ap() returns false for an out-of-range index). */
++int sdr5_scan_count(void);
++bool sdr5_scan_ap(int i, sdr5_ap_t *out);
++
++/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band. */
++int sdr5_channel_freq(int ch);
++
++/* Short human label for a wifi_auth_mode_t value (the encryption type). */
++const char *sdr5_scan_auth_str(int auth);
++
++/* Call once after the scan lands and the burst RX path is restored: re-enables
++ * promiscuous RX (disabled during the scan). Results stay readable until the
++ * next scan starts. */
++void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..9460a44
+index 0000000..8837f7e
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,97 @@
 +#include "sdr5_stream.h"
 +
++#include <stdlib.h>
++#include <string.h>
 +#include <unistd.h>
 +#include "driver/usb_serial_jtag.h"
 +#include "esp_rom_crc.h"
++#include "sdr5_scan.h"
 +
 +static bool enabled;
 +
@@ -3585,12 +3937,51 @@ index 0000000..9460a44
 +    ssize_t w = write(STDOUT_FILENO, buf, len);
 +    (void)w; /* backpressure/timeout handled by the console driver */
 +}
++
++/* Wi-Fi SSID scan results: "S5S1" | status u8 | count u8 |
++ *   [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32.
++ * Only written while a host is attached (same guard as the spectrum frames). */
++void sdr5_scan_frame(uint8_t status) {
++    if (!usb_serial_jtag_is_connected()) return;
++    int n = (status == 0) ? sdr5_scan_count() : 0;
++    if (n < 0) n = 0;
++    if (n > 255) n = 255;
++
++    uint8_t *buf = NULL;
++    size_t cap = 4 + 2 + (size_t)n * (1 + 32 + 1 + 1 + 1) + 4;
++    buf = malloc(cap);
++    if (!buf) return;
++    size_t o = 0;
++    buf[o++] = 'S'; buf[o++] = '5'; buf[o++] = 'S'; buf[o++] = '1';
++    buf[o++] = status;
++    buf[o++] = (uint8_t)n;
++    for (int i = 0; i < n; i++) {
++        sdr5_ap_t ap;
++        if (!sdr5_scan_ap(i, &ap)) break;
++        int sl = (int)strlen(ap.ssid);
++        if (sl > 32) sl = 32;
++        buf[o++] = (uint8_t)sl;
++        memcpy(buf + o, ap.ssid, (size_t)sl);
++        o += (size_t)sl;
++        buf[o++] = (uint8_t)ap.channel;
++        buf[o++] = (uint8_t)ap.rssi;
++        buf[o++] = (uint8_t)ap.auth;
++    }
++    uint32_t crc = esp_rom_crc32_le(0, buf, o);
++    buf[o++] = crc & 255;
++    buf[o++] = (crc >> 8) & 255;
++    buf[o++] = (crc >> 16) & 255;
++    buf[o++] = (crc >> 24) & 255;
++    ssize_t w = write(STDOUT_FILENO, buf, o);
++    (void)w;
++    free(buf);
++}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..f7c0478
+index 0000000..ddbc041
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,27 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -3613,3 +4004,8 @@ index 0000000..f7c0478
 +void sdr_stream_enable(bool on);
 +bool sdr_stream_enabled(void);
 +void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, unsigned span_mhz);
++
++/* Wi-Fi SSID scan results ("S5S1"), one record carrying the scanned network
++ * list. status 0 = ok, 1 = error. Reads the current scan results (from
++ * sdr5_scan.c) and streams one record if a host is attached. */
++void sdr5_scan_frame(uint8_t status);

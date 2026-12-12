@@ -1,8 +1,11 @@
 #include "sdr5_stream.h"
 
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include "driver/usb_serial_jtag.h"
 #include "esp_rom_crc.h"
+#include "sdr5_scan.h"
 
 static bool enabled;
 
@@ -52,4 +55,43 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
     buf[len - 1] = (crc >> 24) & 255;
     ssize_t w = write(STDOUT_FILENO, buf, len);
     (void)w; /* backpressure/timeout handled by the console driver */
+}
+
+/* Wi-Fi SSID scan results: "S5S1" | status u8 | count u8 |
+ *   [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32.
+ * Only written while a host is attached (same guard as the spectrum frames). */
+void sdr5_scan_frame(uint8_t status) {
+    if (!usb_serial_jtag_is_connected()) return;
+    int n = (status == 0) ? sdr5_scan_count() : 0;
+    if (n < 0) n = 0;
+    if (n > 255) n = 255;
+
+    uint8_t *buf = NULL;
+    size_t cap = 4 + 2 + (size_t)n * (1 + 32 + 1 + 1 + 1) + 4;
+    buf = malloc(cap);
+    if (!buf) return;
+    size_t o = 0;
+    buf[o++] = 'S'; buf[o++] = '5'; buf[o++] = 'S'; buf[o++] = '1';
+    buf[o++] = status;
+    buf[o++] = (uint8_t)n;
+    for (int i = 0; i < n; i++) {
+        sdr5_ap_t ap;
+        if (!sdr5_scan_ap(i, &ap)) break;
+        int sl = (int)strlen(ap.ssid);
+        if (sl > 32) sl = 32;
+        buf[o++] = (uint8_t)sl;
+        memcpy(buf + o, ap.ssid, (size_t)sl);
+        o += (size_t)sl;
+        buf[o++] = (uint8_t)ap.channel;
+        buf[o++] = (uint8_t)ap.rssi;
+        buf[o++] = (uint8_t)ap.auth;
+    }
+    uint32_t crc = esp_rom_crc32_le(0, buf, o);
+    buf[o++] = crc & 255;
+    buf[o++] = (crc >> 8) & 255;
+    buf[o++] = (crc >> 16) & 255;
+    buf[o++] = (crc >> 24) & 255;
+    ssize_t w = write(STDOUT_FILENO, buf, o);
+    (void)w;
+    free(buf);
 }
