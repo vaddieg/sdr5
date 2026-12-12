@@ -1,11 +1,29 @@
 #include "sdr5_stream.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "driver/usb_serial_jtag.h"
 #include "esp_rom_crc.h"
+#include "esp_rom_sys.h"
 #include "sdr5_scan.h"
+
+/* Reliable diagnostic print: goes straight to the USB console, no log component.
+ * (esp_log level handling is flaky here, so diagnostics use this instead.) */
+void sdr5_dbg(const char *fmt, ...) {
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+        buf[n] = 0;
+        ssize_t w = write(STDOUT_FILENO, buf, (size_t)n);
+        (void)w;
+    }
+}
 
 static bool enabled;
 
@@ -61,7 +79,8 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
  *   [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32.
  * Only written while a host is attached (same guard as the spectrum frames). */
 void sdr5_scan_frame(uint8_t status) {
-    if (!usb_serial_jtag_is_connected()) return;
+    bool connected = usb_serial_jtag_is_connected();
+    if (!connected) return;
     int n = (status == 0) ? sdr5_scan_count() : 0;
     if (n < 0) n = 0;
     if (n > 255) n = 255;
@@ -91,7 +110,14 @@ void sdr5_scan_frame(uint8_t status) {
     buf[o++] = (crc >> 8) & 255;
     buf[o++] = (crc >> 16) & 255;
     buf[o++] = (crc >> 24) & 255;
-    ssize_t w = write(STDOUT_FILENO, buf, o);
-    (void)w;
+    /* Use the USB Serial/JTAG driver directly (the same path the S5A1 ack uses,
+     * which is reliable); a one-shot write() to the console was intermittently
+     * dropped. Send a few times with a short gap so a lost transmission is made
+     * up; the host takes the first valid frame and ignores repeats. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        usb_serial_jtag_write_bytes(buf, o, 50);
+        if (attempt < 2) esp_rom_delay_us(15000);
+    }
+    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
     free(buf);
 }

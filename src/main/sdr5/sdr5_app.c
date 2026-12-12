@@ -1109,7 +1109,10 @@ static void build_text(void) {
      * on staggered rows (below the channel-number row) so they never overlap
      * each other. A network's label starts at its frequency's X position. */
     if (app->scan_have) {
-        struct ap_item { int x; int w; char lab[24]; };
+        struct ap_item {
+            int x; int w; uint16_t color;
+            char ssid[24]; char info[16];
+        };
         struct ap_item it[SDR5_SCAN_MAX];
         int nitem = 0;
         for (int i = 0; i < sdr5_scan_count(); i++) {
@@ -1118,14 +1121,17 @@ static void build_text(void) {
             if (ap.freq_mhz <= 0) continue;
             int x = freq_to_x((float)ap.freq_mhz);
             if (x < 0 || x >= W) continue;
-            const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
-            int sl = (int)strlen(sid);
-            if (sl > 20) sl = 20;
             if (nitem < SDR5_SCAN_MAX) {
+                const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
+                int sl = (int)strlen(sid);
+                if (sl > 20) sl = 20;
+                memcpy(it[nitem].ssid, sid, (size_t)sl);
+                it[nitem].ssid[sl] = 0;
+                snprintf(it[nitem].info, sizeof it[nitem].info, "%d %s",
+                         ap.rssi, sdr5_scan_auth_str(ap.auth));
+                it[nitem].color = sdr5_scan_auth_color(ap.auth);
                 it[nitem].x = x;
-                it[nitem].w = text_width(sid, 1);
-                memcpy(it[nitem].lab, sid, (size_t)sl);
-                it[nitem].lab[sl] = 0;
+                it[nitem].w = text_width(it[nitem].ssid, 1) + 2 + text_width(it[nitem].info, 1);
                 nitem++;
             }
         }
@@ -1148,8 +1154,11 @@ static void build_text(void) {
             for (int r = 0; r < 8; r++) {
                 if (it[i].x > row_right[r] + 2) { row = r; break; }
             }
+            int y = y0 + row * rh;
+            /* SSID coloured by security; signal level + type in grey. */
+            text_add(it[i].x, y, 1, it[i].color, it[i].ssid);
+            text_add(it[i].x + text_width(it[i].ssid, 1) + 2, y, 1, c_dim, it[i].info);
             row_right[row] = it[i].x + it[i].w;
-            text_add(it[i].x, y0 + row * rh, 1, c_peak, it[i].lab);
         }
     }
     /* Frequency labels */

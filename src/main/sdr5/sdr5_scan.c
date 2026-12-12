@@ -1,13 +1,18 @@
+/*
+ * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
+ *
+ * Runs a single active scan with a long per-channel dwell, then exposes the
+ * found networks (SSID, channel, frequency, RSSI, auth) to the app for the
+ * on-screen overlay and the host for the S5S1 frame.
+ */
+
 #include "sdr5_scan.h"
 
 #include <string.h>
 #include "esp_event.h"
-#include "esp_log.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-
-static const char *TAG = "sdr5scan";
 
 static SemaphoreHandle_t s_lock;
 static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
@@ -32,7 +37,7 @@ const char *sdr5_scan_auth_str(int auth) {
     case WIFI_AUTH_WPA_WPA2_PSK:      return "WPA/WPA2";
     case WIFI_AUTH_WPA2_ENTERPRISE:   return "WPA2-ENT";
     case WIFI_AUTH_WPA3_PSK:          return "WPA3";
-    case WIFI_AUTH_WPA2_WPA3_PSK:     return "WPA2/WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:     return "WPA2/3";
     case WIFI_AUTH_OWE:               return "OWE";
     case WIFI_AUTH_WPA3_ENT_192:      return "WPA3-192";
     case WIFI_AUTH_DPP:               return "DPP";
@@ -40,6 +45,26 @@ const char *sdr5_scan_auth_str(int auth) {
     case WIFI_AUTH_WPA2_WPA3_ENTERPRISE: return "WPA2/3-ENT";
     case WIFI_AUTH_WPA_ENTERPRISE:    return "WPA-ENT";
     default:                          return "-";
+    }
+}
+
+/* Color of an SSID label by security:
+ *   red    = open (non-secured)
+ *   yellow = WPA3 (most secure)
+ *   orange = WPA2 and other less-secure
+ */
+uint16_t sdr5_scan_auth_color(int auth) {
+    switch ((wifi_auth_mode_t)auth) {
+    case WIFI_AUTH_OPEN:
+        return 0xF100; /* red */
+    case WIFI_AUTH_WPA3_PSK:
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+    case WIFI_AUTH_WPA3_ENT_192:
+    case WIFI_AUTH_WPA3_ENTERPRISE:
+    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
+        return 0xFFE0; /* yellow */
+    default:
+        return 0xFD20; /* orange */
     }
 }
 
@@ -64,7 +89,7 @@ void sdr5_scan_set_host(bool host) { s_host_reply = host; }
 bool sdr5_scan_host(void) { return s_host_reply; }
 
 /* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
- * locked buffer and flip the state. No radio work here. */
+ * locked buffer and mark the scan done. No radio work here. */
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     (void)base;
@@ -79,24 +104,19 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     }
 
     uint16_t n = 0;
-    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK) n = 0;
+    esp_err_t en = esp_wifi_scan_get_ap_num(&n);
+    if (en != ESP_OK) n = 0;
     uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
-    if (want == 0) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_count = 0;
-        s_state = SDR5_SCAN_DONE; /* success, just no networks in range */
-        xSemaphoreGive(s_lock);
-        return;
-    }
 
     /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
      * get_ap_records() takes the max count in and returns the actual count,
      * and frees the driver's AP list, so it is called exactly once. */
     wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
-    uint16_t got = want;
-    if (recs && esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
+    uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
+    esp_err_t er = (recs && want > 0) ? esp_wifi_scan_get_ap_records(&got, recs) : ESP_FAIL;
+    if (er == ESP_OK) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        for (int i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
+        for (uint16_t i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
             sdr5_ap_t *a = &s_aps[i];
             int sl = (int)strlen((const char *)recs[i].ssid);
             if (sl > 32) sl = 32;
@@ -111,7 +131,6 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_count = got;
         s_state = SDR5_SCAN_DONE;
         xSemaphoreGive(s_lock);
-        ESP_LOGI(TAG, "scan done: %d networks", s_count);
     } else {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_state = SDR5_SCAN_ERROR;
@@ -123,10 +142,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 void sdr5_scan_init(void) {
     if (s_init) return;
     s_lock = xSemaphoreCreateMutex();
-    if (!s_lock) {
-        ESP_LOGE(TAG, "no mutex for scan");
-        return;
-    }
+    if (!s_lock) return;
     esp_event_handler_instance_t inst = NULL;
     esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_wifi_event, NULL, &inst);
     s_init = true;
@@ -151,10 +167,10 @@ bool sdr5_scan_start(void) {
         .show_hidden = true,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
         .channel = 0, /* all channels (2.4 + 5 GHz) */
-        /* Dwell long enough per channel to catch weak/distant APs (the default
-         * 120 ms max misses many; a full-band pass is ~15 s, which is fine for
-         * a deliberate "list nearby networks" action). */
-        .scan_time = {.active = {.min = 120, .max = 500}},
+        /* Long per-channel dwell to catch weak/distant APs (the default 120 ms
+         * max misses many). A full 2.4+5 GHz pass is ~30-40 s, which is fine
+         * for a deliberate "list nearby networks" action. */
+        .scan_time = {.active = {.min = 200, .max = 1000}},
     };
     esp_err_t e = esp_wifi_scan_start(&cfg, false);
     if (e != ESP_OK) {
@@ -163,7 +179,6 @@ bool sdr5_scan_start(void) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_state = SDR5_SCAN_ERROR;
         xSemaphoreGive(s_lock);
-        ESP_LOGW(TAG, "scan start failed: %s", esp_err_to_name(e));
         return false;
     }
     return true;

@@ -496,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..6daa34b
+index 0000000..0bd2373
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2126 @@
+@@ -0,0 +1,2135 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1611,7 +1611,10 @@ index 0000000..6daa34b
 +     * on staggered rows (below the channel-number row) so they never overlap
 +     * each other. A network's label starts at its frequency's X position. */
 +    if (app->scan_have) {
-+        struct ap_item { int x; int w; char lab[24]; };
++        struct ap_item {
++            int x; int w; uint16_t color;
++            char ssid[24]; char info[16];
++        };
 +        struct ap_item it[SDR5_SCAN_MAX];
 +        int nitem = 0;
 +        for (int i = 0; i < sdr5_scan_count(); i++) {
@@ -1620,14 +1623,17 @@ index 0000000..6daa34b
 +            if (ap.freq_mhz <= 0) continue;
 +            int x = freq_to_x((float)ap.freq_mhz);
 +            if (x < 0 || x >= W) continue;
-+            const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
-+            int sl = (int)strlen(sid);
-+            if (sl > 20) sl = 20;
 +            if (nitem < SDR5_SCAN_MAX) {
++                const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
++                int sl = (int)strlen(sid);
++                if (sl > 20) sl = 20;
++                memcpy(it[nitem].ssid, sid, (size_t)sl);
++                it[nitem].ssid[sl] = 0;
++                snprintf(it[nitem].info, sizeof it[nitem].info, "%d %s",
++                         ap.rssi, sdr5_scan_auth_str(ap.auth));
++                it[nitem].color = sdr5_scan_auth_color(ap.auth);
 +                it[nitem].x = x;
-+                it[nitem].w = text_width(sid, 1);
-+                memcpy(it[nitem].lab, sid, (size_t)sl);
-+                it[nitem].lab[sl] = 0;
++                it[nitem].w = text_width(it[nitem].ssid, 1) + 2 + text_width(it[nitem].info, 1);
 +                nitem++;
 +            }
 +        }
@@ -1650,8 +1656,11 @@ index 0000000..6daa34b
 +            for (int r = 0; r < 8; r++) {
 +                if (it[i].x > row_right[r] + 2) { row = r; break; }
 +            }
++            int y = y0 + row * rh;
++            /* SSID coloured by security; signal level + type in grey. */
++            text_add(it[i].x, y, 1, it[i].color, it[i].ssid);
++            text_add(it[i].x + text_width(it[i].ssid, 1) + 2, y, 1, c_dim, it[i].info);
 +            row_right[row] = it[i].x + it[i].w;
-+            text_add(it[i].x, y0 + row * rh, 1, c_peak, it[i].lab);
 +        }
 +    }
 +    /* Frequency labels */
@@ -3663,20 +3672,25 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..0438531
+index 0000000..3d41c84
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,193 @@
++/*
++ * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
++ *
++ * Runs a single active scan with a long per-channel dwell, then exposes the
++ * found networks (SSID, channel, frequency, RSSI, auth) to the app for the
++ * on-screen overlay and the host for the S5S1 frame.
++ */
++
 +#include "sdr5_scan.h"
 +
 +#include <string.h>
 +#include "esp_event.h"
-+#include "esp_log.h"
 +#include "esp_wifi.h"
 +#include "freertos/FreeRTOS.h"
 +#include "freertos/semphr.h"
-+
-+static const char *TAG = "sdr5scan";
 +
 +static SemaphoreHandle_t s_lock;
 +static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
@@ -3701,7 +3715,7 @@ index 0000000..0438531
 +    case WIFI_AUTH_WPA_WPA2_PSK:      return "WPA/WPA2";
 +    case WIFI_AUTH_WPA2_ENTERPRISE:   return "WPA2-ENT";
 +    case WIFI_AUTH_WPA3_PSK:          return "WPA3";
-+    case WIFI_AUTH_WPA2_WPA3_PSK:     return "WPA2/WPA3";
++    case WIFI_AUTH_WPA2_WPA3_PSK:     return "WPA2/3";
 +    case WIFI_AUTH_OWE:               return "OWE";
 +    case WIFI_AUTH_WPA3_ENT_192:      return "WPA3-192";
 +    case WIFI_AUTH_DPP:               return "DPP";
@@ -3709,6 +3723,26 @@ index 0000000..0438531
 +    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE: return "WPA2/3-ENT";
 +    case WIFI_AUTH_WPA_ENTERPRISE:    return "WPA-ENT";
 +    default:                          return "-";
++    }
++}
++
++/* Color of an SSID label by security:
++ *   red    = open (non-secured)
++ *   yellow = WPA3 (most secure)
++ *   orange = WPA2 and other less-secure
++ */
++uint16_t sdr5_scan_auth_color(int auth) {
++    switch ((wifi_auth_mode_t)auth) {
++    case WIFI_AUTH_OPEN:
++        return 0xF100; /* red */
++    case WIFI_AUTH_WPA3_PSK:
++    case WIFI_AUTH_WPA2_WPA3_PSK:
++    case WIFI_AUTH_WPA3_ENT_192:
++    case WIFI_AUTH_WPA3_ENTERPRISE:
++    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
++        return 0xFFE0; /* yellow */
++    default:
++        return 0xFD20; /* orange */
 +    }
 +}
 +
@@ -3733,7 +3767,7 @@ index 0000000..0438531
 +bool sdr5_scan_host(void) { return s_host_reply; }
 +
 +/* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
-+ * locked buffer and flip the state. No radio work here. */
++ * locked buffer and mark the scan done. No radio work here. */
 +static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
 +    (void)arg;
 +    (void)base;
@@ -3748,24 +3782,19 @@ index 0000000..0438531
 +    }
 +
 +    uint16_t n = 0;
-+    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK) n = 0;
++    esp_err_t en = esp_wifi_scan_get_ap_num(&n);
++    if (en != ESP_OK) n = 0;
 +    uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
-+    if (want == 0) {
-+        xSemaphoreTake(s_lock, portMAX_DELAY);
-+        s_count = 0;
-+        s_state = SDR5_SCAN_DONE; /* success, just no networks in range */
-+        xSemaphoreGive(s_lock);
-+        return;
-+    }
 +
 +    /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
 +     * get_ap_records() takes the max count in and returns the actual count,
 +     * and frees the driver's AP list, so it is called exactly once. */
 +    wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
-+    uint16_t got = want;
-+    if (recs && esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
++    uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
++    esp_err_t er = (recs && want > 0) ? esp_wifi_scan_get_ap_records(&got, recs) : ESP_FAIL;
++    if (er == ESP_OK) {
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
-+        for (int i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
++        for (uint16_t i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
 +            sdr5_ap_t *a = &s_aps[i];
 +            int sl = (int)strlen((const char *)recs[i].ssid);
 +            if (sl > 32) sl = 32;
@@ -3780,7 +3809,6 @@ index 0000000..0438531
 +        s_count = got;
 +        s_state = SDR5_SCAN_DONE;
 +        xSemaphoreGive(s_lock);
-+        ESP_LOGI(TAG, "scan done: %d networks", s_count);
 +    } else {
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
 +        s_state = SDR5_SCAN_ERROR;
@@ -3792,10 +3820,7 @@ index 0000000..0438531
 +void sdr5_scan_init(void) {
 +    if (s_init) return;
 +    s_lock = xSemaphoreCreateMutex();
-+    if (!s_lock) {
-+        ESP_LOGE(TAG, "no mutex for scan");
-+        return;
-+    }
++    if (!s_lock) return;
 +    esp_event_handler_instance_t inst = NULL;
 +    esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_wifi_event, NULL, &inst);
 +    s_init = true;
@@ -3820,10 +3845,10 @@ index 0000000..0438531
 +        .show_hidden = true,
 +        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
 +        .channel = 0, /* all channels (2.4 + 5 GHz) */
-+        /* Dwell long enough per channel to catch weak/distant APs (the default
-+         * 120 ms max misses many; a full-band pass is ~15 s, which is fine for
-+         * a deliberate "list nearby networks" action). */
-+        .scan_time = {.active = {.min = 120, .max = 500}},
++        /* Long per-channel dwell to catch weak/distant APs (the default 120 ms
++         * max misses many). A full 2.4+5 GHz pass is ~30-40 s, which is fine
++         * for a deliberate "list nearby networks" action. */
++        .scan_time = {.active = {.min = 200, .max = 1000}},
 +    };
 +    esp_err_t e = esp_wifi_scan_start(&cfg, false);
 +    if (e != ESP_OK) {
@@ -3832,7 +3857,6 @@ index 0000000..0438531
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
 +        s_state = SDR5_SCAN_ERROR;
 +        xSemaphoreGive(s_lock);
-+        ESP_LOGW(TAG, "scan start failed: %s", esp_err_to_name(e));
 +        return false;
 +    }
 +    return true;
@@ -3847,10 +3871,10 @@ index 0000000..0438531
 +}
 diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
 new file mode 100644
-index 0000000..4e986f5
+index 0000000..2d877ca
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,63 @@
 +#pragma once
 +/* Wi-Fi SSID scan (2.4 GHz + 5 GHz).
 + *
@@ -3906,24 +3930,46 @@ index 0000000..4e986f5
 +/* Short human label for a wifi_auth_mode_t value (the encryption type). */
 +const char *sdr5_scan_auth_str(int auth);
 +
++/* 565 color for an SSID label by security: red = open, yellow = WPA3,
++ * orange = WPA2 / other. */
++uint16_t sdr5_scan_auth_color(int auth);
++
 +/* Call once after the scan lands and the burst RX path is restored: re-enables
 + * promiscuous RX (disabled during the scan). Results stay readable until the
 + * next scan starts. */
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..8837f7e
+index 0000000..a0f453a
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,123 @@
 +#include "sdr5_stream.h"
 +
++#include <stdarg.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
 +#include "driver/usb_serial_jtag.h"
 +#include "esp_rom_crc.h"
++#include "esp_rom_sys.h"
 +#include "sdr5_scan.h"
++
++/* Reliable diagnostic print: goes straight to the USB console, no log component.
++ * (esp_log level handling is flaky here, so diagnostics use this instead.) */
++void sdr5_dbg(const char *fmt, ...) {
++    char buf[160];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
++    va_end(ap);
++    if (n > 0) {
++        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
++        buf[n] = 0;
++        ssize_t w = write(STDOUT_FILENO, buf, (size_t)n);
++        (void)w;
++    }
++}
 +
 +static bool enabled;
 +
@@ -3979,7 +4025,8 @@ index 0000000..8837f7e
 + *   [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32.
 + * Only written while a host is attached (same guard as the spectrum frames). */
 +void sdr5_scan_frame(uint8_t status) {
-+    if (!usb_serial_jtag_is_connected()) return;
++    bool connected = usb_serial_jtag_is_connected();
++    if (!connected) return;
 +    int n = (status == 0) ? sdr5_scan_count() : 0;
 +    if (n < 0) n = 0;
 +    if (n > 255) n = 255;
@@ -4009,16 +4056,23 @@ index 0000000..8837f7e
 +    buf[o++] = (crc >> 8) & 255;
 +    buf[o++] = (crc >> 16) & 255;
 +    buf[o++] = (crc >> 24) & 255;
-+    ssize_t w = write(STDOUT_FILENO, buf, o);
-+    (void)w;
++    /* Use the USB Serial/JTAG driver directly (the same path the S5A1 ack uses,
++     * which is reliable); a one-shot write() to the console was intermittently
++     * dropped. Send a few times with a short gap so a lost transmission is made
++     * up; the host takes the first valid frame and ignores repeats. */
++    for (int attempt = 0; attempt < 3; attempt++) {
++        usb_serial_jtag_write_bytes(buf, o, 50);
++        if (attempt < 2) esp_rom_delay_us(15000);
++    }
++    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
 +    free(buf);
 +}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..ddbc041
+index 0000000..2f78dfc
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,31 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -4046,3 +4100,7 @@ index 0000000..ddbc041
 + * list. status 0 = ok, 1 = error. Reads the current scan results (from
 + * sdr5_scan.c) and streams one record if a host is attached. */
 +void sdr5_scan_frame(uint8_t status);
++
++/* Write a message straight to the USB console (the native Serial/JTAG port).
++ * Reliable: bypasses the log component entirely. For diagnostics. */
++void sdr5_dbg(const char *fmt, ...);

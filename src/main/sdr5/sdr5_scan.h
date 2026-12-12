@@ -53,6 +53,10 @@ int sdr5_channel_freq(int ch);
 /* Short human label for a wifi_auth_mode_t value (the encryption type). */
 const char *sdr5_scan_auth_str(int auth);
 
+/* 565 color for an SSID label by security: red = open, yellow = WPA3,
+ * orange = WPA2 / other. */
+uint16_t sdr5_scan_auth_color(int auth);
+
 /* Call once after the scan lands and the burst RX path is restored: re-enables
  * promiscuous RX (disabled during the scan). Results stay readable until the
  * next scan starts. */

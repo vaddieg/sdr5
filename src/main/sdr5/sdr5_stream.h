@@ -25,3 +25,7 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
  * list. status 0 = ok, 1 = error. Reads the current scan results (from
  * sdr5_scan.c) and streams one record if a host is attached. */
 void sdr5_scan_frame(uint8_t status);
+
+/* Write a message straight to the USB console (the native Serial/JTAG port).
+ * Reliable: bypasses the log component entirely. For diagnostics. */
+void sdr5_dbg(const char *fmt, ...);
