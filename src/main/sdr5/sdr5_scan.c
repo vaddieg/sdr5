@@ -174,17 +174,13 @@ bool sdr5_scan_start(void) {
     esp_wifi_set_promiscuous(false);
     esp_wifi_set_mode(WIFI_MODE_STA);
 
-    /* Explicit regulatory domain (EU / ETSI): 2.4 GHz channels 1-13. The
-     * default ("worldwide") on this C5 only advertises a subset and can leave
-     * the low 2.4 GHz channels unscanned. */
-    wifi_country_t country = {
-        .cc = "EU",
-        .schan = 1,
-        .nchan = 13,
-        .max_tx_power = 20,
-        .policy = WIFI_COUNTRY_POLICY_MANUAL,
-    };
-    esp_wifi_set_country(&country);
+    /* Set the regulatory domain from the build-time country code
+     * (CONFIG_SDR5_WIFI_COUNTRY). esp_wifi_set_country_code() derives the
+     * allowed 2.4/5 GHz channel ranges from the ISO code, so it controls which
+     * channels the scan can see. ieee80211d is off so the configured country is
+     * always used (we never connect to an AP, so 802.11d tracking is moot). An
+     * unsupported code is rejected and the driver keeps its default. */
+    esp_wifi_set_country_code(CONFIG_SDR5_WIFI_COUNTRY, false);
 
     wifi_scan_config_t cfg = {
         .show_hidden = true,

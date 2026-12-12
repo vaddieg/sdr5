@@ -178,16 +178,68 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
   cmd   args
   ----  --------------------------------------------------------------
   0x01  u32 LE centre frequency, MHz
-  0x02  u8 span index (0=80M 1=40M 2=20M 3=10M 4=5M 5=1M)
+  0x02  u8 span index (ascending: 0=5M 1=10M 2=20M 3=40M 4=80M
+        5=240M 6=480M 7=960M 8=1920M)
   0x03  u8 gain (0..80, or 255 = AGC)
   0x04  u8 run (1=run, 0=pause)
   0x06  u16 LE n_frames, u32 LE centre MHz, u8 span index, u8 gain
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
+  0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
 while idle, so it never has to receive while streaming.
+
+### Wi-Fi SSID scan (device → host)
+
+`SCAN` (0x08) makes the device run a Wi-Fi scan and, when it lands, emit one
+result frame:
+
+```
+"S5S1" | status u8 | count u8 |
+       [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32
+```
+
+`status` 0 = ok, 1 = failed. `auth` is the driver's `wifi_auth_mode_t`.
+The scan temporarily hands the radio to the Wi-Fi driver (STA mode), then
+restores the SDR burst path. On-screen, networks in span are labelled at their
+frequency (red = open, yellow = WPA3, orange = WPA2/other) with RSSI + type.
+
+Test tool:
+
+```sh
+python3 tools/sdr5_scan.py [port] [--timeout N]
+```
+
+#### Scan regulatory domain (country code)
+
+The channels a scan can see are set by a **build-time** ISO country code
+(Kconfig `SDR5_WIFI_COUNTRY`, default `"DE"`), applied via
+`esp_wifi_set_country_code()`. That API derives the allowed 2.4 GHz and 5 GHz
+channel ranges from the code, so the code is what determines which channels
+the SSID scan covers. Change it in `sdkconfig.defaults.sdr5` / `.sdr5mini`
+(or `menuconfig` → *sdr5 board* → *Wi-Fi regulatory country code*) and rebuild.
+
+Codes accepted by the ESP-IDF Wi-Fi driver:
+
+```
+"01" (world-safe)  AT AU BE BG BR CA CH CN CY CZ DE DK EE ES FI FR GB GR HK
+HR HU IE IN IS IT JP KR LI LT LU LV MT MX NL NO NZ PL PT RO SE SI SK TW US
+```
+
+Representative 2.4 GHz channel sets (5 GHz ranges also differ by country):
+
+| code | region     | 2.4 GHz channels |
+|------|------------|------------------|
+| 01   | world-safe | 1–11             |
+| US   | FCC        | 1–11             |
+| DE/GB| ETSI       | 1–13             |
+| CN   | China      | 1–13             |
+| JP   | MIC        | 1–14             |
+
+Pick the code for the region you operate in. Note the C5 default ("01") only
+exposes 2.4 GHz ch 1–11; a real country code widens that.
 
 Phase 1 test tool (prints live readout, optionally saves frames):
 

@@ -50,10 +50,10 @@ index bb82010..a9a3c4b 100644
  # Regenerate at build time (not only CMake configure time). The embedded record
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
-index a259644..0a50218 100644
+index a259644..5ba4563 100644
 --- a/main/Kconfig.projbuild
 +++ b/main/Kconfig.projbuild
-@@ -55,3 +55,19 @@ menu "ESP-SDR transport"
+@@ -55,3 +55,41 @@ menu "ESP-SDR transport"
          default 44
  
  endmenu
@@ -71,6 +71,28 @@ index a259644..0a50218 100644
 +            bool "Mini ESP32-C5: 1.69\" 280x240 ST7789V, 4 MB flash, no PSRAM"
 +
 +    endchoice
++
++    config SDR5_WIFI_COUNTRY
++        string "Wi-Fi regulatory country code (ISO 3166-1 alpha-2)"
++        default "DE"
++        help
++            Two-letter ISO country code for the Wi-Fi scan regulatory domain.
++            It is applied with esp_wifi_set_country_code(), which derives the
++            allowed 2.4 GHz and 5 GHz channel ranges from the code, so it
++            controls which channels the SSID scan can see.
++
++            Codes accepted by the ESP-IDF Wi-Fi driver: "01" (world-safe mode,
++            2.4 GHz ch 1-11 - the most portable), and AT AU BE BG BR CA CH CN
++            CY CZ DE DK EE ES FI FR GB GR HK HR HU IE IN IS IT JP KR LI LT LU
++            LV MT MX NL NO NZ PL PT RO SE SI SK TW US.
++
++            Common 2.4 GHz channel sets (5 GHz ranges also differ by country):
++              01  world-safe  ch 1-11   US  FCC      ch 1-11
++              DE  ETSI        ch 1-13   JP  MIC      ch 1-14
++              GB  ETSI        ch 1-13   CN  MIC      ch 1-13
++
++            Set the code for the region you operate in; an unsupported code is
++            rejected by the driver and the scan falls back to the default.
 +
 +endmenu
 diff --git a/main/common/rx_recalibration.c b/main/common/rx_recalibration.c
@@ -3676,10 +3698,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..669af6f
+index 0000000..fb650f0
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,209 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -3856,17 +3878,13 @@ index 0000000..669af6f
 +    esp_wifi_set_promiscuous(false);
 +    esp_wifi_set_mode(WIFI_MODE_STA);
 +
-+    /* Explicit regulatory domain (EU / ETSI): 2.4 GHz channels 1-13. The
-+     * default ("worldwide") on this C5 only advertises a subset and can leave
-+     * the low 2.4 GHz channels unscanned. */
-+    wifi_country_t country = {
-+        .cc = "EU",
-+        .schan = 1,
-+        .nchan = 13,
-+        .max_tx_power = 20,
-+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
-+    };
-+    esp_wifi_set_country(&country);
++    /* Set the regulatory domain from the build-time country code
++     * (CONFIG_SDR5_WIFI_COUNTRY). esp_wifi_set_country_code() derives the
++     * allowed 2.4/5 GHz channel ranges from the ISO code, so it controls which
++     * channels the scan can see. ieee80211d is off so the configured country is
++     * always used (we never connect to an AP, so 802.11d tracking is moot). An
++     * unsupported code is rejected and the driver keeps its default. */
++    esp_wifi_set_country_code(CONFIG_SDR5_WIFI_COUNTRY, false);
 +
 +    wifi_scan_config_t cfg = {
 +        .show_hidden = true,

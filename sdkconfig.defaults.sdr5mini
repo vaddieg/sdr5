@@ -11,3 +11,5 @@ CONFIG_PARTITION_TABLE_SINGLE_APP=y
 # CONFIG_SPIRAM is not set
 # Board B pin/geometry selection (Kconfig "sdr5 board").
 CONFIG_SDR5_BOARD_MINI=y
+# Wi-Fi scan regulatory domain (ISO country code -> channel ranges).
+CONFIG_SDR5_WIFI_COUNTRY="DE"
