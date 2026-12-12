@@ -140,18 +140,25 @@ bool sdr5_scan_start(void) {
     s_count = 0;
     xSemaphoreGive(s_lock);
 
-    /* Promiscuous RX (used by the SDR front end) would let the driver treat
-     * beacons as data frames; disable it for a clean scan and re-enable after. */
+    /* The SDR front end runs the radio in NULL mode + promiscuous RX. A Wi-Fi
+     * scan needs the ordinary station RX path, so hand the radio to the Wi-Fi
+     * driver: drop promiscuous, switch to STA mode, then scan. The app restores
+     * the SDR path (NULL + promiscuous + sdr_tune) when the scan lands. */
     esp_wifi_set_promiscuous(false);
+    esp_wifi_set_mode(WIFI_MODE_STA);
 
     wifi_scan_config_t cfg = {
         .show_hidden = true,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
         .channel = 0, /* all channels (2.4 + 5 GHz) */
-        .scan_time = {.active = {.min = 80, .max = 160}},
+        /* Dwell long enough per channel to catch weak/distant APs (the default
+         * 120 ms max misses many; a full-band pass is ~15 s, which is fine for
+         * a deliberate "list nearby networks" action). */
+        .scan_time = {.active = {.min = 120, .max = 500}},
     };
     esp_err_t e = esp_wifi_scan_start(&cfg, false);
     if (e != ESP_OK) {
+        esp_wifi_set_mode(WIFI_MODE_NULL);
         esp_wifi_set_promiscuous(true);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_state = SDR5_SCAN_ERROR;
@@ -166,5 +173,6 @@ bool sdr5_scan_start(void) {
  * restored: re-enables promiscuous RX (disabled for a clean scan). The results
  * stay readable via count()/ap() until the next scan starts. */
 void sdr5_scan_finish(void) {
+    esp_wifi_set_mode(WIFI_MODE_NULL);
     esp_wifi_set_promiscuous(true);
 }

@@ -44,8 +44,17 @@
 
 static const char *TAG = "sdr5";
 
+/* FFT size. The mini board (no PSRAM, ~24 KB free internal RAM) cannot fit
+ * the 1024-point DSP buffers next to the waterfall, so it uses 512. The bin
+ * count is still far above the 280-column display, so resolution is unaffected
+ * at the screen's native width; the 1024 board keeps the finer bins. */
+#ifdef CONFIG_SDR5_BOARD_MINI
+#define NFFT 512
+#define NFFT_SWEEP 256 /* smaller FFT for sweep spans: faster, coarser bins */
+#else
 #define NFFT 1024
-#define NFFT_SWEEP 512 /* smaller FFT for sweep spans: faster, coarser bins */
+#define NFFT_SWEEP 512
+#endif
 #define W    LCD_WIDTH
 #define H    LCD_HEIGHT
 
@@ -297,7 +306,6 @@ typedef struct {
     float snap_gain;
     bool grid_row[SPEC_H];
     uint8_t marker[W]; /* 1 minor (Wi-Fi channel), 2 major (1/6/11), 3 centre */
-    uint8_t apmark[W]; /* 1 = a scanned Wi-Fi network sits at this column */
     uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
     uint16_t palette[256];
     /* stats */
@@ -865,7 +873,6 @@ static void render_row(int y, uint16_t *row, void *ctx) {
                 c = c_marker;
             else if (grid)
                 c = c_grid;
-            if (app->apmark[x] && h > 2) c = c_peak; /* scanned network marker */
             if (h <= app->fill_h[x]) c = c_fill;
             if (h > app->line_lo[x] && h <= app->line_hi[x]) c = c_line;
             if (h == app->peak_px[x] || h == app->peak_px[x] + 1) c = c_peak;
@@ -1097,30 +1104,52 @@ static void build_text(void) {
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
         }
     }
-    /* Detected Wi-Fi networks (from a SCAN): a marker line + SSID at each
-     * network's channel frequency, within the current span. */
-    memset(app->apmark, 0, sizeof(app->apmark));
+    /* Detected Wi-Fi networks (from a SCAN): SSID at the exact X of each
+     * network's channel frequency, within the current span. Labels are placed
+     * on staggered rows (below the channel-number row) so they never overlap
+     * each other. A network's label starts at its frequency's X position. */
     if (app->scan_have) {
-        int n = sdr5_scan_count();
-        int shown = 0;
-        for (int i = 0; i < n; i++) {
+        struct ap_item { int x; int w; char lab[24]; };
+        struct ap_item it[SDR5_SCAN_MAX];
+        int nitem = 0;
+        for (int i = 0; i < sdr5_scan_count(); i++) {
             sdr5_ap_t ap;
             if (!sdr5_scan_ap(i, &ap)) continue;
             if (ap.freq_mhz <= 0) continue;
             int x = freq_to_x((float)ap.freq_mhz);
-            if (x < 0) continue;
-            app->apmark[x] = 1; /* marker line for every in-range network */
-            if (shown >= 12) continue; /* cap the labels to keep it readable */
-            char lab[24];
+            if (x < 0 || x >= W) continue;
             const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
-            snprintf(lab, sizeof(lab), "%.*s", (int)(sizeof(lab) - 1), sid);
-            /* keep the label on-screen */
-            int lx = x + 1;
-            int lw = text_width(lab, 1);
-            if (lx + lw >= W) lx = W - lw - 1;
-            if (lx < 0) lx = 0;
-            text_add(lx, SPEC_Y + 2, 1, c_peak, lab);
-            shown++;
+            int sl = (int)strlen(sid);
+            if (sl > 20) sl = 20;
+            if (nitem < SDR5_SCAN_MAX) {
+                it[nitem].x = x;
+                it[nitem].w = text_width(sid, 1);
+                memcpy(it[nitem].lab, sid, (size_t)sl);
+                it[nitem].lab[sl] = 0;
+                nitem++;
+            }
+        }
+        /* Sort by X so row assignment is left-to-right. */
+        for (int a = 1; a < nitem; a++) {
+            for (int b = a; b > 0 && it[b].x < it[b - 1].x; b--) {
+                struct ap_item t = it[b];
+                it[b] = it[b - 1];
+                it[b - 1] = t;
+            }
+        }
+        /* Greedy row packing: each label goes on the lowest row where it does
+         * not horizontally overlap the previous label on that row. */
+        int row_right[8];
+        for (int r = 0; r < 8; r++) row_right[r] = -100;
+        const int y0 = SPEC_Y + 12; /* just under the channel-number row */
+        const int rh = 10;
+        for (int i = 0; i < nitem; i++) {
+            int row = 7;
+            for (int r = 0; r < 8; r++) {
+                if (it[i].x > row_right[r] + 2) { row = r; break; }
+            }
+            row_right[row] = it[i].x + it[i].w;
+            text_add(it[i].x, y0 + row * rh, 1, c_peak, it[i].lab);
         }
     }
     /* Frequency labels */
@@ -1930,9 +1959,9 @@ void sdr5_app_run(void) {
             sdr5_scan_state_t st = sdr5_scan_state();
             if (st == SDR5_SCAN_DONE || st == SDR5_SCAN_ERROR) {
                 app->scan_active = false;
+                sdr5_scan_finish();          /* back to NULL mode + promiscuous RX */
                 sdr_tune(app->tuned_mhz); /* re-establish the burst RX path */
                 vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
-                sdr5_scan_finish();          /* re-enable promiscuous RX */
                 if (st == SDR5_SCAN_DONE) {
                     app->scan_have = true;
                     char m[24];

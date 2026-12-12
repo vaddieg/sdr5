@@ -496,10 +496,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..59617f9
+index 0000000..6daa34b
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2097 @@
+@@ -0,0 +1,2126 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -546,8 +546,17 @@ index 0000000..59617f9
 +
 +static const char *TAG = "sdr5";
 +
++/* FFT size. The mini board (no PSRAM, ~24 KB free internal RAM) cannot fit
++ * the 1024-point DSP buffers next to the waterfall, so it uses 512. The bin
++ * count is still far above the 280-column display, so resolution is unaffected
++ * at the screen's native width; the 1024 board keeps the finer bins. */
++#ifdef CONFIG_SDR5_BOARD_MINI
++#define NFFT 512
++#define NFFT_SWEEP 256 /* smaller FFT for sweep spans: faster, coarser bins */
++#else
 +#define NFFT 1024
-+#define NFFT_SWEEP 512 /* smaller FFT for sweep spans: faster, coarser bins */
++#define NFFT_SWEEP 512
++#endif
 +#define W    LCD_WIDTH
 +#define H    LCD_HEIGHT
 +
@@ -799,7 +808,6 @@ index 0000000..59617f9
 +    float snap_gain;
 +    bool grid_row[SPEC_H];
 +    uint8_t marker[W]; /* 1 minor (Wi-Fi channel), 2 major (1/6/11), 3 centre */
-+    uint8_t apmark[W]; /* 1 = a scanned Wi-Fi network sits at this column */
 +    uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
 +    uint16_t palette[256];
 +    /* stats */
@@ -1367,7 +1375,6 @@ index 0000000..59617f9
 +                c = c_marker;
 +            else if (grid)
 +                c = c_grid;
-+            if (app->apmark[x] && h > 2) c = c_peak; /* scanned network marker */
 +            if (h <= app->fill_h[x]) c = c_fill;
 +            if (h > app->line_lo[x] && h <= app->line_hi[x]) c = c_line;
 +            if (h == app->peak_px[x] || h == app->peak_px[x] + 1) c = c_peak;
@@ -1599,30 +1606,52 @@ index 0000000..59617f9
 +            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
 +        }
 +    }
-+    /* Detected Wi-Fi networks (from a SCAN): a marker line + SSID at each
-+     * network's channel frequency, within the current span. */
-+    memset(app->apmark, 0, sizeof(app->apmark));
++    /* Detected Wi-Fi networks (from a SCAN): SSID at the exact X of each
++     * network's channel frequency, within the current span. Labels are placed
++     * on staggered rows (below the channel-number row) so they never overlap
++     * each other. A network's label starts at its frequency's X position. */
 +    if (app->scan_have) {
-+        int n = sdr5_scan_count();
-+        int shown = 0;
-+        for (int i = 0; i < n; i++) {
++        struct ap_item { int x; int w; char lab[24]; };
++        struct ap_item it[SDR5_SCAN_MAX];
++        int nitem = 0;
++        for (int i = 0; i < sdr5_scan_count(); i++) {
 +            sdr5_ap_t ap;
 +            if (!sdr5_scan_ap(i, &ap)) continue;
 +            if (ap.freq_mhz <= 0) continue;
 +            int x = freq_to_x((float)ap.freq_mhz);
-+            if (x < 0) continue;
-+            app->apmark[x] = 1; /* marker line for every in-range network */
-+            if (shown >= 12) continue; /* cap the labels to keep it readable */
-+            char lab[24];
++            if (x < 0 || x >= W) continue;
 +            const char *sid = ap.hidden ? "(hidden)" : ap.ssid;
-+            snprintf(lab, sizeof(lab), "%.*s", (int)(sizeof(lab) - 1), sid);
-+            /* keep the label on-screen */
-+            int lx = x + 1;
-+            int lw = text_width(lab, 1);
-+            if (lx + lw >= W) lx = W - lw - 1;
-+            if (lx < 0) lx = 0;
-+            text_add(lx, SPEC_Y + 2, 1, c_peak, lab);
-+            shown++;
++            int sl = (int)strlen(sid);
++            if (sl > 20) sl = 20;
++            if (nitem < SDR5_SCAN_MAX) {
++                it[nitem].x = x;
++                it[nitem].w = text_width(sid, 1);
++                memcpy(it[nitem].lab, sid, (size_t)sl);
++                it[nitem].lab[sl] = 0;
++                nitem++;
++            }
++        }
++        /* Sort by X so row assignment is left-to-right. */
++        for (int a = 1; a < nitem; a++) {
++            for (int b = a; b > 0 && it[b].x < it[b - 1].x; b--) {
++                struct ap_item t = it[b];
++                it[b] = it[b - 1];
++                it[b - 1] = t;
++            }
++        }
++        /* Greedy row packing: each label goes on the lowest row where it does
++         * not horizontally overlap the previous label on that row. */
++        int row_right[8];
++        for (int r = 0; r < 8; r++) row_right[r] = -100;
++        const int y0 = SPEC_Y + 12; /* just under the channel-number row */
++        const int rh = 10;
++        for (int i = 0; i < nitem; i++) {
++            int row = 7;
++            for (int r = 0; r < 8; r++) {
++                if (it[i].x > row_right[r] + 2) { row = r; break; }
++            }
++            row_right[row] = it[i].x + it[i].w;
++            text_add(it[i].x, y0 + row * rh, 1, c_peak, it[i].lab);
 +        }
 +    }
 +    /* Frequency labels */
@@ -2432,9 +2461,9 @@ index 0000000..59617f9
 +            sdr5_scan_state_t st = sdr5_scan_state();
 +            if (st == SDR5_SCAN_DONE || st == SDR5_SCAN_ERROR) {
 +                app->scan_active = false;
++                sdr5_scan_finish();          /* back to NULL mode + promiscuous RX */
 +                sdr_tune(app->tuned_mhz); /* re-establish the burst RX path */
 +                vTaskDelay(pdMS_TO_TICKS(20)); /* let the LO settle */
-+                sdr5_scan_finish();          /* re-enable promiscuous RX */
 +                if (st == SDR5_SCAN_DONE) {
 +                    app->scan_have = true;
 +                    char m[24];
@@ -3634,10 +3663,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..95a74bd
+index 0000000..0438531
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,178 @@
 +#include "sdr5_scan.h"
 +
 +#include <string.h>
@@ -3780,18 +3809,25 @@ index 0000000..95a74bd
 +    s_count = 0;
 +    xSemaphoreGive(s_lock);
 +
-+    /* Promiscuous RX (used by the SDR front end) would let the driver treat
-+     * beacons as data frames; disable it for a clean scan and re-enable after. */
++    /* The SDR front end runs the radio in NULL mode + promiscuous RX. A Wi-Fi
++     * scan needs the ordinary station RX path, so hand the radio to the Wi-Fi
++     * driver: drop promiscuous, switch to STA mode, then scan. The app restores
++     * the SDR path (NULL + promiscuous + sdr_tune) when the scan lands. */
 +    esp_wifi_set_promiscuous(false);
++    esp_wifi_set_mode(WIFI_MODE_STA);
 +
 +    wifi_scan_config_t cfg = {
 +        .show_hidden = true,
 +        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
 +        .channel = 0, /* all channels (2.4 + 5 GHz) */
-+        .scan_time = {.active = {.min = 80, .max = 160}},
++        /* Dwell long enough per channel to catch weak/distant APs (the default
++         * 120 ms max misses many; a full-band pass is ~15 s, which is fine for
++         * a deliberate "list nearby networks" action). */
++        .scan_time = {.active = {.min = 120, .max = 500}},
 +    };
 +    esp_err_t e = esp_wifi_scan_start(&cfg, false);
 +    if (e != ESP_OK) {
++        esp_wifi_set_mode(WIFI_MODE_NULL);
 +        esp_wifi_set_promiscuous(true);
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
 +        s_state = SDR5_SCAN_ERROR;
@@ -3806,6 +3842,7 @@ index 0000000..95a74bd
 + * restored: re-enables promiscuous RX (disabled for a clean scan). The results
 + * stay readable via count()/ap() until the next scan starts. */
 +void sdr5_scan_finish(void) {
++    esp_wifi_set_mode(WIFI_MODE_NULL);
 +    esp_wifi_set_promiscuous(true);
 +}
 diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
