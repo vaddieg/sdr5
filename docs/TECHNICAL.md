@@ -78,7 +78,7 @@ larger panel — wire by function, not by name):
 | Encoder B | — | IO7 | EC11 B (IO6 measured stuck low, 0.3 V) |
 | Encoder SW | — | IO0 | kept: RTC GPIO, wakes from deep sleep |
 | Buzzer | — | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
-| Battery sense | — | IO2 | ADC1_CH1 (verified in IDF `soc/esp32c5` adc_channel.h); add 2:1 divider (2×100k); no load switch |
+| Battery sense | — | IO6 | ADC1_CH5 (same pin/channel as Board A, where it works); 2:1 divider (2×100k); no load switch. **IO2 (ADC1_CH1) was tried first and reads garbage (radio-dependent, far off a meter) — abandoned. Don't use IO2 for the sense.** |
 
 Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
 button), RXD/TXD (UART0).

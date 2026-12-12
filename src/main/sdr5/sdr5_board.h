@@ -25,11 +25,12 @@
 
 /* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
 #define SDR5_BL          15 /* IO15 */
-/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO2 (ADC1 ch1).
- * No load switch on this board: the divider is always connected. */
-#define SDR5_BATT_SENSE    2  /* ADC1 ch1, sense voltage = Vbatt / 2 */
+/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO6 (ADC1 ch5) -
+ * same pin/channel as Board A. (IO2/ADC1 ch1 read unstable, radio-dependent
+ * garbage, so it was abandoned.) No load switch: always connected. */
+#define SDR5_BATT_SENSE    6  /* ADC1 ch5, sense voltage = Vbatt / 2 */
 #define SDR5_BATT_SENSE_EN (-1) /* no TPS22916 - sense path is hardwired */
-#define SDR5_BATT_ADC_CHAN 1
+#define SDR5_BATT_ADC_CHAN 5
 /* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 #define SDR5_ENC_A       5  /* IO5 */
 #define SDR5_ENC_B       7  /* IO7 - strapping pin; B line stuck low on IO6 */

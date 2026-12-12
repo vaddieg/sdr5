@@ -496,7 +496,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..936222c
+index 0000000..5ce9805
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,1998 @@
@@ -1663,7 +1663,7 @@ index 0000000..936222c
 +    lcd_backlight_init();
 +    lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
 +    lcd_init();
-+    sdr5_battery_init(); /* bring up the ADC for the battery sense line (GPIO6) */
++    sdr5_battery_init(); /* bring up the ADC for the battery sense line */
 +    sdr5_buzzer_init();  /* passive buzzer on GPIO1 (LEDC TIMER_1) */
 +    static const char *help[] = {
 +        "TURN    TUNE 1 MHZ PER DETENT",
@@ -2323,9 +2323,9 @@ index 0000000..936222c
 +        if (e.net != 0 && !app->usb_mode)
 +            sdr5_buzzer_click();
 +
-+        /* Battery: sample once a minute (the sense path is only enabled while
++        /* Battery: sample every 10 s (the sense path is only enabled while
 +         * reading). Refresh the status bar when the value changes. */
-+        if (now_ms() - app->batt_last_ms >= 60000) {
++        if (now_ms() - app->batt_last_ms >= 10000) {
 +            app->batt_last_ms = now_ms();
 +            int mv = sdr5_battery_mv();
 +            app->batt_mv = mv;
@@ -2500,10 +2500,10 @@ index 0000000..936222c
 +}
 diff --git a/main/sdr5/sdr5_battery.c b/main/sdr5/sdr5_battery.c
 new file mode 100644
-index 0000000..ac450d7
+index 0000000..1bda4e0
 --- /dev/null
 +++ b/main/sdr5/sdr5_battery.c
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,132 @@
 +/* Battery level: the cell is divided 2:1 on a fixed board divider.
 + *
 + * Board A (XIAO): divider on GPIO6 (ADC1 ch5), gated by a TPS22916 load
@@ -2597,12 +2597,40 @@ index 0000000..ac450d7
 +    return mv * BAT_DIVIDER;
 +}
 +
++/* Single-cell LiPo resting (no-load) voltage -> state of charge, from
++ * published discharge curves (rogue-eagles.org / flybefore.com: full 4.20 V,
++ * half ~3.80-3.84 V). 0 % floor is 3.0 V (practical empty); the last segment
++ * is steep, as the real curve is near empty. Linear between points. */
++static const struct {
++    int mv;  /* cell voltage, mV */
++    int pct; /* state of charge, % */
++} lipo_curve[] = {
++    { 3000, 0 },
++    { 3600, 10 },
++    { 3720, 20 },
++    { 3780, 30 },
++    { 3810, 40 },
++    { 3840, 50 },
++    { 3880, 60 },
++    { 3940, 70 },
++    { 4000, 80 },
++    { 4090, 90 },
++    { 4200, 100 },
++};
++#define LIPO_CURVE_N (int)(sizeof(lipo_curve) / sizeof(lipo_curve[0]))
++
 +int sdr5_battery_percent_from_mv(int mv) {
 +    if (mv <= 0) return -1;
-+    /* Rough LiPo mapping: 3.3 V = 0 %, 4.2 V = 100 %. */
-+    if (mv <= 3300) return 0;
-+    if (mv >= 4200) return 100;
-+    return (mv - 3300) * 100 / (4200 - 3300);
++    if (mv >= lipo_curve[LIPO_CURVE_N - 1].mv) return 100;
++    if (mv <= lipo_curve[0].mv) return 0;
++    for (int i = 1; i < LIPO_CURVE_N; i++) {
++        if (mv <= lipo_curve[i].mv) {
++            int mv0 = lipo_curve[i - 1].mv, p0 = lipo_curve[i - 1].pct;
++            int mv1 = lipo_curve[i].mv, p1 = lipo_curve[i].pct;
++            return p0 + (mv - mv0) * (p1 - p0) / (mv1 - mv0);
++        }
++    }
++    return 100;
 +}
 +
 +int sdr5_battery_percent(void) {
@@ -2637,10 +2665,10 @@ index 0000000..bc5653a
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..21f2cf8
+index 0000000..d7e5df7
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +#pragma once
 +/* sdr5 hardware map. Two boards, one codebase (Kconfig: SDR5_BOARD_XIAO /
 + * SDR5_BOARD_MINI, default XIAO):
@@ -2668,11 +2696,12 @@ index 0000000..21f2cf8
 +
 +/* Backlight: anode to this GPIO, cathode to GND (through 1k if needed). */
 +#define SDR5_BL          15 /* IO15 */
-+/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO2 (ADC1 ch1).
-+ * No load switch on this board: the divider is always connected. */
-+#define SDR5_BATT_SENSE    2  /* ADC1 ch1, sense voltage = Vbatt / 2 */
++/* Battery sense: the cell is divided 2:1 (2x100k) to GPIO6 (ADC1 ch5) -
++ * same pin/channel as Board A. (IO2/ADC1 ch1 read unstable, radio-dependent
++ * garbage, so it was abandoned.) No load switch: always connected. */
++#define SDR5_BATT_SENSE    6  /* ADC1 ch5, sense voltage = Vbatt / 2 */
 +#define SDR5_BATT_SENSE_EN (-1) /* no TPS22916 - sense path is hardwired */
-+#define SDR5_BATT_ADC_CHAN 1
++#define SDR5_BATT_ADC_CHAN 5
 +/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 +#define SDR5_ENC_A       5  /* IO5 */
 +#define SDR5_ENC_B       7  /* IO7 - strapping pin; B line stuck low on IO6 */

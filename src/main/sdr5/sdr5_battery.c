@@ -91,12 +91,40 @@ int sdr5_battery_mv(void) {
     return mv * BAT_DIVIDER;
 }
 
+/* Single-cell LiPo resting (no-load) voltage -> state of charge, from
+ * published discharge curves (rogue-eagles.org / flybefore.com: full 4.20 V,
+ * half ~3.80-3.84 V). 0 % floor is 3.0 V (practical empty); the last segment
+ * is steep, as the real curve is near empty. Linear between points. */
+static const struct {
+    int mv;  /* cell voltage, mV */
+    int pct; /* state of charge, % */
+} lipo_curve[] = {
+    { 3000, 0 },
+    { 3600, 10 },
+    { 3720, 20 },
+    { 3780, 30 },
+    { 3810, 40 },
+    { 3840, 50 },
+    { 3880, 60 },
+    { 3940, 70 },
+    { 4000, 80 },
+    { 4090, 90 },
+    { 4200, 100 },
+};
+#define LIPO_CURVE_N (int)(sizeof(lipo_curve) / sizeof(lipo_curve[0]))
+
 int sdr5_battery_percent_from_mv(int mv) {
     if (mv <= 0) return -1;
-    /* Rough LiPo mapping: 3.3 V = 0 %, 4.2 V = 100 %. */
-    if (mv <= 3300) return 0;
-    if (mv >= 4200) return 100;
-    return (mv - 3300) * 100 / (4200 - 3300);
+    if (mv >= lipo_curve[LIPO_CURVE_N - 1].mv) return 100;
+    if (mv <= lipo_curve[0].mv) return 0;
+    for (int i = 1; i < LIPO_CURVE_N; i++) {
+        if (mv <= lipo_curve[i].mv) {
+            int mv0 = lipo_curve[i - 1].mv, p0 = lipo_curve[i - 1].pct;
+            int mv1 = lipo_curve[i].mv, p1 = lipo_curve[i].pct;
+            return p0 + (mv - mv0) * (p1 - p0) / (mv1 - mv0);
+        }
+    }
+    return 100;
 }
 
 int sdr5_battery_percent(void) {

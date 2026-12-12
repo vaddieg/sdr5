@@ -1161,7 +1161,7 @@ void sdr5_early_init(void) {
     lcd_backlight_init();
     lcd_backlight_set(bright_steps[DEFAULT_BRIGHT_IDX]);
     lcd_init();
-    sdr5_battery_init(); /* bring up the ADC for the battery sense line (GPIO6) */
+    sdr5_battery_init(); /* bring up the ADC for the battery sense line */
     sdr5_buzzer_init();  /* passive buzzer on GPIO1 (LEDC TIMER_1) */
     static const char *help[] = {
         "TURN    TUNE 1 MHZ PER DETENT",
@@ -1821,9 +1821,9 @@ void sdr5_app_run(void) {
         if (e.net != 0 && !app->usb_mode)
             sdr5_buzzer_click();
 
-        /* Battery: sample once a minute (the sense path is only enabled while
+        /* Battery: sample every 10 s (the sense path is only enabled while
          * reading). Refresh the status bar when the value changes. */
-        if (now_ms() - app->batt_last_ms >= 60000) {
+        if (now_ms() - app->batt_last_ms >= 10000) {
             app->batt_last_ms = now_ms();
             int mv = sdr5_battery_mv();
             app->batt_mv = mv;
