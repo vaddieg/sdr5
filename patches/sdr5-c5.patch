@@ -3891,10 +3891,10 @@ index 0000000..669af6f
 +}
 diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
 new file mode 100644
-index 0000000..2d877ca
+index 0000000..b172d0d
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,70 @@
 +#pragma once
 +/* Wi-Fi SSID scan (2.4 GHz + 5 GHz).
 + *
@@ -3910,7 +3910,14 @@ index 0000000..2d877ca
 +#include <stdbool.h>
 +#include <stdint.h>
 +
-+#define SDR5_SCAN_MAX 24 /* most APs kept from one scan */
++/* Most APs kept from one scan. Board A has PSRAM and headroom; Board B is
++ * no-PSRAM, so it keeps a smaller buffer. The S5S1 frame carries up to 255
++ * (count is a u8), so this is the only real limit. */
++#ifdef CONFIG_SDR5_BOARD_MINI
++#define SDR5_SCAN_MAX 32
++#else
++#define SDR5_SCAN_MAX 64
++#endif
 +
 +typedef struct {
 +    char ssid[33]; /* NUL-terminated, up to 32 chars (WIFI_SSID_MAX_LENGTH) */

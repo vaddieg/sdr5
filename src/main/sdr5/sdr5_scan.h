@@ -13,7 +13,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SDR5_SCAN_MAX 24 /* most APs kept from one scan */
+/* Most APs kept from one scan. Board A has PSRAM and headroom; Board B is
+ * no-PSRAM, so it keeps a smaller buffer. The S5S1 frame carries up to 255
+ * (count is a u8), so this is the only real limit. */
+#ifdef CONFIG_SDR5_BOARD_MINI
+#define SDR5_SCAN_MAX 32
+#else
+#define SDR5_SCAN_MAX 64
+#endif
 
 typedef struct {
     char ssid[33]; /* NUL-terminated, up to 32 chars (WIFI_SSID_MAX_LENGTH) */
