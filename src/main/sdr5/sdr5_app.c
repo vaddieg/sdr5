@@ -1079,7 +1079,11 @@ static void build_text(void) {
     /* FPS under the battery icon (top-right); stays at the right edge even
      * on the mini, where the icon itself sits inboard of the corner. */
     snprintf(b, sizeof(b), "%dFPS", (int)lroundf(app->fps));
-    text_add(W - 8 - text_width(b, 1), BAT_Y0 + BAT_H + 1, 1, c_dim, b);
+    int fps_x = W - 8 - text_width(b, 1);
+#ifdef CONFIG_SDR5_BOARD_MINI
+    fps_x -= 6; /* board B: nudge inboard of the rounded corner */
+#endif
+    text_add(fps_x, BAT_Y0 + BAT_H + 1, 1, c_dim, b);
 
     if (app->menu_open) {
         menu_text();
