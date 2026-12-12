@@ -13,6 +13,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "sdr5_display.h" /* lcd_rgb() */
 
 static SemaphoreHandle_t s_lock;
 static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
@@ -48,7 +49,8 @@ const char *sdr5_scan_auth_str(int auth) {
     }
 }
 
-/* Color of an SSID label by security:
+/* Color of an SSID label by security (via lcd_rgb so the RGB565 byte order
+ * and 6-bit green field match the rest of the UI):
  *   red    = open (non-secured)
  *   yellow = WPA3 (most secure)
  *   orange = WPA2 and other less-secure
@@ -56,15 +58,15 @@ const char *sdr5_scan_auth_str(int auth) {
 uint16_t sdr5_scan_auth_color(int auth) {
     switch ((wifi_auth_mode_t)auth) {
     case WIFI_AUTH_OPEN:
-        return 0xF100; /* red */
+        return lcd_rgb(255, 40, 40); /* red */
     case WIFI_AUTH_WPA3_PSK:
     case WIFI_AUTH_WPA2_WPA3_PSK:
     case WIFI_AUTH_WPA3_ENT_192:
     case WIFI_AUTH_WPA3_ENTERPRISE:
     case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
-        return 0xFFE0; /* yellow */
+        return lcd_rgb(255, 255, 60); /* yellow */
     default:
-        return 0xFD20; /* orange */
+        return lcd_rgb(255, 160, 30); /* orange */
     }
 }
 
