@@ -3672,10 +3672,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..55effef
+index 0000000..669af6f
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,213 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -3692,6 +3692,7 @@ index 0000000..55effef
 +#include "freertos/FreeRTOS.h"
 +#include "freertos/semphr.h"
 +#include "sdr5_display.h" /* lcd_rgb() */
++#include "sdr5_rx.h"      /* sdr_tune() */
 +
 +static SemaphoreHandle_t s_lock;
 +static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
@@ -3836,6 +3837,14 @@ index 0000000..55effef
 +    s_count = 0;
 +    xSemaphoreGive(s_lock);
 +
++    /* The SDR front end leaves the PHY locked to the last tune frequency
++     * (prepare_rx() -> phy_chip_set_chan(frequency_mhz, ...)). If the user was
++     * tuned into 5 GHz, the Wi-Fi scan cannot reach the 2.4 GHz channels
++     * (channel 1 is missed entirely). Reset the band to the 2.4 GHz range so
++     * the scan covers the whole 2.4 + 5 GHz spectrum, independent of the
++     * current SDR tuning. */
++    sdr_tune(2412);
++
 +    /* The SDR front end runs the radio in NULL mode + promiscuous RX. A Wi-Fi
 +     * scan needs the ordinary station RX path, so hand the radio to the Wi-Fi
 +     * driver: drop promiscuous, switch to STA mode, then scan. The app restores
@@ -3843,13 +3852,22 @@ index 0000000..55effef
 +    esp_wifi_set_promiscuous(false);
 +    esp_wifi_set_mode(WIFI_MODE_STA);
 +
++    /* Explicit regulatory domain (EU / ETSI): 2.4 GHz channels 1-13. The
++     * default ("worldwide") on this C5 only advertises a subset and can leave
++     * the low 2.4 GHz channels unscanned. */
++    wifi_country_t country = {
++        .cc = "EU",
++        .schan = 1,
++        .nchan = 13,
++        .max_tx_power = 20,
++        .policy = WIFI_COUNTRY_POLICY_MANUAL,
++    };
++    esp_wifi_set_country(&country);
++
 +    wifi_scan_config_t cfg = {
 +        .show_hidden = true,
 +        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
 +        .channel = 0, /* all channels (2.4 + 5 GHz) */
-+        /* Long per-channel dwell to catch weak/distant APs (the default 120 ms
-+         * max misses many). A full 2.4+5 GHz pass is ~30-40 s, which is fine
-+         * for a deliberate "list nearby networks" action. */
 +        .scan_time = {.active = {.min = 200, .max = 1000}},
 +    };
 +    esp_err_t e = esp_wifi_scan_start(&cfg, false);
