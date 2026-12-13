@@ -30,10 +30,23 @@ if [ ! -d esp-sdr/.git ]; then
 fi
 git -C esp-sdr submodule update --init --depth 1
 git -C esp-sdr checkout -q "$ESP_SDR_COMMIT" 2>/dev/null || true
-# Re-apply the patch if the working tree is clean (fresh clone / reset).
-if ! grep -q ESP_SDR_SDR5 esp-sdr/CMakeLists.txt; then
-    echo "==> applying patches/sdr5-c5.patch"
+# Branch-aware patching. esp-sdr/patched_from.txt stores the sdr5 branch the
+# patch was applied for; NO file = patch NOT applied. When the branch changes
+# (or the marker is missing) we fully reset esp-sdr, delete the marker, drop the
+# stale sdr5 sources, and re-apply the current branch's patch. The marker is
+# removed EXPLICITLY as part of the reset, so the state stays consistent even if
+# the re-apply is interrupted: no marker always means "needs patching".
+SDR5_MARKER="esp-sdr/patched_from.txt"
+CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
+if [ -f "$SDR5_MARKER" ] && [ "$(cat "$SDR5_MARKER")" = "$CUR_BRANCH" ]; then
+    : # esp-sdr is already patched for this branch
+else
+    echo "==> applying patches/sdr5-c5.patch for branch '$CUR_BRANCH'"
+    git -C esp-sdr reset --hard -q "$ESP_SDR_COMMIT"
+    rm -f "$SDR5_MARKER"
+    git -C esp-sdr clean -fdq main/sdr5
     git -C esp-sdr apply ../patches/sdr5-c5.patch
+    echo "$CUR_BRANCH" > "$SDR5_MARKER"
 fi
 
 echo "==> esp-idf"
