@@ -34,7 +34,10 @@ typedef struct {
 /* Capture ~n_ms of IQ around freq_mhz at the given rate code into an internal
  * (PSRAM) buffer. Returns the number of samples captured (0 on failure). The
  * buffer is owned by the module; use sdr5_cell_iq()/nsamples() to read it. */
-int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code);
+/* bw: sdr_bandwidth value (0=wide, 12/20/30/40/48 MHz, -1=auto). lpf: sdr_lpf
+ * code (-1 auto, 0/4/8/12). gain: manual PHY code (0 = leave as-is). Applied
+ * before tuning. */
+int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain);
 
 const int16_t *sdr5_cell_iq(void);   /* I,Q interleaved, 16-bit */
 int      sdr5_cell_nsamples(void);

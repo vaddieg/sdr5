@@ -298,7 +298,7 @@ index 11939ab..a586c36 100644
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
-index e083dfa..80a5ce1 100644
+index e083dfa..69607d8 100644
 --- a/main/families/c5_c6_c61/receiver.c
 +++ b/main/families/c5_c6_c61/receiver.c
 @@ -39,12 +39,17 @@
@@ -466,7 +466,7 @@ index e083dfa..80a5ce1 100644
  #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
  static bool ring_test(const char *line) {
      unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
-@@ -276,6 +359,41 @@ static bool ring_test(const char *line) {
+@@ -276,6 +359,43 @@ static bool ring_test(const char *line) {
  
  static void handle_command(char *line);
  
@@ -484,7 +484,9 @@ index e083dfa..80a5ce1 100644
 +        e = nvs_flash_init();
 +    }
 +    ESP_ERROR_CHECK(e);
-+    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 1024, .rx_buffer_size = 256};
++    /* Larger TX ring: the raw-IQ dev stream pushes ~8 KB frames; a 1024-byte
++     * ring can't hold one and drops the write when the host drains slowly. */
++    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 16384, .rx_buffer_size = 1024};
 +    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
 +    ESP_ERROR_CHECK(esp_event_loop_create_default());
 +    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -508,7 +510,7 @@ index e083dfa..80a5ce1 100644
  void app_main(void) {
  
      esp_log_level_set("*", ESP_LOG_NONE);
-@@ -312,6 +430,7 @@ void app_main(void) {
+@@ -312,6 +432,7 @@ void app_main(void) {
      burst_serial_init();
      burst_serial_serve(handle_command);
  }
@@ -518,10 +520,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..da2d04a
+index 0000000..02c4e4e
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2260 @@
+@@ -0,0 +1,2282 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -641,14 +643,15 @@ index 0000000..da2d04a
 + * representative centre per common band; the sync search finds the cell if the
 + * broadcast falls within the captured window. MHz + short label. */
 +#ifndef CONFIG_SDR5_BOARD_MINI
++/* Downlink centre frequencies (base-station transmit) per LTE band. */
 +static const struct { unsigned mhz; const char *band; } cell_bands[] = {
-+    {1950, "B1 2100"},
-+    {1747, "B3 1800"},
-+    {2535, "B7 2600"},
-+    {1870, "B2 1900"},
-+    {897,  "B8 900"},
-+    {847,  "B20 800"},
-+    {745,  "B28 700"},
++    {2140, "B1 2100 DL"},
++    {1960, "B2 1900 DL"},
++    {1842, "B3 1800 DL"},
++    {2655, "B7 2600 DL"},
++    {942,  "B8 900 DL"},
++    {847,  "B20 800 DL"},
++    {718,  "B28 700 DL"},
 +};
 +#define CELL_BAND_COUNT (int)(sizeof(cell_bands) / sizeof(cell_bands[0]))
 +#endif
@@ -2211,6 +2214,24 @@ index 0000000..da2d04a
 +        app->redraw_full = true;
 +        return SDR5_ACK_OK;
 +    }
++    case SDR5_CMD_IQDUMP: {
++        /* Development aid: capture raw IQ at the given frequency and stream it
++         * to the host (S5IQ header + IQ frames). args: freq_mhz u32, n_ms u16. */
++        unsigned mhz = hcmd_u32(c, 0);
++        unsigned n_ms = hcmd_u16(c, 4);
++        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
++        if (n_ms < 20u) n_ms = 20u;
++        if (n_ms > 400u) n_ms = 400u;
++        sdr5_dbg("iqdump %u MHz %u ms\n", mhz, n_ms);
++        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */) <= 0)
++            return SDR5_ACK_ERR_PARAM;
++        sdr5_dbg("iqdump captured\n");
++        app->redraw_full = true;
++        sdr5_iq_stream((unsigned)mhz * 1000u, (unsigned)sdr5_cell_rate_mhz() * 1000000u,
++                       sdr5_cell_nsamples(), sdr5_cell_iq());
++        app->redraw_full = true;
++        return SDR5_ACK_OK;
++    }
 +#endif
 +    default:
 +        return SDR5_ACK_ERR_PARAM;
@@ -2603,16 +2624,19 @@ index 0000000..da2d04a
 +                text_add(16, 118, 1, c_dim, st);
 +                if (app->cell_nfound > 0) {
 +                    sdr5_cell_result_t *r = &app->cell_found[app->cell_nfound - 1];
-+                    char bb[28];
-+                    snprintf(bb, sizeof(bb), "PCI %d @ %u MHZ", r->pci, r->freq_mhz);
-+                    text_add(16, 140, 1, c_peak, bb);
++                    char bb[32];
++                    snprintf(bb, sizeof(bb), "PCI %d @ %u MHz", r->pci, r->freq_mhz);
++                    text_add(16, 138, 1, c_peak, bb);
++                    char bg[32];
++                    snprintf(bg, sizeof(bg), "NID1=%d NID2=%d", r->nid1, r->nid2);
++                    text_add(16, 154, 1, c_dim, bg);
 +                }
 +                lcd_draw_rows(0, H, splash_row, NULL);
 +                vTaskDelay(pdMS_TO_TICKS(40)); /* let the screen paint before the slow scan */
 +
 +                sdr5_cell_result_t res;
 +                sdr5_cell_scan(cell_bands[app->cell_step].mhz, &res);
-+                if (res.sync_ok && app->cell_nfound < 16)
++                if (res.sss_ok && app->cell_nfound < 16)
 +                    app->cell_found[app->cell_nfound++] = res;
 +                app->cell_step++;
 +                app->cell_done++;
@@ -3149,10 +3173,10 @@ index 0000000..41d100b
 +void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_cell.c b/main/sdr5/sdr5_cell.c
 new file mode 100644
-index 0000000..8727e62
+index 0000000..259a71f
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,315 @@
 +/*
 + * sdr5_cell.c — on-device LTE capture + PSS/SSS/MIB/SIB1 decode (Board A).
 + *
@@ -3316,28 +3340,164 @@ index 0000000..8727e62
 +    s_pss_peak = maxpos;
 +    if (out) {
 +        out->sync_ok = found;
-+        out->pci = found ? s_pss_root : -1; /* PCI mod 3 so far */
++        out->nid2 = found ? (s_pss_root + 1) % 3 : -1; /* roots {25,29,34} -> {1,2,0} */
 +    }
 +    return found;
 +}
 +
-+/* Full scan of one centre frequency. Stage 1 (PSS) implemented; later stages
-+ * (SSS/MIB/SIB1) will be added here. */
++/* ---- Stage 2: SSS (full PCI) -------------------------------------------- */
++/* The 3 length-31 m-sequences (36.211 6.11.2.1), stored as +-1. */
++static int8_t s_st[31], s_ct[31], s_zt[31];
++static int   s_sss_init = 0;
++static void sss_init(void) {
++    int xs[31], xc[31], xz[31];
++    for (int i = 0; i < 5; i++) xs[i] = xc[i] = xz[i] = 0;
++    xs[4] = xc[4] = xz[4] = 1;
++    for (int n = 5; n < 31; n++) {
++        xs[n] = (xs[n-3] + xs[n-5]) & 1;
++        xc[n] = (xc[n-2] + xc[n-5]) & 1;
++        xz[n] = (xz[n-1] + xz[n-3] + xz[n-4] + xz[n-5]) & 1;
++    }
++    for (int i = 0; i < 31; i++) { s_st[i] = xs[i] ? -1 : 1; s_ct[i] = xc[i] ? -1 : 1; s_zt[i] = xz[i] ? -1 : 1; }
++    s_sss_init = 1;
++}
++
++/* The SSS is ONE OFDM symbol (66.7 us). At the capture rate that is ~667
++ * samples (10 Msps). We generate the time-domain sequence at the actual rate. */
++static int s_sss_len;    /* time-domain SSS length (samples) */
++static int s_sss_tw_init;
++#define SSS_TW_MAX 700
++static int16_t *s_tw_re;   /* Q6 twiddles, precomputed in PSRAM (BSS is full) */
++static int16_t *s_tw_im;
++
++static void sss_tw_init(void) {
++    double fs = (double)s_rate_mhz * 1e6;
++    s_tw_re = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
++    s_tw_im = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
++    if (!s_tw_re || !s_tw_im) { s_sss_tw_init = -1; return; }
++    for (int k = 0; k < 62; k++)
++        for (int n = 0; n < SSS_TW_MAX; n++) {
++            double a = 2.0 * M_PI * (double)(k - 30) * 15000.0 * (double)n / fs;
++            s_tw_re[k * SSS_TW_MAX + n] = (int16_t)lrint(cos(a) * 64.0);
++            s_tw_im[k * SSS_TW_MAX + n] = (int16_t)lrint(sin(a) * 64.0);
++        }
++    s_sss_tw_init = 1;
++}
++
++/* Build the TIME-domain SSS (int16) for a candidate cell at the capture rate.
++ * F[62] is the BPSK subcarrier sequence (36.211); rendered as an OFDM symbol
++ * sampled at s_rate_mhz Msps. Verified on the host against the 36.211 reference. */
++static void sss_seq(int nid1, int nid2, int sub5, int16_t *re, int16_t *im) {
++    int qp = nid1 / 30;
++    int q = (nid1 + qp * (qp + 1) / 2) / 30;
++    int mp = nid1 + q * (q + 1) / 2;
++    int m0 = mp % 31;
++    int m1 = (m0 + mp / 31 + 1) % 31;
++    int8_t F[62];
++    for (int n = 0; n < 31; n++) {
++        F[2 * n]     = (int8_t)(s_st[(n + (sub5 ? m1 : m0)) % 31] * s_ct[(n + nid2) % 31]);
++        F[2 * n + 1] = (int8_t)(s_st[(n + (sub5 ? m0 : m1)) % 31] * s_ct[(n + nid2 + 3) % 31]
++                                * s_zt[(n + (sub5 ? m1 % 8 : m0 % 8)) % 31]);
++    }
++    for (int n = 0; n < s_sss_len; n++) {
++        int32_t ar = 0, ai = 0;
++        for (int k = 0; k < 62; k++) {
++            ar += (int32_t)F[k] * s_tw_re[k * SSS_TW_MAX + n];
++            ai += (int32_t)F[k] * s_tw_im[k * SSS_TW_MAX + n];
++        }
++        re[n] = (int16_t)(ar >> 6);
++        im[n] = (int16_t)(ai >> 6);
++    }
++}
++
++/* Correlate the captured IQ with one SSS (len samples) over a window; return
++ * the best |power| (int64) and its absolute position. */
++static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
++                             const int16_t *re, const int16_t *im, int *pos) {
++    int64_t best = 0; int bp = -1;
++    for (int p = lo; p <= hi; p++) {
++        int64_t ar = 0, ai = 0;
++        for (int k = 0; k < s_sss_len; k++) {
++            int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
++            ar += (int64_t)x * re[k] + (int64_t)y * im[k];
++            ai += (int64_t)y * re[k] - (int64_t)x * im[k];
++        }
++        int64_t c = ar * ar / s_sss_len + ai * ai / s_sss_len; /* normalise by length */
++        if (c > best) { best = c; bp = p; }
++    }
++    if (pos) *pos = bp;
++    return best;
++}
++
++bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
++    if (!s_sss_init) sss_init();
++    if (!s_pss_peak) return false;
++    /* One OFDM symbol (66.7 us) at the capture rate. */
++    s_sss_len = (int)((double)s_rate_mhz * 1e6 * 66.7e-6 + 0.5);
++    if (s_sss_len > SSS_TW_MAX) s_sss_len = SSS_TW_MAX;
++    if (!s_sss_tw_init) sss_tw_init();
++    if (s_sss_tw_init < 0) return false;
++    if (s_sss_len < 32) s_sss_len = 32;
++    int n = s_n;
++    /* The SSS is one symbol BEFORE the PSS; small window around that offset. */
++    int center = s_pss_peak - s_sss_len;
++    int lo = center - 100; if (lo < 0) lo = 0;
++    int hi = center + 100; if (hi > n - s_sss_len) hi = n - s_sss_len;
++    if (hi <= lo) return false;
++
++    /* Static buffers: a 667-sample sequence won't fit the 8 KB task stack. */
++    static int16_t re[800], im[800];
++    /* Search all (nid1, nid2, subframe) -- the SSS is specific to the PCI. */
++    int64_t best = 0; int best_nid1 = -1, best_nid2 = -1, best_sf = 0, best_pos = -1;
++    for (int nid2 = 0; nid2 < 3; nid2++)
++        for (int nid1 = 0; nid1 < 168; nid1++)
++            for (int sf = 0; sf < 2; sf++) {
++                sss_seq(nid1, nid2, sf, re, im);
++                int p;
++                int64_t c = sss_correlate(s_iq, lo, hi, re, im, &p);
++                if (c > best) { best = c; best_nid1 = nid1; best_nid2 = nid2; best_sf = sf; best_pos = p; }
++            }
++
++    /* Baseline: mean peak of a few wrong groups in the same window. */
++    int64_t base = 0;
++    for (int g = 10; g < 40; g += 5) {
++        sss_seq(g, best_nid2, 0, re, im);
++        base += sss_correlate(s_iq, lo, hi, re, im, NULL);
++    }
++    base /= 6;
++    bool ok = best_nid1 >= 0 && best > 8 * base;
++
++    sdr5_dbg("sss nid2=%d nid1=%d sf=%d pos=%d peak/base=%.1f ok=%d\n",
++             best_nid2, best_nid1, best_sf, best_pos, (double)best / (double)(base + 1), (int)ok);
++    if (out) {
++        out->nid2 = best_nid2;
++        out->nid1 = ok ? best_nid1 : -1;
++        out->sss_ok = ok;
++        if (ok) out->pci = 3 * best_nid1 + best_nid2;
++    }
++    return ok;
++}
++
++/* Full scan of one centre frequency. Stage 1 (PSS) + stage 2 (SSS) implemented;
++ * later stages (MIB/SIB1) build on the same buffer. */
 +bool sdr5_cell_scan(unsigned freq_mhz, sdr5_cell_result_t *out) {
 +    memset(out, 0, sizeof(*out));
 +    out->freq_mhz = freq_mhz;
 +    out->pci = -1;
++    out->nid1 = -1;
++    out->nid2 = -1;
 +    int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */);
 +    if (n <= 0) return false;
 +    sdr5_cell_find_pss(out);
++    if (out->sync_ok) sdr5_cell_find_sss(out);
 +    return true;
 +}
 diff --git a/main/sdr5/sdr5_cell.h b/main/sdr5/sdr5_cell.h
 new file mode 100644
-index 0000000..29997d0
+index 0000000..1a149e7
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,51 @@
 +#pragma once
 +/* sdr5_cell — on-device LTE cell scan/decode (Board A only).
 + *
@@ -3361,6 +3521,8 @@ index 0000000..29997d0
 +typedef struct {
 +    unsigned freq_mhz;      /* centre we tuned to */
 +    int      pci;           /* physical cell id 0..503; -1 if not found */
++    int      nid1;          /* SSS group 0..167, -1 if not found */
++    int      nid2;          /* PSS sub-id 0..2, -1 if not found */
 +    bool     sync_ok;       /* PSS detected */
 +    bool     sss_ok;        /* SSS decoded (full PCI) */
 +    bool     mib_ok;        /* MIB decoded */
@@ -3378,9 +3540,12 @@ index 0000000..29997d0
 +int      sdr5_cell_nsamples(void);
 +int      sdr5_cell_rate_mhz(void);   /* sample rate in Msps of the last capture */
 +
-+/* Stage 1: PSS detection. Fills result->sync_ok and pci (mod 3) + timing.
++/* Stage 1: PSS detection. Fills result->sync_ok, nid2 + timing.
 + * Operates on the module's captured IQ buffer. */
 +bool sdr5_cell_find_pss(sdr5_cell_result_t *out);
++
++/* Stage 2: SSS detection around the PSS hit. Fills nid1, sss_ok, pci. */
++bool sdr5_cell_find_sss(sdr5_cell_result_t *out);
 +
 +/* Run a full scan of one centre frequency (capture + decode). Slow. */
 +bool sdr5_cell_scan(unsigned freq_mhz, sdr5_cell_result_t *out);
@@ -3477,10 +3642,10 @@ index 0000000..3984f6d
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..c132af3
+index 0000000..6e03d9a
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +#ifndef SDR5_CONTROL_H
 +#define SDR5_CONTROL_H
 +
@@ -3525,6 +3690,7 @@ index 0000000..c132af3
 +#define SDR5_CMD_ACQUIRE    0x06
 +#define SDR5_CMD_SCAN       0x08
 +#define SDR5_CMD_CELLULAR   0x09 /* start cellular (LTE) scan+decode (Board A) */
++#define SDR5_CMD_IQDUMP     0x0A /* capture raw IQ and stream to host (dev aid) */
 +
 +#define SDR5_ACK_OK         0
 +#define SDR5_ACK_ERR_PARAM  1
@@ -4348,10 +4514,10 @@ index 0000000..b172d0d
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..a0f453a
+index 0000000..e8b62bd
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,174 @@
 +#include "sdr5_stream.h"
 +
 +#include <stdarg.h>
@@ -4361,6 +4527,8 @@ index 0000000..a0f453a
 +#include "driver/usb_serial_jtag.h"
 +#include "esp_rom_crc.h"
 +#include "esp_rom_sys.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
 +#include "sdr5_scan.h"
 +
 +/* Reliable diagnostic print: goes straight to the USB console, no log component.
@@ -4475,12 +4643,61 @@ index 0000000..a0f453a
 +    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
 +    free(buf);
 +}
++
++/* ---- Raw IQ stream (development aid) ------------------------------------- */
++static void iq_send(uint8_t *buf, const char *magic, const uint8_t *payload, uint32_t len) {
++    memcpy(buf, magic, 4);
++    if (len && payload) memcpy(buf + 4, payload, len);
++    uint32_t crc = esp_rom_crc32_le(0, buf + 4, len);
++    memcpy(buf + 4 + len, &crc, 4);
++    usb_serial_jtag_write_bytes(buf, 8 + len, 40);
++}
++
++void sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, int n_samples, const int16_t *iq) {
++    if (!iq || n_samples <= 0) return;
++    /* One heap buffer (the main task stack is only 8 KB -- no large stack
++     * arrays). Small chunks keep the frame size modest. */
++    const int chunk = 4096; /* samples per frame (8 KB) */
++    uint8_t *buf = malloc(4 + 2 + chunk * 2 + 4);
++    if (!buf) return;
++
++    /* Header. */
++    uint8_t h[12];
++    sdr5_dbg("iq_stream start n=%d buf=%p\n", n_samples, (void *)buf);
++    memcpy(&h[0], &freq_hz, 4);
++    memcpy(&h[4], &rate_hz, 4);
++    memcpy(&h[8], &n_samples, 4);
++    iq_send(buf, "S5IQ", h, 12);
++    sdr5_dbg("iq_stream header sent\n");
++
++    int frames = 0;
++    for (int off = 0; off < n_samples; off += chunk) {
++        int len = (n_samples - off < chunk) ? (n_samples - off) : chunk;
++        if (len & 1) len--;
++        if (len <= 0) { sdr5_dbg("iq loop break len=%d off=%d\n", len, off); break; }
++        memcpy(buf, "S5ID", 4); /* per-frame magic */
++        buf[4] = (uint8_t)(len & 0xff); buf[5] = (uint8_t)(len >> 8);
++        memcpy(buf + 6, iq + off, (size_t)len * 2);
++        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
++        memcpy(buf + 6 + len * 2, &crc, 4);
++        uint32_t total = 8 + 2 + (uint32_t)len * 2;
++        int w = usb_serial_jtag_write_bytes(buf, total, 500);
++        if (off == 0) sdr5_dbg("iq f0 write returned %d of %d\n", w, (int)total);
++        usb_serial_jtag_wait_tx_done(1000);
++        frames++;
++        vTaskDelay(pdMS_TO_TICKS(5));
++    }
++    sdr5_dbg("iq_stream done frames=%d\n", frames);
++    /* End marker. */
++    iq_send(buf, "S5IE", NULL, 0);
++    free(buf);
++}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..2f78dfc
+index 0000000..c3d9d92
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,37 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -4508,6 +4725,12 @@ index 0000000..2f78dfc
 + * list. status 0 = ok, 1 = error. Reads the current scan results (from
 + * sdr5_scan.c) and streams one record if a host is attached. */
 +void sdr5_scan_frame(uint8_t status);
++
++/* Stream a raw IQ buffer to the host (development aid): a S5IQ header
++ * (freq Hz, sample rate Hz, n_samples), then the interleaved int16 I/Q in
++ * 'IQ' frames until all samples are sent. */
++void sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, int n_samples,
++                   const int16_t *iq);
 +
 +/* Write a message straight to the USB console (the native Serial/JTAG port).
 + * Reliable: bypasses the log component entirely. For diagnostics. */

@@ -15,11 +15,15 @@ def main():
     freq_mhz = int(sys.argv[2])
     n_ms = int(sys.argv[3]) if len(sys.argv) > 3 else 150
     out = sys.argv[4] if len(sys.argv) > 4 else f"iq_{freq_mhz}.iq"
+    # optional: lpf (byte6), gain (byte7). defaults lpf=8, gain=40.
+    lpf = int(sys.argv[5]) if len(sys.argv) > 5 else 8
+    gain = int(sys.argv[6]) if len(sys.argv) > 6 else 40
 
     s = serial.Serial(port, 115200, timeout=0.2)
     s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False
     time.sleep(1.5); s.reset_input_buffer()
-    cmd(s, 0x0A, freq_mhz.to_bytes(4, "little") + n_ms.to_bytes(2, "little"))
+    cmd(s, 0x0A, freq_mhz.to_bytes(4, "little") + n_ms.to_bytes(2, "little")
+        + bytes([(lpf+1) & 0xff, gain & 0xff]))
 
     # Just accumulate bytes fast (drain the host side), parse afterwards.
     data = bytearray()

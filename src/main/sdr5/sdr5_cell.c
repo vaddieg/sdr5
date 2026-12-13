@@ -42,7 +42,7 @@ int sdr5_cell_rate_mhz(void) { return s_rate_mhz; }
 /* 10-bit two's-complement field -> signed int16. */
 static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v << 6) >> 6); }
 
-int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code) {
+int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain) {
     int rate_mhz = rate_to_mhz(rate_code);
     int target = (int)((long)n_ms * (long)rate_mhz * 1000L); /* ms * Msps * 1000 = samples */
     if (target <= 0) return 0;
@@ -57,9 +57,12 @@ int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code) {
     s_n = 0;
     s_rate_mhz = rate_mhz;
 
-    /* Narrow the digital LPF for the cellular band: the default (widest) lets
-     * out-of-band interferers into the correlation and creates spurious peaks. */
-    sdr_lpf(12);
+    /* RF front-end: set the analog bandwidth + digital LPF for the cellular
+     * band (a narrower pass-band rejects out-of-band noise/interferers and
+     * improves the sync-signal SNR). */
+    if (bw >= 0) sdr_bandwidth(bw);
+    if (lpf >= 0) sdr_lpf(lpf);
+    if (gain > 0) sdr_gain_set(true, (unsigned)gain); /* manual, avoid clipping */
     if (!sdr_tune(freq_mhz)) { sdr5_dbg("cell_cap tune FAIL\n"); return 0; }
     vTaskDelay(pdMS_TO_TICKS(60)); /* let the LO/DC settle */
 
@@ -307,7 +310,8 @@ bool sdr5_cell_scan(unsigned freq_mhz, sdr5_cell_result_t *out) {
     out->pci = -1;
     out->nid1 = -1;
     out->nid2 = -1;
-    int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */);
+    /* LTE: ~20 MHz analog pass-band, moderate digital LPF, moderate gain. */
+    int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */, 20, 8, 40);
     if (n <= 0) return false;
     sdr5_cell_find_pss(out);
     if (out->sync_ok) sdr5_cell_find_sss(out);

@@ -1693,11 +1693,14 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
          * to the host (S5IQ header + IQ frames). args: freq_mhz u32, n_ms u16. */
         unsigned mhz = hcmd_u32(c, 0);
         unsigned n_ms = hcmd_u16(c, 4);
+        /* byte6 = lpf code (255=auto), byte7 = manual gain (0 = leave as-is). */
+        int lpf = (int)hcmd_u8(c, 6) - 1;
+        int gain = (int)hcmd_u8(c, 7);
         if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
         if (n_ms < 20u) n_ms = 20u;
         if (n_ms > 400u) n_ms = 400u;
-        sdr5_dbg("iqdump %u MHz %u ms\n", mhz, n_ms);
-        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */) <= 0)
+        sdr5_dbg("iqdump %u MHz %u ms lpf=%d gain=%d\n", mhz, n_ms, lpf, gain);
+        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 20, lpf, gain) <= 0)
             return SDR5_ACK_ERR_PARAM;
         sdr5_dbg("iqdump captured\n");
         app->redraw_full = true;
