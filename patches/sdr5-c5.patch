@@ -520,10 +520,10 @@ index e083dfa..69607d8 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..02c4e4e
+index 0000000..6b3a2ab
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2282 @@
+@@ -0,0 +1,2285 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -2219,11 +2219,14 @@ index 0000000..02c4e4e
 +         * to the host (S5IQ header + IQ frames). args: freq_mhz u32, n_ms u16. */
 +        unsigned mhz = hcmd_u32(c, 0);
 +        unsigned n_ms = hcmd_u16(c, 4);
++        /* byte6 = lpf code (255=auto), byte7 = manual gain (0 = leave as-is). */
++        int lpf = (int)hcmd_u8(c, 6) - 1;
++        int gain = (int)hcmd_u8(c, 7);
 +        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
 +        if (n_ms < 20u) n_ms = 20u;
 +        if (n_ms > 400u) n_ms = 400u;
-+        sdr5_dbg("iqdump %u MHz %u ms\n", mhz, n_ms);
-+        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */) <= 0)
++        sdr5_dbg("iqdump %u MHz %u ms lpf=%d gain=%d\n", mhz, n_ms, lpf, gain);
++        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 20, lpf, gain) <= 0)
 +            return SDR5_ACK_ERR_PARAM;
 +        sdr5_dbg("iqdump captured\n");
 +        app->redraw_full = true;
@@ -3173,10 +3176,10 @@ index 0000000..41d100b
 +void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_cell.c b/main/sdr5/sdr5_cell.c
 new file mode 100644
-index 0000000..259a71f
+index 0000000..8795bfa
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.c
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,319 @@
 +/*
 + * sdr5_cell.c — on-device LTE capture + PSS/SSS/MIB/SIB1 decode (Board A).
 + *
@@ -3221,7 +3224,7 @@ index 0000000..259a71f
 +/* 10-bit two's-complement field -> signed int16. */
 +static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v << 6) >> 6); }
 +
-+int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code) {
++int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain) {
 +    int rate_mhz = rate_to_mhz(rate_code);
 +    int target = (int)((long)n_ms * (long)rate_mhz * 1000L); /* ms * Msps * 1000 = samples */
 +    if (target <= 0) return 0;
@@ -3236,9 +3239,12 @@ index 0000000..259a71f
 +    s_n = 0;
 +    s_rate_mhz = rate_mhz;
 +
-+    /* Narrow the digital LPF for the cellular band: the default (widest) lets
-+     * out-of-band interferers into the correlation and creates spurious peaks. */
-+    sdr_lpf(12);
++    /* RF front-end: set the analog bandwidth + digital LPF for the cellular
++     * band (a narrower pass-band rejects out-of-band noise/interferers and
++     * improves the sync-signal SNR). */
++    if (bw >= 0) sdr_bandwidth(bw);
++    if (lpf >= 0) sdr_lpf(lpf);
++    if (gain > 0) sdr_gain_set(true, (unsigned)gain); /* manual, avoid clipping */
 +    if (!sdr_tune(freq_mhz)) { sdr5_dbg("cell_cap tune FAIL\n"); return 0; }
 +    vTaskDelay(pdMS_TO_TICKS(60)); /* let the LO/DC settle */
 +
@@ -3486,7 +3492,8 @@ index 0000000..259a71f
 +    out->pci = -1;
 +    out->nid1 = -1;
 +    out->nid2 = -1;
-+    int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */);
++    /* LTE: ~20 MHz analog pass-band, moderate digital LPF, moderate gain. */
++    int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */, 20, 8, 40);
 +    if (n <= 0) return false;
 +    sdr5_cell_find_pss(out);
 +    if (out->sync_ok) sdr5_cell_find_sss(out);
@@ -3494,10 +3501,10 @@ index 0000000..259a71f
 +}
 diff --git a/main/sdr5/sdr5_cell.h b/main/sdr5/sdr5_cell.h
 new file mode 100644
-index 0000000..1a149e7
+index 0000000..f542863
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,54 @@
 +#pragma once
 +/* sdr5_cell — on-device LTE cell scan/decode (Board A only).
 + *
@@ -3534,7 +3541,10 @@ index 0000000..1a149e7
 +/* Capture ~n_ms of IQ around freq_mhz at the given rate code into an internal
 + * (PSRAM) buffer. Returns the number of samples captured (0 on failure). The
 + * buffer is owned by the module; use sdr5_cell_iq()/nsamples() to read it. */
-+int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code);
++/* bw: sdr_bandwidth value (0=wide, 12/20/30/40/48 MHz, -1=auto). lpf: sdr_lpf
++ * code (-1 auto, 0/4/8/12). gain: manual PHY code (0 = leave as-is). Applied
++ * before tuning. */
++int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain);
 +
 +const int16_t *sdr5_cell_iq(void);   /* I,Q interleaved, 16-bit */
 +int      sdr5_cell_nsamples(void);

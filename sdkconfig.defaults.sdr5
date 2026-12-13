@@ -5,8 +5,10 @@
 CONFIG_IDF_TARGET="esp32c5"
 # CONFIG_ESPTOOLPY_FLASHSIZE_2MB is not set
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
-# Single factory app image; no OTA needed for Phase 1.
-CONFIG_PARTITION_TABLE_SINGLE_APP=y
+# Single factory app image (4 MB), no OTA. The LTE-sync references (twiddle
+ # table + PSS/SSS) are const in flash, so the app needs more than the stock 1 MB.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # XIAO-C5 has external PSRAM; enable it so the large waterfall buffer can live
 # outside the tight internal RAM (leaves room for the deep-sleep runtime).
 CONFIG_SPIRAM=y

@@ -85,33 +85,28 @@ int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int 
     return captured;
 }
 
+/* Shared time-domain twiddle table (PSS + SSS both render the 62 sync
+ * subcarriers into 667 samples at the fixed 10 Msps cellular rate). Precomputed
+ * on the host and stored const in flash (rodata) so it does NOT use the C5
+ * internal-RAM BSS, which is guarded against the RF dump buffer. */
+#include "sdr5_cell_tw.h"
+static int s_sss_len = SDR5_CELL_TW_L; /* time-domain symbol length (samples) */
+#define SSS_TW_MAX SDR5_CELL_TW_L
+static const int16_t *s_tw_re = sdr5_cell_tw_re;
+static const int16_t *s_tw_im = sdr5_cell_tw_im;
+
 /* ---------- Stage 1: PSS detection ---------- */
 
-#define PSS_N 62
-static const int s_pss_roots[3] = {25, 29, 34};
-
-/* Generate a Zadoff-Chu PSS for root u into int16 (Q3, +-8). The scale is
- * small on purpose: the correlation is a 62-tap MAC, and squaring the
- * accumulator (for the power) must stay well inside int32/int64 without
- * overflow, even summed over ~10^5 positions. Relative scale is irrelevant for
- * peak-vs-noise detection. */
-static void gen_pss(int u, int16_t *re, int16_t *im) {
-    for (int n = 0; n < PSS_N; n++) {
-        double angle;
-        if ((u & 1) == 0) angle = -M_PI * (double)u * (double)n * (double)(n + 1) / (double)PSS_N;
-        else              angle = -M_PI * (double)u * (double)n * (double)n / (double)PSS_N;
-        re[n] = (int16_t)lrint(cos(angle) * 8.0);
-        im[n] = (int16_t)lrint(sin(angle) * 8.0);
-    }
-}
+/* Precomputed time-domain PSS references (667 samples each), const in flash.
+ * Index order = {25, 29, 34}; s_pss_root is the index into these. */
+static const int16_t *const s_pss_ref_re[3] = {sdr5_pss_re_25, sdr5_pss_re_29, sdr5_pss_re_34};
+static const int16_t *const s_pss_ref_im[3] = {sdr5_pss_im_25, sdr5_pss_im_29, sdr5_pss_im_34};
 
 /* Correlate the IQ buffer against all 3 PSS roots; report the strongest hit.
  * Two-stage: a coarse stride to find the region, then a fine pass around it.
  * Returns true if a plausible peak was found (power well above the mean). */
 bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
-    if (s_n < PSS_N * 2) return false;
-    int16_t pr[3][PSS_N], pi[3][PSS_N];
-    for (int r = 0; r < 3; r++) gen_pss(s_pss_roots[r], pr[r], pi[r]);
+    if (s_n < s_sss_len * 2) return false;
 
     const int16_t *iq = s_iq;
     int n = s_n;
@@ -119,16 +114,17 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
     int64_t maxpow = 0;
     int64_t sum = 0; int64_t cnt = 0;
 
-    /* Coarse pass (stride 4) over all positions and roots. The per-tap
-     * accumulate stays int32 (62 taps x ~2^24 fits); only the final power is
-     * computed in int64 to avoid squaring overflow. */
-    for (int p = 0; p + PSS_N <= n; p += 4) {
+    /* Coarse pass (stride 8) over all positions and roots. Per-tap accumulate
+     * stays int32 (667 taps x ~2^24 fits); only the final power is int64. */
+    for (int p = 0; p + s_sss_len <= n; p += 8) {
         for (int r = 0; r < 3; r++) {
+            const int16_t *re = s_pss_ref_re[r];
+            const int16_t *im = s_pss_ref_im[r];
             int32_t acc_re = 0, acc_im = 0;
-            for (int k = 0; k < PSS_N; k++) {
+            for (int k = 0; k < s_sss_len; k++) {
                 int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
-                acc_re += (int32_t)x * pr[r][k] - (int32_t)y * pi[r][k];
-                acc_im += (int32_t)x * pi[r][k] + (int32_t)y * pr[r][k];
+                acc_re += (int32_t)x * re[k] - (int32_t)y * im[k];
+                acc_im += (int32_t)x * im[k] + (int32_t)y * re[k];
             }
             int64_t pow = (int64_t)acc_re * acc_re + (int64_t)acc_im * acc_im;
             sum += pow; cnt++;
@@ -141,14 +137,16 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
     maxpow = 0;
     int lo = maxpos - 24, hi = maxpos + 24;
     if (lo < 0) lo = 0;
-    if (hi > n - PSS_N) hi = n - PSS_N;
+    if (hi > n - s_sss_len) hi = n - s_sss_len;
     for (int p = lo; p <= hi; p++) {
         for (int r = 0; r < 3; r++) {
+            const int16_t *re = s_pss_ref_re[r];
+            const int16_t *im = s_pss_ref_im[r];
             int32_t acc_re = 0, acc_im = 0;
-            for (int k = 0; k < PSS_N; k++) {
+            for (int k = 0; k < s_sss_len; k++) {
                 int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
-                acc_re += (int32_t)x * pr[r][k] - (int32_t)y * pi[r][k];
-                acc_im += (int32_t)x * pi[r][k] + (int32_t)y * pr[r][k];
+                acc_re += (int32_t)x * re[k] - (int32_t)y * im[k];
+                acc_im += (int32_t)x * im[k] + (int32_t)y * re[k];
             }
             int64_t pow = (int64_t)acc_re * acc_re + (int64_t)acc_im * acc_im;
             if (pow > maxpow) { maxpow = pow; maxpos = p; s_pss_root = r; }
@@ -184,28 +182,6 @@ static void sss_init(void) {
     }
     for (int i = 0; i < 31; i++) { s_st[i] = xs[i] ? -1 : 1; s_ct[i] = xc[i] ? -1 : 1; s_zt[i] = xz[i] ? -1 : 1; }
     s_sss_init = 1;
-}
-
-/* The SSS is ONE OFDM symbol (66.7 us). At the capture rate that is ~667
- * samples (10 Msps). We generate the time-domain sequence at the actual rate. */
-static int s_sss_len;    /* time-domain SSS length (samples) */
-static int s_sss_tw_init;
-#define SSS_TW_MAX 700
-static int16_t *s_tw_re;   /* Q6 twiddles, precomputed in PSRAM (BSS is full) */
-static int16_t *s_tw_im;
-
-static void sss_tw_init(void) {
-    double fs = (double)s_rate_mhz * 1e6;
-    s_tw_re = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    s_tw_im = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!s_tw_re || !s_tw_im) { s_sss_tw_init = -1; return; }
-    for (int k = 0; k < 62; k++)
-        for (int n = 0; n < SSS_TW_MAX; n++) {
-            double a = 2.0 * M_PI * (double)(k - 30) * 15000.0 * (double)n / fs;
-            s_tw_re[k * SSS_TW_MAX + n] = (int16_t)lrint(cos(a) * 64.0);
-            s_tw_im[k * SSS_TW_MAX + n] = (int16_t)lrint(sin(a) * 64.0);
-        }
-    s_sss_tw_init = 1;
 }
 
 /* Build the TIME-domain SSS (int16) for a candidate cell at the capture rate.
@@ -256,12 +232,6 @@ static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
 bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
     if (!s_sss_init) sss_init();
     if (!s_pss_peak) return false;
-    /* One OFDM symbol (66.7 us) at the capture rate. */
-    s_sss_len = (int)((double)s_rate_mhz * 1e6 * 66.7e-6 + 0.5);
-    if (s_sss_len > SSS_TW_MAX) s_sss_len = SSS_TW_MAX;
-    if (!s_sss_tw_init) sss_tw_init();
-    if (s_sss_tw_init < 0) return false;
-    if (s_sss_len < 32) s_sss_len = 32;
     int n = s_n;
     /* The SSS is one symbol BEFORE the PSS; small window around that offset. */
     int center = s_pss_peak - s_sss_len;
@@ -270,7 +240,7 @@ bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
     if (hi <= lo) return false;
 
     /* Static buffers: a 667-sample sequence won't fit the 8 KB task stack. */
-    static int16_t re[800], im[800];
+    static int16_t re[SSS_TW_MAX], im[SSS_TW_MAX];
     /* Search all (nid1, nid2, subframe) -- the SSS is specific to the PCI. */
     int64_t best = 0; int best_nid1 = -1, best_nid2 = -1, best_sf = 0, best_pos = -1;
     for (int nid2 = 0; nid2 < 3; nid2++)
