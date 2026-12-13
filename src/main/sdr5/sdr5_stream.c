@@ -7,6 +7,8 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_rom_crc.h"
 #include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdr5_scan.h"
 
 /* Reliable diagnostic print: goes straight to the USB console, no log component.
@@ -119,5 +121,54 @@ void sdr5_scan_frame(uint8_t status) {
         if (attempt < 2) esp_rom_delay_us(15000);
     }
     // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
+    free(buf);
+}
+
+/* ---- Raw IQ stream (development aid) ------------------------------------- */
+static void iq_send(uint8_t *buf, const char *magic, const uint8_t *payload, uint32_t len) {
+    memcpy(buf, magic, 4);
+    if (len && payload) memcpy(buf + 4, payload, len);
+    uint32_t crc = esp_rom_crc32_le(0, buf + 4, len);
+    memcpy(buf + 4 + len, &crc, 4);
+    usb_serial_jtag_write_bytes(buf, 8 + len, 40);
+}
+
+void sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, int n_samples, const int16_t *iq) {
+    if (!iq || n_samples <= 0) return;
+    /* One heap buffer (the main task stack is only 8 KB -- no large stack
+     * arrays). Small chunks keep the frame size modest. */
+    const int chunk = 4096; /* samples per frame (8 KB) */
+    uint8_t *buf = malloc(4 + 2 + chunk * 2 + 4);
+    if (!buf) return;
+
+    /* Header. */
+    uint8_t h[12];
+    sdr5_dbg("iq_stream start n=%d buf=%p\n", n_samples, (void *)buf);
+    memcpy(&h[0], &freq_hz, 4);
+    memcpy(&h[4], &rate_hz, 4);
+    memcpy(&h[8], &n_samples, 4);
+    iq_send(buf, "S5IQ", h, 12);
+    sdr5_dbg("iq_stream header sent\n");
+
+    int frames = 0;
+    for (int off = 0; off < n_samples; off += chunk) {
+        int len = (n_samples - off < chunk) ? (n_samples - off) : chunk;
+        if (len & 1) len--;
+        if (len <= 0) { sdr5_dbg("iq loop break len=%d off=%d\n", len, off); break; }
+        memcpy(buf, "S5ID", 4); /* per-frame magic */
+        buf[4] = (uint8_t)(len & 0xff); buf[5] = (uint8_t)(len >> 8);
+        memcpy(buf + 6, iq + off, (size_t)len * 2);
+        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
+        memcpy(buf + 6 + len * 2, &crc, 4);
+        uint32_t total = 8 + 2 + (uint32_t)len * 2;
+        int w = usb_serial_jtag_write_bytes(buf, total, 500);
+        if (off == 0) sdr5_dbg("iq f0 write returned %d of %d\n", w, (int)total);
+        usb_serial_jtag_wait_tx_done(1000);
+        frames++;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    sdr5_dbg("iq_stream done frames=%d\n", frames);
+    /* End marker. */
+    iq_send(buf, "S5IE", NULL, 0);
     free(buf);
 }

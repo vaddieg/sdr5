@@ -21,6 +21,8 @@
 typedef struct {
     unsigned freq_mhz;      /* centre we tuned to */
     int      pci;           /* physical cell id 0..503; -1 if not found */
+    int      nid1;          /* SSS group 0..167, -1 if not found */
+    int      nid2;          /* PSS sub-id 0..2, -1 if not found */
     bool     sync_ok;       /* PSS detected */
     bool     sss_ok;        /* SSS decoded (full PCI) */
     bool     mib_ok;        /* MIB decoded */
@@ -38,9 +40,12 @@ const int16_t *sdr5_cell_iq(void);   /* I,Q interleaved, 16-bit */
 int      sdr5_cell_nsamples(void);
 int      sdr5_cell_rate_mhz(void);   /* sample rate in Msps of the last capture */
 
-/* Stage 1: PSS detection. Fills result->sync_ok and pci (mod 3) + timing.
+/* Stage 1: PSS detection. Fills result->sync_ok, nid2 + timing.
  * Operates on the module's captured IQ buffer. */
 bool sdr5_cell_find_pss(sdr5_cell_result_t *out);
+
+/* Stage 2: SSS detection around the PSS hit. Fills nid1, sss_ok, pci. */
+bool sdr5_cell_find_sss(sdr5_cell_result_t *out);
 
 /* Run a full scan of one centre frequency (capture + decode). Slow. */
 bool sdr5_cell_scan(unsigned freq_mhz, sdr5_cell_result_t *out);

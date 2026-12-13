@@ -161,19 +161,155 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
     s_pss_peak = maxpos;
     if (out) {
         out->sync_ok = found;
-        out->pci = found ? s_pss_root : -1; /* PCI mod 3 so far */
+        out->nid2 = found ? (s_pss_root + 1) % 3 : -1; /* roots {25,29,34} -> {1,2,0} */
     }
     return found;
 }
 
-/* Full scan of one centre frequency. Stage 1 (PSS) implemented; later stages
- * (SSS/MIB/SIB1) will be added here. */
+/* ---- Stage 2: SSS (full PCI) -------------------------------------------- */
+/* The 3 length-31 m-sequences (36.211 6.11.2.1), stored as +-1. */
+static int8_t s_st[31], s_ct[31], s_zt[31];
+static int   s_sss_init = 0;
+static void sss_init(void) {
+    int xs[31], xc[31], xz[31];
+    for (int i = 0; i < 5; i++) xs[i] = xc[i] = xz[i] = 0;
+    xs[4] = xc[4] = xz[4] = 1;
+    for (int n = 5; n < 31; n++) {
+        xs[n] = (xs[n-3] + xs[n-5]) & 1;
+        xc[n] = (xc[n-2] + xc[n-5]) & 1;
+        xz[n] = (xz[n-1] + xz[n-3] + xz[n-4] + xz[n-5]) & 1;
+    }
+    for (int i = 0; i < 31; i++) { s_st[i] = xs[i] ? -1 : 1; s_ct[i] = xc[i] ? -1 : 1; s_zt[i] = xz[i] ? -1 : 1; }
+    s_sss_init = 1;
+}
+
+/* The SSS is ONE OFDM symbol (66.7 us). At the capture rate that is ~667
+ * samples (10 Msps). We generate the time-domain sequence at the actual rate. */
+static int s_sss_len;    /* time-domain SSS length (samples) */
+static int s_sss_tw_init;
+#define SSS_TW_MAX 700
+static int16_t *s_tw_re;   /* Q6 twiddles, precomputed in PSRAM (BSS is full) */
+static int16_t *s_tw_im;
+
+static void sss_tw_init(void) {
+    double fs = (double)s_rate_mhz * 1e6;
+    s_tw_re = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_tw_im = heap_caps_malloc((size_t)62 * SSS_TW_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!s_tw_re || !s_tw_im) { s_sss_tw_init = -1; return; }
+    for (int k = 0; k < 62; k++)
+        for (int n = 0; n < SSS_TW_MAX; n++) {
+            double a = 2.0 * M_PI * (double)(k - 30) * 15000.0 * (double)n / fs;
+            s_tw_re[k * SSS_TW_MAX + n] = (int16_t)lrint(cos(a) * 64.0);
+            s_tw_im[k * SSS_TW_MAX + n] = (int16_t)lrint(sin(a) * 64.0);
+        }
+    s_sss_tw_init = 1;
+}
+
+/* Build the TIME-domain SSS (int16) for a candidate cell at the capture rate.
+ * F[62] is the BPSK subcarrier sequence (36.211); rendered as an OFDM symbol
+ * sampled at s_rate_mhz Msps. Verified on the host against the 36.211 reference. */
+static void sss_seq(int nid1, int nid2, int sub5, int16_t *re, int16_t *im) {
+    int qp = nid1 / 30;
+    int q = (nid1 + qp * (qp + 1) / 2) / 30;
+    int mp = nid1 + q * (q + 1) / 2;
+    int m0 = mp % 31;
+    int m1 = (m0 + mp / 31 + 1) % 31;
+    int8_t F[62];
+    for (int n = 0; n < 31; n++) {
+        F[2 * n]     = (int8_t)(s_st[(n + (sub5 ? m1 : m0)) % 31] * s_ct[(n + nid2) % 31]);
+        F[2 * n + 1] = (int8_t)(s_st[(n + (sub5 ? m0 : m1)) % 31] * s_ct[(n + nid2 + 3) % 31]
+                                * s_zt[(n + (sub5 ? m1 % 8 : m0 % 8)) % 31]);
+    }
+    for (int n = 0; n < s_sss_len; n++) {
+        int32_t ar = 0, ai = 0;
+        for (int k = 0; k < 62; k++) {
+            ar += (int32_t)F[k] * s_tw_re[k * SSS_TW_MAX + n];
+            ai += (int32_t)F[k] * s_tw_im[k * SSS_TW_MAX + n];
+        }
+        re[n] = (int16_t)(ar >> 6);
+        im[n] = (int16_t)(ai >> 6);
+    }
+}
+
+/* Correlate the captured IQ with one SSS (len samples) over a window; return
+ * the best |power| (int64) and its absolute position. */
+static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
+                             const int16_t *re, const int16_t *im, int *pos) {
+    int64_t best = 0; int bp = -1;
+    for (int p = lo; p <= hi; p++) {
+        int64_t ar = 0, ai = 0;
+        for (int k = 0; k < s_sss_len; k++) {
+            int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
+            ar += (int64_t)x * re[k] + (int64_t)y * im[k];
+            ai += (int64_t)y * re[k] - (int64_t)x * im[k];
+        }
+        int64_t c = ar * ar / s_sss_len + ai * ai / s_sss_len; /* normalise by length */
+        if (c > best) { best = c; bp = p; }
+    }
+    if (pos) *pos = bp;
+    return best;
+}
+
+bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
+    if (!s_sss_init) sss_init();
+    if (!s_pss_peak) return false;
+    /* One OFDM symbol (66.7 us) at the capture rate. */
+    s_sss_len = (int)((double)s_rate_mhz * 1e6 * 66.7e-6 + 0.5);
+    if (s_sss_len > SSS_TW_MAX) s_sss_len = SSS_TW_MAX;
+    if (!s_sss_tw_init) sss_tw_init();
+    if (s_sss_tw_init < 0) return false;
+    if (s_sss_len < 32) s_sss_len = 32;
+    int n = s_n;
+    /* The SSS is one symbol BEFORE the PSS; small window around that offset. */
+    int center = s_pss_peak - s_sss_len;
+    int lo = center - 100; if (lo < 0) lo = 0;
+    int hi = center + 100; if (hi > n - s_sss_len) hi = n - s_sss_len;
+    if (hi <= lo) return false;
+
+    /* Static buffers: a 667-sample sequence won't fit the 8 KB task stack. */
+    static int16_t re[800], im[800];
+    /* Search all (nid1, nid2, subframe) -- the SSS is specific to the PCI. */
+    int64_t best = 0; int best_nid1 = -1, best_nid2 = -1, best_sf = 0, best_pos = -1;
+    for (int nid2 = 0; nid2 < 3; nid2++)
+        for (int nid1 = 0; nid1 < 168; nid1++)
+            for (int sf = 0; sf < 2; sf++) {
+                sss_seq(nid1, nid2, sf, re, im);
+                int p;
+                int64_t c = sss_correlate(s_iq, lo, hi, re, im, &p);
+                if (c > best) { best = c; best_nid1 = nid1; best_nid2 = nid2; best_sf = sf; best_pos = p; }
+            }
+
+    /* Baseline: mean peak of a few wrong groups in the same window. */
+    int64_t base = 0;
+    for (int g = 10; g < 40; g += 5) {
+        sss_seq(g, best_nid2, 0, re, im);
+        base += sss_correlate(s_iq, lo, hi, re, im, NULL);
+    }
+    base /= 6;
+    bool ok = best_nid1 >= 0 && best > 8 * base;
+
+    sdr5_dbg("sss nid2=%d nid1=%d sf=%d pos=%d peak/base=%.1f ok=%d\n",
+             best_nid2, best_nid1, best_sf, best_pos, (double)best / (double)(base + 1), (int)ok);
+    if (out) {
+        out->nid2 = best_nid2;
+        out->nid1 = ok ? best_nid1 : -1;
+        out->sss_ok = ok;
+        if (ok) out->pci = 3 * best_nid1 + best_nid2;
+    }
+    return ok;
+}
+
+/* Full scan of one centre frequency. Stage 1 (PSS) + stage 2 (SSS) implemented;
+ * later stages (MIB/SIB1) build on the same buffer. */
 bool sdr5_cell_scan(unsigned freq_mhz, sdr5_cell_result_t *out) {
     memset(out, 0, sizeof(*out));
     out->freq_mhz = freq_mhz;
     out->pci = -1;
+    out->nid1 = -1;
+    out->nid2 = -1;
     int n = sdr5_cell_capture(freq_mhz, 120, 3 /* SDR_RATE_10M */);
     if (n <= 0) return false;
     sdr5_cell_find_pss(out);
+    if (out->sync_ok) sdr5_cell_find_sss(out);
     return true;
 }

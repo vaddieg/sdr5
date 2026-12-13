@@ -117,14 +117,15 @@ static const unsigned gain_steps[] = {10, 20, 30, 40, 50, 60, 70, 80};
  * representative centre per common band; the sync search finds the cell if the
  * broadcast falls within the captured window. MHz + short label. */
 #ifndef CONFIG_SDR5_BOARD_MINI
+/* Downlink centre frequencies (base-station transmit) per LTE band. */
 static const struct { unsigned mhz; const char *band; } cell_bands[] = {
-    {1950, "B1 2100"},
-    {1747, "B3 1800"},
-    {2535, "B7 2600"},
-    {1870, "B2 1900"},
-    {897,  "B8 900"},
-    {847,  "B20 800"},
-    {745,  "B28 700"},
+    {2140, "B1 2100 DL"},
+    {1960, "B2 1900 DL"},
+    {1842, "B3 1800 DL"},
+    {2655, "B7 2600 DL"},
+    {942,  "B8 900 DL"},
+    {847,  "B20 800 DL"},
+    {718,  "B28 700 DL"},
 };
 #define CELL_BAND_COUNT (int)(sizeof(cell_bands) / sizeof(cell_bands[0]))
 #endif
@@ -1687,6 +1688,24 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+    case SDR5_CMD_IQDUMP: {
+        /* Development aid: capture raw IQ at the given frequency and stream it
+         * to the host (S5IQ header + IQ frames). args: freq_mhz u32, n_ms u16. */
+        unsigned mhz = hcmd_u32(c, 0);
+        unsigned n_ms = hcmd_u16(c, 4);
+        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
+        if (n_ms < 20u) n_ms = 20u;
+        if (n_ms > 400u) n_ms = 400u;
+        sdr5_dbg("iqdump %u MHz %u ms\n", mhz, n_ms);
+        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */) <= 0)
+            return SDR5_ACK_ERR_PARAM;
+        sdr5_dbg("iqdump captured\n");
+        app->redraw_full = true;
+        sdr5_iq_stream((unsigned)mhz * 1000u, (unsigned)sdr5_cell_rate_mhz() * 1000000u,
+                       sdr5_cell_nsamples(), sdr5_cell_iq());
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
 #endif
     default:
         return SDR5_ACK_ERR_PARAM;
@@ -2079,16 +2098,19 @@ void sdr5_app_run(void) {
                 text_add(16, 118, 1, c_dim, st);
                 if (app->cell_nfound > 0) {
                     sdr5_cell_result_t *r = &app->cell_found[app->cell_nfound - 1];
-                    char bb[28];
-                    snprintf(bb, sizeof(bb), "PCI %d @ %u MHZ", r->pci, r->freq_mhz);
-                    text_add(16, 140, 1, c_peak, bb);
+                    char bb[32];
+                    snprintf(bb, sizeof(bb), "PCI %d @ %u MHz", r->pci, r->freq_mhz);
+                    text_add(16, 138, 1, c_peak, bb);
+                    char bg[32];
+                    snprintf(bg, sizeof(bg), "NID1=%d NID2=%d", r->nid1, r->nid2);
+                    text_add(16, 154, 1, c_dim, bg);
                 }
                 lcd_draw_rows(0, H, splash_row, NULL);
                 vTaskDelay(pdMS_TO_TICKS(40)); /* let the screen paint before the slow scan */
 
                 sdr5_cell_result_t res;
                 sdr5_cell_scan(cell_bands[app->cell_step].mhz, &res);
-                if (res.sync_ok && app->cell_nfound < 16)
+                if (res.sss_ok && app->cell_nfound < 16)
                     app->cell_found[app->cell_nfound++] = res;
                 app->cell_step++;
                 app->cell_done++;
