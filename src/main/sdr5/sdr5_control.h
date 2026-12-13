@@ -41,6 +41,7 @@
 #define SDR5_CMD_SET_USB    0x07
 #define SDR5_CMD_ACQUIRE    0x06
 #define SDR5_CMD_SCAN       0x08
+#define SDR5_CMD_CELLULAR   0x09 /* start cellular (LTE) scan+decode (Board A) */
 
 #define SDR5_ACK_OK         0
 #define SDR5_ACK_ERR_PARAM  1

@@ -40,6 +40,7 @@
 #include "sdr5_font.h"
 #include "sdr5_rx.h"
 #include "sdr5_scan.h"
+#include "sdr5_cell.h"
 #include "sdr5_stream.h"
 
 static const char *TAG = "sdr5";
@@ -110,6 +111,23 @@ static const struct {
 #define RATE_COUNT (sizeof(rates) / sizeof(rates[0]))
 
 static const unsigned gain_steps[] = {10, 20, 30, 40, 50, 60, 70, 80};
+
+/* Cellular (LTE) downlink band centres to try, for the CELLULAR scan (Board A
+ * only). A real cell sits at a specific EARFCN, so for the concept we probe a
+ * representative centre per common band; the sync search finds the cell if the
+ * broadcast falls within the captured window. MHz + short label. */
+#ifndef CONFIG_SDR5_BOARD_MINI
+static const struct { unsigned mhz; const char *band; } cell_bands[] = {
+    {1950, "B1 2100"},
+    {1747, "B3 1800"},
+    {2535, "B7 2600"},
+    {1870, "B2 1900"},
+    {897,  "B8 900"},
+    {847,  "B20 800"},
+    {745,  "B28 700"},
+};
+#define CELL_BAND_COUNT (int)(sizeof(cell_bands) / sizeof(cell_bands[0]))
+#endif
 #define GAIN_STEPS (sizeof(gain_steps) / sizeof(gain_steps[0]))
 #define DEFAULT_GAIN_IDX 5 /* 60: clear of the floor without clipping nearby Wi-Fi */
 
@@ -227,6 +245,7 @@ typedef enum {
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
+    ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -262,6 +281,12 @@ typedef struct {
     bool scan_active;          /* a scan was started; waiting for it to land */
     bool scan_have;            /* a completed scan's results should be drawn */
     bool scan_host;            /* the scan was host-driven -> reply over USB */
+    /* Cellular (LTE) scan + decode (Board A only). Slow, UI frozen while running. */
+    bool cell_active;          /* a cellular scan is in progress */
+    int  cell_step;            /* current candidate index into cell_bands[] */
+    int  cell_done;            /* number of candidates processed */
+    sdr5_cell_result_t cell_found[16]; /* cells found so far */
+    int  cell_nfound;
     /* view */
     int ref_idx;
     int bright_idx;
@@ -941,6 +966,9 @@ static void menu_text(void) {
         text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
         char item[48];
         for (int i = 0; i < ITEM_COUNT; i++) {
+#ifdef CONFIG_SDR5_BOARD_MINI
+            if (i == ITEM_CELL) continue; /* cellular scan is Board A only */
+#endif
             switch (i) {
             case ITEM_PRESETS:
                 snprintf(item, sizeof(item), "PRESETS");
@@ -1003,6 +1031,9 @@ static void menu_text(void) {
                 break;
             case ITEM_SCAN:
                 snprintf(item, sizeof(item), "WI-FI SCAN");
+                break;
+            case ITEM_CELL:
+                snprintf(item, sizeof(item), "CELLULAR SCAN");
                 break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
@@ -1643,6 +1674,20 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+#ifndef CONFIG_SDR5_BOARD_MINI
+    case SDR5_CMD_CELLULAR: {
+        /* Start the cellular (LTE) scan+decode; the main loop walks the band
+         * list and decodes each on-device. Board A only. */
+        if (app->cell_active) return SDR5_ACK_ERR_PARAM;
+        app->cell_active = true;
+        app->cell_step = 0;
+        app->cell_done = 0;
+        app->cell_nfound = 0;
+        app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
+#endif
     default:
         return SDR5_ACK_ERR_PARAM;
     }
@@ -1653,6 +1698,9 @@ static void menu_move(int delta) {
     int s = app->menu_sel + delta;
     if (s < 0) s = delta < -1 ? 0 : count - 1;
     if (s >= count) s = delta > 1 ? count - 1 : 0;
+#ifdef CONFIG_SDR5_BOARD_MINI
+    if (s == ITEM_CELL) s = delta < 0 ? ITEM_SCAN : ITEM_SOUND; /* Board A only */
+#endif
     app->menu_sel = s;
     if (s < app->menu_top) app->menu_top = s;
     if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
@@ -1816,6 +1864,18 @@ static void handle_menu(encoder_t *e) {
                     app->redraw_full = true;
                 }
                 break;
+#ifndef CONFIG_SDR5_BOARD_MINI
+            case ITEM_CELL:
+                /* Start the cellular scan; the main loop walks the band list and
+                 * decodes each (slow). The normal UI is frozen while it runs. */
+                app->menu_open = false;
+                app->cell_active = true;
+                app->cell_step = 0;
+                app->cell_done = 0;
+                app->cell_nfound = 0;
+                app->redraw_full = true;
+                break;
+#endif
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -1997,6 +2057,67 @@ void sdr5_app_run(void) {
             continue;
         }
 
+#ifndef CONFIG_SDR5_BOARD_MINI
+        /* Cellular (LTE) scan: walk the band list, decode each on-device (slow).
+         * The normal UI is frozen while it runs; a long press aborts. */
+        if (app->cell_active) {
+            if (e.released && e.held_ms >= HOLD_LONG_MS) {
+                app->cell_active = false;
+                app->redraw_full = true;
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (app->cell_step < CELL_BAND_COUNT) {
+                const char *band = cell_bands[app->cell_step].band;
+                app->ntext = 0;
+                text_add(16, 40, 3, c_accent, "CELLULAR SCAN");
+                text_add(16, 78, 1, c_text, band);
+                text_add(16, 98, 1, c_dim, "DECODE ON DEVICE (SLOW)");
+                char st[32];
+                snprintf(st, sizeof(st), "STEP %d/%d  FOUND %d",
+                         app->cell_step + 1, CELL_BAND_COUNT, app->cell_nfound);
+                text_add(16, 118, 1, c_dim, st);
+                if (app->cell_nfound > 0) {
+                    sdr5_cell_result_t *r = &app->cell_found[app->cell_nfound - 1];
+                    char bb[28];
+                    snprintf(bb, sizeof(bb), "PCI %d @ %u MHZ", r->pci, r->freq_mhz);
+                    text_add(16, 140, 1, c_peak, bb);
+                }
+                lcd_draw_rows(0, H, splash_row, NULL);
+                vTaskDelay(pdMS_TO_TICKS(40)); /* let the screen paint before the slow scan */
+
+                sdr5_cell_result_t res;
+                sdr5_cell_scan(cell_bands[app->cell_step].mhz, &res);
+                if (res.sync_ok && app->cell_nfound < 16)
+                    app->cell_found[app->cell_nfound++] = res;
+                app->cell_step++;
+                app->cell_done++;
+            } else {
+                app->cell_active = false;
+                app->ntext = 0;
+                text_add(16, 36, 3, c_accent, "CELLULAR SCAN");
+                text_add(16, 74, 2, c_text, "DONE");
+                char st[24];
+                snprintf(st, sizeof(st), "CELLS FOUND: %d", app->cell_nfound);
+                text_add(16, 98, 1, c_dim, st);
+                if (app->cell_nfound > 0) {
+                    for (int i = 0; i < app->cell_nfound && i < 7; i++) {
+                        sdr5_cell_result_t *r = &app->cell_found[i];
+                        char bb[32];
+                        snprintf(bb, sizeof(bb), "PCI %d @ %u", r->pci, r->freq_mhz);
+                        text_add(16, 118 + i * 13, 1, c_peak, bb);
+                    }
+                } else {
+                    text_add(16, 120, 1, c_dim, "NO CELLS DECODED");
+                    text_add(16, 136, 1, c_dim, "TRY AGAIN OR ADJUST FREQ");
+                }
+                show_message("CELLULAR DONE");
+                app->redraw_full = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+#endif
         /* Host-driven capture: run the pending ACQUIRE now (blocking), then
          * return to the listening screen (or the live display if USB mode was off). */
         if (app->pending_capture) {
