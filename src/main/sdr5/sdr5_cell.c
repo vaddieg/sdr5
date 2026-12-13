@@ -39,8 +39,10 @@ const int16_t *sdr5_cell_iq(void) { return s_iq; }
 int sdr5_cell_nsamples(void) { return s_n; }
 int sdr5_cell_rate_mhz(void) { return s_rate_mhz; }
 
-/* 10-bit two's-complement field -> signed int16. */
-static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v << 6) >> 6); }
+/* 10-bit two's-complement field -> signed int16. Must sign-extend bit 9:
+ * (v<<6)>>6 does NOT work (the shift runs on 32-bit int, bit 31 never set),
+ * so it returned 0..1023 and corrupted negative samples. Match sext10(). */
+static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v ^ 0x200) - 0x200); }
 
 int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain) {
     int rate_mhz = rate_to_mhz(rate_code);
@@ -62,7 +64,9 @@ int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int 
      * improves the sync-signal SNR). */
     if (bw >= 0) sdr_bandwidth(bw);
     if (lpf >= 0) sdr_lpf(lpf);
-    if (gain > 0) sdr_gain_set(true, (unsigned)gain); /* manual, avoid clipping */
+    /* gain: 0 = leave as-is; 255 = AGC; else manual PHY code. */
+    if (gain == 255) sdr_gain_set(false, 0);
+    else if (gain > 0) sdr_gain_set(true, (unsigned)gain);
     if (!sdr_tune(freq_mhz)) { sdr5_dbg("cell_cap tune FAIL\n"); return 0; }
     vTaskDelay(pdMS_TO_TICKS(60)); /* let the LO/DC settle */
 

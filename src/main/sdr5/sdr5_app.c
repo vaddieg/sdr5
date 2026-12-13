@@ -1700,7 +1700,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         if (n_ms < 20u) n_ms = 20u;
         if (n_ms > 400u) n_ms = 400u;
         sdr5_dbg("iqdump %u MHz %u ms lpf=%d gain=%d\n", mhz, n_ms, lpf, gain);
-        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 20, lpf, gain) <= 0)
+        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 0, lpf, gain) <= 0) /* bw=0 wide, like the display */
             return SDR5_ACK_ERR_PARAM;
         sdr5_dbg("iqdump captured\n");
         app->redraw_full = true;
