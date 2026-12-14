@@ -13,3 +13,11 @@ CONFIG_PARTITION_TABLE_SINGLE_APP=y
 CONFIG_SDR5_BOARD_MINI=y
 # Wi-Fi scan regulatory domain (ISO country code -> channel ranges).
 CONFIG_SDR5_WIFI_COUNTRY="DE"
+# Wi-Fi driver buffers come from internal RAM on this board (no PSRAM), and
+# esp_wifi_init needs one large contiguous block: with the stock pool sizes it
+# returns ESP_ERR_NO_MEM here. The scan feature only reads beacon/probe frames,
+# so the packet pools are cut down to what a scan actually needs.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF=4

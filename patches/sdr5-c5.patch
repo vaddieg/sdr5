@@ -298,7 +298,7 @@ index 11939ab..a586c36 100644
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
-index e083dfa..69607d8 100644
+index e083dfa..c4df6c6 100644
 --- a/main/families/c5_c6_c61/receiver.c
 +++ b/main/families/c5_c6_c61/receiver.c
 @@ -39,12 +39,17 @@
@@ -466,7 +466,7 @@ index e083dfa..69607d8 100644
  #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
  static bool ring_test(const char *line) {
      unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
-@@ -276,6 +359,43 @@ static bool ring_test(const char *line) {
+@@ -276,6 +359,50 @@ static bool ring_test(const char *line) {
  
  static void handle_command(char *line);
  
@@ -485,8 +485,15 @@ index e083dfa..69607d8 100644
 +    }
 +    ESP_ERROR_CHECK(e);
 +    /* Larger TX ring: the raw-IQ dev stream pushes ~8 KB frames; a 1024-byte
-+     * ring can't hold one and drops the write when the host drains slowly. */
++     * ring can't hold one and drops the write when the host drains slowly.
++     * Board B has no PSRAM and needs every contiguous internal block for the
++     * Wi-Fi driver, and its cellular/IQ streaming aid is driven from Board A -
++     * so Board B keeps a small ring (2 KB still holds a whole ~1 KB IQ frame). */
++#ifdef CONFIG_SDR5_BOARD_MINI
++    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 2048, .rx_buffer_size = 1024};
++#else
 +    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 16384, .rx_buffer_size = 1024};
++#endif
 +    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
 +    ESP_ERROR_CHECK(esp_event_loop_create_default());
 +    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -510,7 +517,7 @@ index e083dfa..69607d8 100644
  void app_main(void) {
  
      esp_log_level_set("*", ESP_LOG_NONE);
-@@ -312,6 +432,7 @@ void app_main(void) {
+@@ -312,6 +439,7 @@ void app_main(void) {
      burst_serial_init();
      burst_serial_serve(handle_command);
  }
