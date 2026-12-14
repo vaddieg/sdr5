@@ -45,6 +45,7 @@
 #include "sdr5_stream.h"
 #include "sdr5_tx.h"
 #include "sdr5_tx_iq.h"
+#include "sdr5_tx_lte.h"
 #include "sdr5_bands.h"
 
 static const char *TAG = "sdr5";
@@ -259,6 +260,7 @@ typedef enum {
     ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
     ITEM_TX, /* CW test carrier (TX path, both boards, ~0 dBm conducted) */
     ITEM_TXIQ, /* paced I/Q two-tone comb (step 2: a modulated test signal) */
+    ITEM_TXLTE, /* paced I/Q LTE sync burst (step 3: PSS+SSS, PCI 210) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -297,6 +299,8 @@ typedef struct {
     /* Cellular (LTE) scan + decode (Board A only). Slow, UI frozen while running. */
     bool cell_active;          /* a cellular scan is in progress */
     int  cell_step;            /* current candidate index into cell_bands[] */
+    unsigned cell_freq;        /* 0 = walk cell_bands[], else probe only this MHz */
+    unsigned cell_gain;        /* PHY gain for the probe, 0 = module default */
     int  cell_done;            /* number of candidates processed */
     sdr5_cell_result_t cell_found[16]; /* cells found so far */
     int  cell_nfound;
@@ -1066,6 +1070,9 @@ static void menu_text(void) {
             case ITEM_TXIQ:
                 snprintf(item, sizeof(item), "TX IQ COMB: %s", app->tx_iq ? "ON" : "OFF");
                 break;
+            case ITEM_TXLTE:
+                snprintf(item, sizeof(item), "TX LTE SYNC: %s", app->tx_iq ? "ON" : "OFF");
+                break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1687,31 +1694,48 @@ static void txiq_off(void) {
     if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
 }
 
-/* kind: 0 comb, 1 single analytic tone at khz/amp, 2 constant word (I=amp, Q=q). */
+/* kind: 0 comb, 1 single analytic tone at khz/amp, 2 constant word (I=amp, Q=q),
+ * 3 LTE sync burst (PSS+SSS, PCI 210) taken straight from flash - that table is
+ * const rodata, so it costs no RAM at all on either board. */
 static bool txiq_on(unsigned kind, unsigned khz, unsigned amp, int qval) {
     /* TX owns the modem SRAM bank and the LO: only one emitter runs at a time. */
     if (app->tx_iq) txiq_off();
     if (app->tx_cw) { sdr5_tx_cw(app->tuned_mhz, false); app->tx_cw = false; }
-    if (!app->iq_tab)
-        app->iq_tab = heap_caps_malloc(TXIQ_CAP * sizeof(uint32_t),
-                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!app->iq_tab) return false;
-    switch (kind) {
-    case 1:
-        app->iq_n = sdr5_tx_iq_build_tone(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
-                                          khz ? khz : TXIQ_TONE1_KHZ,
-                                          amp ? amp : TXIQ_AMP1);
-        break;
-    case 2:
-        app->iq_n = sdr5_tx_iq_build_dc(app->iq_tab, TXIQ_CAP, (int)(amp ? amp : TXIQ_AMP1), qval);
-        break;
-    default:
-        app->iq_n = sdr5_tx_iq_build_comb(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
-                                          TXIQ_TONE1_KHZ, TXIQ_TONE2_KHZ, TXIQ_AMP1, TXIQ_AMP2);
-        break;
+    const uint32_t *tab;
+    unsigned n, rate;
+    if (kind == 3) {
+        tab = sdr5_tx_lte_3ms;
+        n = SDR5_TX_LTE_N;
+        rate = SDR5_TX_LTE_RATE;
+    } else {
+        if (!app->iq_tab)
+            app->iq_tab = heap_caps_malloc(TXIQ_CAP * sizeof(uint32_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!app->iq_tab) return false;
+        switch (kind) {
+        case 1:
+            app->iq_n = sdr5_tx_iq_build_tone(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
+                                              khz ? khz : TXIQ_TONE1_KHZ,
+                                              amp ? amp : TXIQ_AMP1);
+            break;
+        case 2:
+            app->iq_n = sdr5_tx_iq_build_dc(app->iq_tab, TXIQ_CAP, (int)(amp ? amp : TXIQ_AMP1), qval);
+            break;
+        default:
+            app->iq_n = sdr5_tx_iq_build_comb(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
+                                              TXIQ_TONE1_KHZ, TXIQ_TONE2_KHZ, TXIQ_AMP1, TXIQ_AMP2);
+            break;
+        }
+        if (app->iq_n == 0) {
+            free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0;
+            return false;
+        }
+        tab = app->iq_tab;
+        n = app->iq_n;
+        rate = TXIQ_RATE;
     }
-    if (app->iq_n == 0 || !sdr5_tx_iq_start(app->tuned_mhz, app->iq_tab, app->iq_n, TXIQ_RATE)) {
-        free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0;
+    if (!sdr5_tx_iq_start(app->tuned_mhz, tab, n, rate)) {
+        if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
         return false;
     }
     app->tx_iq = true;
@@ -1801,13 +1825,25 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
     }
 #ifndef CONFIG_SDR5_BOARD_MINI
     case SDR5_CMD_CELLULAR: {
-        /* Start the cellular (LTE) scan+decode; the main loop walks the band
-         * list and decodes each on-device. Board A only. */
+        /* Cellular (LTE) sync search. byte0: 1 start, 0 stop. Optional byte1..2:
+         * u16 LE centre MHz - when given, only that one frequency is probed (used
+         * to point the detector at a known signal), and byte3: PHY gain (0 = the
+         * module's default 40, 255 = AGC). Without a frequency it walks cell_bands[].
+         * Each candidate sends an "S5CE" result frame. Board A only. */
+        if (hcmd_u8(c, 0) == 0) {
+            app->cell_active = false;
+            app->cell_freq = 0;
+            app->cell_gain = 0;
+            app->redraw_full = true;
+            return SDR5_ACK_OK;
+        }
         if (app->cell_active) return SDR5_ACK_ERR_PARAM;
         app->cell_active = true;
         app->cell_step = 0;
         app->cell_done = 0;
         app->cell_nfound = 0;
+        app->cell_freq = hcmd_u16(c, 1);
+        app->cell_gain = hcmd_u8(c, 3);
         app->menu_open = false;
         app->redraw_full = true;
         return SDR5_ACK_OK;
@@ -2052,6 +2088,20 @@ static void handle_menu(encoder_t *e) {
                 show_message(app->tx_iq ? "TX IQ ON" : "TX IQ OFF");
                 sdr5_buzzer_beep(app->tx_iq ? 2200 : 900, 40);
                 break;
+            case ITEM_TXLTE:
+                /* LTE sync burst (PSS root u=34 + SSS NID1=70 -> PCI 210) from flash,
+                 * paced at 3 MS/s. The other board should decode PCI 210 with its
+                 * on-device detector. */
+                if (app->tx_iq) txiq_off();
+                else if (!txiq_on(3, 0, 0, 0)) {
+                    show_message("TX LTE FAILED");
+                    break;
+                }
+                app->menu_open = false;
+                app->redraw_full = true;
+                show_message(app->tx_iq ? "TX LTE ON" : "TX LTE OFF");
+                sdr5_buzzer_beep(app->tx_iq ? 2600 : 900, 40);
+                break;
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -2243,15 +2293,26 @@ void sdr5_app_run(void) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
-            if (app->cell_step < CELL_BAND_COUNT) {
-                const char *band = cell_bands[app->cell_step].band;
+            const int cell_steps = app->cell_freq ? 1 : CELL_BAND_COUNT;
+            if (app->cell_step < cell_steps) {
+                char bandlab[24];
+                const char *band;
+                unsigned probe_mhz;
+                if (app->cell_freq) {
+                    snprintf(bandlab, sizeof(bandlab), "%u MHz SINGLE", app->cell_freq);
+                    band = bandlab;
+                    probe_mhz = app->cell_freq;
+                } else {
+                    band = cell_bands[app->cell_step].band;
+                    probe_mhz = cell_bands[app->cell_step].mhz;
+                }
                 app->ntext = 0;
                 text_add(16, 40, 3, c_accent, "CELLULAR SCAN");
                 text_add(16, 78, 1, c_text, band);
                 text_add(16, 98, 1, c_dim, "DECODE ON DEVICE (SLOW)");
                 char st[32];
                 snprintf(st, sizeof(st), "STEP %d/%d  FOUND %d",
-                         app->cell_step + 1, CELL_BAND_COUNT, app->cell_nfound);
+                         app->cell_step + 1, cell_steps, app->cell_nfound);
                 text_add(16, 118, 1, c_dim, st);
                 if (app->cell_nfound > 0) {
                     sdr5_cell_result_t *r = &app->cell_found[app->cell_nfound - 1];
@@ -2266,13 +2327,16 @@ void sdr5_app_run(void) {
                 vTaskDelay(pdMS_TO_TICKS(40)); /* let the screen paint before the slow scan */
 
                 sdr5_cell_result_t res;
-                sdr5_cell_scan(cell_bands[app->cell_step].mhz, &res);
+                bool ran = sdr5_cell_scan(probe_mhz, app->cell_gain, &res);
+                sdr5_cell_frame(&res, ran ? 0 : 1);   /* host sees every candidate */
                 if (res.sss_ok && app->cell_nfound < 16)
                     app->cell_found[app->cell_nfound++] = res;
                 app->cell_step++;
                 app->cell_done++;
             } else {
                 app->cell_active = false;
+                app->cell_freq = 0;
+                app->cell_gain = 0;
                 app->ntext = 0;
                 text_add(16, 36, 3, c_accent, "CELLULAR SCAN");
                 text_add(16, 74, 2, c_text, "DONE");

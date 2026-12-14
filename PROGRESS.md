@@ -1,0 +1,215 @@
+# SDR5 — working state (handoff)
+
+Snapshot for the move to the Linux agent host. Everything below is true as of the
+commit that carries this file (branch `cellular`).
+
+## What the project is
+
+A pocket SDR + 2.4/5 GHz analyser on **ESP32-C5**, with two boards working as a pair:
+
+| board | hardware | role now | USB port (macOS) |
+|---|---|---|---|
+| **A** | Seeed XIAO ESP32-C5, 2.2" ST7789V 320×240, 8 MB PSRAM | **receive + cellular decode** | `/dev/cu.usbmodem11101` |
+| **B** | Mini ESP32-C5 devboard, 1.69" ST7789V 280×240, **no PSRAM** | **transmit (test signal)** | `/dev/cu.usbmodem11201` |
+
+On Linux the ports will be `/dev/ttyACM*` (or `ttyUSB*`); the scripts take the port as
+an argument, so nothing else has to change. TX and RX cannot run on one board (shared
+modem SRAM bank + LO), so the transmitting board freezes its own capture and the
+signal is always observed on the other board.
+
+## Build / flash
+
+```sh
+./build.sh            # full board A  -> esp-sdr/build/
+./build.sh mini       # mini board B   -> esp-sdr/build-mini/
+cd esp-sdr && . ~/esp/esp-idf/export.sh
+idf.py -B build      -p <portA> flash
+idf.py -B build-mini -p <portB> flash
+```
+
+* `idf.py` must run from `esp-sdr/`, not the repo root.
+* `build.sh` copies `src/main/sdr5/*.{c,h}` into `esp-sdr/main/sdr5/` and patches the
+  pinned upstream tree. `src/main/sdr5/` is the **source of truth**; `esp-sdr/` is a
+  separate repo pinned at `3ab3b65bb62f2d9427ee33c2c3b627427e729294`.
+* Pins inside `build.sh`: `ESP_SDR_COMMIT=3ab3b65b…`, `IDF_COMMIT=25fe69f946311abdaf9ad56591f25fedbc20ac98`
+  (ESP-IDF v6.1-dev), `IDF_DIR=${IDF_DIR:-$HOME/esp/esp-idf}`.
+* **After every code change**: `cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch`
+  and verify it applies on a fresh no-checkout clone of `3ab3b65b…`:
+  `git clone --no-checkout … && git checkout 3ab3b65b… && git apply --check ../patches/sdr5-c5.patch`.
+  Current patch: **13 705 lines**, verified clean.
+* Board B: delete `esp-sdr/build-mini/sdkconfig` whenever `sdkconfig.defaults.sdr5mini` changes.
+* Board sizes now: A `1 136 848` B, B `945 776` B. Board A's app partition is 4 MB
+  (cellular flash tables live in rodata — the C5 BSS guard
+  `ASSERT(_bss_end <= 0x40820000)` rejects putting them in RAM).
+
+## Git state
+
+* remote `git@github.com:vaddieg/sdr5.git`
+* `main` = `983d843` (clean baseline, == origin/main)
+* `cellular` = current branch, where all TX + cellular work lives:
+  `84ca836` cellular split → `d30eba1` build.sh branch-aware patching → `19cce11` TX step 1
+  → `29a8db8` Board B boot-fix (2 KB USB ring + Wi-Fi pool cuts) → `b81873a` `chan` = whole MHz
+  → `40682ea` clamp removed + emitted range measured, backoff 76→88 → `d3adc7c` grey frequency
+  counter → `d4eb7a6` TX step 2 paced I/Q → then step 3 + reference fixes (this commit)
+* `calib` = `7608c68` (parked calibrations 1/2/4 — no visible improvement, not shipped)
+* Only `main` was pushed so far.
+
+## Feature list (device)
+
+Spectrum + waterfall with FFT/waterfall speed modes, sweep spans (240/480/960/1920 MHz
+stitched), presets (Wi-Fi 5 GHz channels, sub-GHz, FPV), encoder tuning with burst
+speed-up, guard/HUNT/RADAR detection, fixed-gain absolute dBFS vs AGC, Wi-Fi SSID scan
+(`S5S1`), battery, buzzer, deep-sleep power-off, NVS settings, IQ dump (`S5IQ`),
+cellular LTE search (Board A), TX test paths below. Menu scrolls (17 rows).
+The frequency counter turns **grey** outside the characterised windows
+(`sdr5_bands.h`: **2140–2716 MHz** and **4734–5900 MHz**) — tuning is never blocked.
+
+## TX test signal — measured facts
+
+**Step 1, CW tone** (`sdr5_tx.c`, `TXCW` 0x0B, menu `TX CW TEST`):
+`esp_phy_wifi_tx_tone(start, chan, backoff)` where **`chan` is whole MHz** on the C5
+(despite the IDF header comment). Key with `esp_phy_test_start_stop(3)` before, stop
+with `tone(0)` + `esp_phy_test_start_stop(0)`. Default backoff **88** (measured 4.9 dB
+quieter than 76 ⇒ ≥ half the power). Keying settles in ~1 s. Emitted range (measured,
+frequency by frequency): 2140/2200/2300/2450/2500/2600/2700 and 5000 MHz emit;
+**1800/1845/2100/2750/2900/3000/3300/4734 are silent** ⇒ cellular bands cannot be
+keyed, so the LTE test signal lives at 2.4/2.5 GHz. No software clamp — out-of-range
+keying just emits nothing.
+
+**Step 2, CPU-paced I/Q** (`sdr5_tx_iq.c`, `TXIQ` 0x0C, menu `TX IQ COMB`):
+* TXDC register `0x600a0c08`: one packed sample per write, **I bits 9..0, Q bits 19..10**
+  (same layout as the RX dump). **Bit 26** = manual injection, bit 25 = band IQ swap —
+  bursts preserve the upper bits and restore the register exactly.
+* `phy_stop_tx_tone(1)` (private blob symbol) leaves the chain powered and calls
+  `phy_dac_scale_set(1)` → writes `0xFF` into I (bits 23..16) and Q (bits 15..8) of
+  `0x600a0c04` ⇒ **DAC at full scale ⇒ the word LSB value is the power control**.
+* Timing = CPU cycle counter: 240 MHz / 3 MS/s = exactly 80 cycles/sample; emitting runs
+  in ~4 ms interrupt-masked chunks then yields. The word index wraps, so a cyclic table
+  plays seamlessly. Reading the table from flash inside the chunk is safe (the flash
+  driver masks interrupts itself during writes, so no write can be in flight).
+* Measured (B emits 2500 MHz, A receives 2502 MHz, gain 50, arrival-time attribution):
+  tone 60 LSB = **−45.4 dBFS**, 15 LSB = **−58.5 dBFS**, 4/1 LSB = invisible, constant
+  word 250 LSB = **−4.3 dBFS (top of the receiver's scale — never use near-full scale)**.
+  ×4 amplitude measured 13 dB ⇒ linear. Default comb amps 12/8 LSB ≈ −59 dBFS.
+* **The TX path inverts Q**: an analytic tone (+500 kHz) arrived *below* the carrier
+  (2499.47 MHz). `pack10()` negates Q, after which tones measured at 2500.5 / 2501.2 MHz.
+
+**Step 3, LTE sync burst** (`sdr5_tx_lte.h` generated by `tools/gen_lte_tx.py`, `TXIQ`
+`byte1 = 3`, menu `TX LTE SYNC`, kind 3 needs no RAM — const rodata, 60 KB flash):
+5 ms / 15000 samples at **3 MS/s, FFT 200 ⇒ exactly 15 kHz spacing**, normal CP
+(symbol 0 and 7 of each slot get CP 16, others 14 ⇒ slot = 1500 samples), **SSS in
+symbol 5 (pos 1072), PSS in symbol 6 (pos 1286 = end of slot 0)** as LTE FDD does,
+**PSS root u = 34 (NID2 = 0)**, **SSS NID1 = 70 ⇒ PCI 210** (the identity the phone
+reports), peak amplitude baked 30 LSB, Q negated. Received at 10 MS/s the sync symbol
+is 667 samples and the period 50000 samples — exactly what the firmware references use,
+so the receiving side needs no reference change.
+Host-side replay of the firmware arithmetic: cos(re/im) **+1.0000** against the flash
+references, coarse PSS picks u=34 with ratio **1585** over the mean, **5 ms periodicity
+1.000**, and SSS for NID1=70 wins one symbol *before* the PSS hit. SSS neighbours only
+differ by ~1.2 dB (36.211's SSS set is near-orthogonal) ⇒ best-candidate-wins is right.
+
+**Step 3 is NOT yet confirmed on hardware.** The decode run never answered because the
+RX board's USB port kept dropping (`OSError [Errno 6] Device not configured`) and the
+board rebooted before finishing the search. That is the first thing to redo on Linux:
+`tools/lte_hw_test.py <txPort> <rxPort>` style flow — key `TXIQ kind 3` at 2500 MHz on
+B, then `CELLULAR` 0x09 with `byte1..2 = 2500 u16 LE` and `byte3 = gain (60)` on A, and
+read the `S5CE` frame (expect `pci=210 nid1=70 nid2=0 flags=0x03`).
+
+## Cellular — what was fixed here (important)
+
+`tools/gen_cell_tables.py` regenerates `sdr5_cell_tw.h`. Two real defects were found:
+
+1. Sync subcarriers were mapped to indices **0..61** instead of **−31..−1, 1..31**
+   (DC unused) ⇒ every reference was shifted by **+465 kHz** and could not correlate
+   with a real cell. Measured cos ≈ 0 between old tables and a correct PSS.
+2. PSS references were a **real-valued length-63 m-sequence** — that is **NR's** PSS.
+   LTE PSS is the **complex length-63 Zadoff-Chu** `exp(-j·pi·u·n·(n+1)/63)`,
+   u = 25/29/34, `n = 31` dropped (DC).
+
+Also fixed in `sdr5_cell.c`: **root → NID2 mapping** (roots {25,29,34} mean NID2 {2,1,0}
+⇒ `NID2 = 2 - root_index`; the old `(index+1)%3` swapped 25/29), and PSS detection now
+requires **5 ms periodicity** (`lag = rate_mhz × 5000` samples, ≥ ¼ of the first peak)
+on top of the peak-vs-mean gate. `sdr5_cell_scan(freq, gain, result)` takes a gain now.
+`CELLULAR` 0x09 accepts a single-frequency probe + gain, supports stop, and each
+candidate answers with an **`S5CE`** frame (see `docs/TECHNICAL.md`). The band list
+`cell_bands[]` is cut to **B1 2140 + B7 2655** (sub-2 GHz candidates measured dead, and
+each candidate costs minutes of correlation) — tuning presets were NOT touched.
+
+**Retraction:** all earlier "no LTE cell anywhere / no PSS anywhere" results were made
+with the broken references ⇒ they prove nothing and are withdrawn. Still valid: the
+50 Ω-terminated sweep (RX front end clean; the 1.45–2.18 GHz broadband energy arrives
+through the antenna). Re-run the band sweep with the corrected tables before claiming
+anything about real cells.
+
+## Protocol (short)
+
+Command frame: `S5C1` + cmd u8 + len u8 + args + CRC32LE (`esp_rom_crc32_le` = `zlib.crc32`
+over the body). ACK: `S5A1` + cmd + status + CRC32 over those 2 bytes (10 B).
+
+```
+0x01 u32 LE MHz | 0x02 u8 span idx | 0x03 u8 gain (255=AGC) | 0x04 u8 run
+0x06 u16 LE n_frames, u32 LE MHz, u8 span idx, u8 gain  -> ACQUIRE
+0x07 u8 usb | 0x08 scan | 0x09 u8 on/off, u16 LE MHz, u8 gain (cellular)
+0x0A iqdump | 0x0B u8 on/off, u8 backoff (CW) | 0x0C u8 on/off, u8 kind (0 comb,
+       1 tone, 2 constant word, 3 LTE sync), u16 LE kHz, u8 amp, i8 Q
+```
+
+Frames: `S5D1` spectrum (freq Hz u32, span Hz u32, n u16, n×i16 dBFS, crc32 over all),
+`S5S1` Wi-Fi, `S5CE` cellular result, `S5IQ/S5ID/S5IE` raw IQ. Device is idle (streaming
+off) until an ACQUIRE; opening the port **resets** the board (boot log appears on the
+same port — console logs are readable there, useful for `pss peak=… periodic=…` lines).
+
+## Diagnostic rules that keep biting
+
+* **Attribute TX/RX phases by arrival time inside one long capture** — `ACQUIRE` replies
+  arrive seconds later (>9 s after big frequency jumps), so request-order attribution is
+  wrong. Two numbers were withdrawn because of it (tone-stop residual, ">30 dB image").
+* `ACQUIRE` `n_frames` is **little-endian u16** — `[4,0]` means 4, not 1024.
+* A carrier exactly at the receiver's centre is **erased** by mean subtraction + DC notch
+  ⇒ receive ~2 MHz off-centre. But cellular detection correlates *baseband*, so there the
+  receiver must sit **exactly** on the carrier.
+* While a cellular scan runs, spectrum streaming is suppressed (until 0x09 byte0=0 stops
+  it or the list finishes).
+* USB ports vanish intermittently ⇒ any long test needs reconnect logic (`tools/lte_hw_test.py`
+  has it, including re-keying the TX board after its reboot).
+* Single captures are not evidence; instrumentation via `--wrap`, never edit the PHY blob.
+
+## Next steps (in order)
+
+1. **Step 3 hardware decode**: key `TXIQ kind 3` at 2500 MHz on B, probe A at 2500 MHz
+   (`0x09`, gain 60) ⇒ expect `S5CE` with PCI 210. This is the first time the on-device
+   detector gets a signal it should definitely decode. If it fails, read the console
+   `pss peak=… mean=… periodic=…` lines — they separate "no signal" from "wrong reference".
+2. Then PBCH/MIB + SIB1 (PLMN, then operator name) — MIB/SIB1 decode stages still absent.
+3. Clean re-measurements: TX release profile and image rejection (time-attributed).
+4. Step 4: modem-SRAM DMA replay (`0x600a900c`) for gapless 40/80 MS/s playback +
+   host-uploaded waveforms.
+5. Use the known TX signal for what the terminator could not give: absolute dBm anchor,
+   gain slope in dB, LPF passband shape, clip onset.
+6. Re-run the cellular band sweep (B1 2140 / B7 2655) with corrected references, on
+   Board A, and see whether real cells now appear.
+7. Fix `tools/decode_lte.py` (still correlates a 62-sample ZC against a 10 Msps stream —
+   replace with the same 667-sample rendering used in `tools/gen_cell_tables.py`).
+8. Safety rules for TX: conducted coupling (coax + 30–60 dB attenuator) during
+   development, ≤ half the home-Wi-Fi allowance (default backoff 88, comb amps 12/8 LSB,
+   LTE burst peak 30 LSB), short keying, stay off 5.6–5.72 GHz, treat a TX board as
+   tainted for certified use.
+
+## Files to know
+
+* `src/main/sdr5/`: `sdr5_app.c` (UI, menu, host commands), `sdr5_rx.h`, `sdr5_tx.c/.h`,
+  `sdr5_tx_iq.c/.h`, `sdr5_tx_lte.h` (generated), `sdr5_cell.c/.h`, `sdr5_cell_tw.h`
+  (generated), `sdr5_bands.h`, `sdr5_scan.c/.h`, `sdr5_stream.c/.h` (frames),
+  `sdr5_control.c/.h`, `sdr5_board.h`, `sdr5_display.c/.h`, `sdr5_font.c/.h`,
+  `sdr5_encoder.c/.h`, `sdr5_battery.c/.h`, `sdr5_buzzer.c/.h`.
+* `tools/`: `gen_cell_tables.py`, `gen_lte_tx.py` (generators — run them, don't hand-edit
+  the headers), `old_sdr5_cell_tw_broken.h` (evidence of the old broken tables, not built),
+  `sdr5_tx.py` (CW/IQ keying), `sdr5_tx_diag.py` (level + Q-sign ladder, time-attributed),
+  `lte_tx_check.py` (host-side proof of the LTE waveform vs firmware references),
+  `lte_hw_test.py` (hardware decode test), `sdr5_scan.py`, `sdr5_iqdump.py`, `decode_lte.py`,
+  `sdr5_sniff.py`.
+* `docs/TECHNICAL.md` — protocol, TX steps 1–3 with numbers, the reference defect write-up,
+  band ranges, board-B wiring quirks (encoder on IO7, battery IO6, `SCL/SDA` labels are SPI).
+* Python venv: `.venv` (pyserial + numpy + pillow). On Linux recreate it:
+  `python3 -m venv .venv && .venv/bin/pip install pyserial numpy pillow`.
+  (`tools/sdr5_iqdumP.py` was mis-named; it is now `tools/sdr5_iqdump.py`.)

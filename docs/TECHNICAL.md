@@ -186,6 +186,9 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
+  0x09  u8 cellular (1 = start the LTE sync search, 0 = stop), optional u16 LE
+        centre MHz (0 = walk the band list), optional u8 PHY gain (0 = default 40,
+        255 = AGC); every candidate answered with an S5CE frame
   0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre,
         u8 attenuation in 0.25 dB units (0 = keep the current level)
   0x0C  u8 txiq (1 = start the paced I/Q signal, 0 = stop), u8 waveform
@@ -321,7 +324,6 @@ emission away from the frequency the other board is watching), and CW and I/Q ke
 are mutually exclusive — TX owns one modem SRAM bank and one LO.
 
 #### Cellular scan band list
-
 `cell_bands[]` in `sdr5_app.c` is the list the `CELLULAR` scan walks, one centre per
 LTE band. It now holds only the bands at or above 2 GHz (**B1 2100 DL 2140 MHz, B7
 2600 DL 2655 MHz**): every sub-2 GHz candidate was measured and is dead here — the
@@ -331,6 +333,84 @@ checkable against a phone (B3, EARFCN 1600 → 1845 MHz, PCI 210) showed no down
 reaching the antenna. Since each candidate costs minutes of on-device correlation,
 dropping B2/B3/B8/B20/B28 makes the whole scan several times faster. Tuning presets
 are untouched — this list only drives the cellular scan.
+
+### LTE sync test burst (TX, step 3)
+
+A CW line or a two-tone comb cannot exercise the sync decoder, so the emitter can
+also replay a real LTE sync waveform. `tools/gen_lte_tx.py` writes
+`src/main/sdr5/sdr5_tx_lte.h`: a **5 ms block (15000 samples at 3 MS/s, FFT 200 =
+exactly 15 kHz spacing, normal CP)** containing **SSS in symbol 5** and **PSS in
+symbol 6** - the last symbol of slot 0, which is where LTE FDD puts them - with
+PSS root **u = 34** (NID2 = 0) and **SSS NID1 = 70**, i.e. **PCI 210**, the
+identity of the cell the phone reports. Peak amplitude is baked at 30 LSB (the DAC
+is at full scale on this path, so the LSB values are the emitted power). Repeating
+the block emits PSS/SSS every 5 ms, exactly like a cell.
+
+Why 3 MS/s: a receiver sampling that waveform at 10 MS/s sees each sync symbol as
+`200 * 10/3 = 667` samples and the repetition as 50000 samples, which is precisely
+what the on-device references (`sdr5_cell_tw.h`, L = 667) and the 5 ms frame timing
+assume. So the receiving board needs no reference change - the received burst is
+shaped like a real cell's.
+
+Selected with `TXIQ` (0x0C) `byte1 = 3`, or the menu item `TX LTE SYNC`. The table
+is const rodata (60 KB flash), so it costs no RAM, and emitting reads it directly -
+safe even inside the interrupt-masked chunk, because the flash driver masks
+interrupts itself during writes, so no write can be in flight.
+
+Host-side proof (`/tmp/lte_tx_check.py` style replay of the firmware's arithmetic on
+the generated block, resampled 3 -> 10 MS/s with Q stored negated like `sdr5_cell.c`):
+
+```
+convention: cos(re) +1.0000 cos(im) +1.0000
+coarse u=34: peak 4.33e+13, ratio over mean 1585
+fine: u=34 -> NID2=0, position 4335
+5 ms periodicity: 1.000 of the first peak
+SSS NID1=70 wins one symbol BEFORE the PSS hit (LTE FDD order)
+```
+
+SSS cross-correlation between neighbouring NID1 values is only ~1.2 dB apart
+(36.211's SSS set is near-orthogonal, not orthogonal), so "best candidate wins" is
+the correct decision rule - not a threshold.
+
+#### The LTE references were wrong (fixed), and earlier cellular conclusions are withdrawn
+
+`tools/gen_cell_tables.py` regenerates `sdr5_cell_tw.h`. Two defects were found and
+fixed, both verified against 36.211:
+
+1. **Subcarrier indices.** The old tables rendered the 62 sync subcarriers onto
+   indices `0..61` instead of `-31..-1, 1..31` (DC unused) - a shift of +31
+   subcarriers = **+465 kHz**, so every reference sat 465 kHz off-centre and could
+   not correlate with a real cell's sync channel. Measured: cos ≈ 0 between the old
+   tables and a correctly-mapped PSS.
+2. **PSS definition.** The old PSS references were built from a length-63
+   **m-sequence** with ±1 values - that is NR's PSS. LTE's PSS (6.11.3.2) is the
+   **complex length-63 Zadoff-Chu** `x(n) = exp(-j·pi·u·n·(n+1)/63)`, u = 25/29/34,
+   with `n = 31` dropped because it would land on DC.
+
+Also fixed in `sdr5_cell.c`: the root-to-NID2 mapping. Roots stored in the order
+{25, 29, 34} mean NID2 = {2, 1, 0}, so `NID2 = 2 - root_index` (the old code used
+`(index + 1) % 3`, which swapped 25 and 29). PSS detection now also requires
+**periodicity**: the same root must recur at lag `rate × 5 ms` with at least a
+quarter of the first peak's power - a lone spike is not a cell.
+
+**Consequence, stated plainly:** every earlier "no LTE cell anywhere in the band"
+result was produced with those broken references, so it proves nothing about real
+cells. Those conclusions are **withdrawn**; the band sweep has to be re-run with the
+corrected tables before anything is claimed again. What still stands is the
+terminated-antenna measurement (a clean RX front end, and the 1.45-2.18 GHz energy
+arriving through the antenna).
+
+Result frame to the host, one per candidate searched:
+
+```
+"S5CE" | status u8 (0 = search ran, 1 = capture failed) | freq u32 LE MHz |
+       pci i16 | nid1 i16 | nid2 i16 | flags u8 (bit0 pss, bit1 sss, bit2 mib,
+       bit3 plmn) | bw_rbs u8 | mcc i16 | mnc i16 | crc32 LE over the preceding bytes
+```
+
+`0x09` with a MHz argument probes one frequency only (the detector correlates
+baseband, so the receiver must sit exactly on the carrier - a 2 MHz offset destroys
+the correlation), which is how the test burst at 2500 MHz is validated.
 
 ### Wi-Fi SSID scan (device → host)
 

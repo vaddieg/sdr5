@@ -34,28 +34,30 @@ static volatile bool running;
 static bool active;
 static uint32_t reg_original, reg_control, step_cycles;
 static const uint32_t *words;
-static unsigned word_count, chunk_reps;
+static unsigned word_count, chunk_samples;
 static portMUX_TYPE txiq_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static inline uint32_t reg_rd(unsigned a) { return *(volatile uint32_t *)a; }
 static inline void reg_wr(unsigned a, uint32_t v) { *(volatile uint32_t *)a = v; }
 
-/* Emitting runs with interrupts off, so everything on this path stays in IRAM and
- * touches no flash. */
+/* Emitting runs with interrupts off, so everything called here stays in IRAM. The
+ * word table may live in rodata (flash): reading flash while interrupts are masked
+ * is safe here, because the flash driver masks interrupts itself during writes, so
+ * no write can be in flight while our critical section runs. */
 static void IRAM_ATTR txiq_task(void *arg) {
     const uint32_t control = reg_control, step = step_cycles;
     const uint32_t *w = words;
-    const unsigned n = word_count, reps = chunk_reps;
+    const unsigned n = word_count, chunk = chunk_samples;
+    unsigned j = 0;
     while (running) {
         taskENTER_CRITICAL(&txiq_mux);
         uint32_t target = esp_cpu_get_cycle_count() + step; /* full interval for setup */
-        for (unsigned r = 0; r < reps && running; r++) {
-            for (unsigned j = 0; j < n; j++) {
-                uint32_t now;
-                do { now = esp_cpu_get_cycle_count(); } while ((int32_t)(now - target) < 0);
-                reg_wr(TXDC_REG, control | (w[j] & TXDC_WORD_MASK));
-                target += step;
-            }
+        for (unsigned c = 0; c < chunk && running; c++) {
+            uint32_t now;
+            do { now = esp_cpu_get_cycle_count(); } while ((int32_t)(now - target) < 0);
+            reg_wr(TXDC_REG, control | (w[j] & TXDC_WORD_MASK));
+            target += step;
+            if (++j == n) j = 0;    /* the table is cyclic, so wrapping is seamless */
         }
         taskEXIT_CRITICAL(&txiq_mux);
         /* Yield so the tick, flash and USB drivers run; the baseband register keeps
@@ -83,9 +85,8 @@ bool sdr5_tx_iq_start(unsigned mhz, const uint32_t *tab, unsigned n, unsigned ra
     step_cycles = 240000000u / rate_hz;
     words = tab;
     word_count = n;
-    unsigned chunk_samples = TXIQ_CHUNK_MS * rate_hz / 1000u;
-    chunk_reps = chunk_samples / n;
-    if (chunk_reps < 1) chunk_reps = 1;
+    chunk_samples = TXIQ_CHUNK_MS * rate_hz / 1000u;   /* samples emitted per chunk */
+    if (chunk_samples == 0) chunk_samples = 1;
     running = true;
     active = true;
     if (xTaskCreate(txiq_task, "sdr5txiq", 2048, NULL, 6, NULL) != pdPASS) {

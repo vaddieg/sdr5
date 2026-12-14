@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Generate the LTE sync test waveform for the paced I/Q emitter
+(src/main/sdr5/sdr5_tx_lte.h).
+
+Why these numbers:
+  - The emitter paces 3.0 MS/s and an FFT of 200 gives a subcarrier spacing of exactly
+    15 kHz (3e6/200), which is LTE's spacing. A receiver sampling the same analog
+    waveform at 10 MS/s sees one sync symbol as 200 * 10/3 = 667 samples and the 5 ms
+    repetition as 50000 samples - exactly what the firmware's references
+    (sdr5_cell_tw.h, L = 667) and the 5 ms frame timing assume. So emitting at 3 MS/s
+    and receiving at 10 MS/s needs no reference change on the receiving side.
+  - Sequences follow 36.211: PSS is the complex length-63 Zadoff-Chu with u = 34 for
+    NID2 = 0 (n = 31 dropped because it would land on DC); SSS is the interleaved
+    BPSK pair sequence for NID1 = 70, giving PCI = 3*70 + 0 = 210.
+  - Symbol layout follows LTE FDD: in a subframe the SSS is symbol 5 and the PSS is
+    symbol 6, the last symbol of slot 0 (so PSS ends exactly at 1.5 ms, the slot
+    boundary). Normal cyclic prefix: the first symbol of each slot gets the longer CP.
+    At 3 MS/s that is CP 16 for symbols 0 and 7 and CP 14 elsewhere, so a slot is
+    216 + 6*214 = 1500 samples and a subframe 3000 samples.
+  - The block is 5 ms (15000 samples = 5 subframes). Repeating it emits PSS and SSS
+    every 5 ms like a real cell.
+  - Q is negated in the packed words because the TX path inverts Q (measured), so the
+    emitted RF spectrum matches the intended one. Amplitude is baked in: the DAC runs
+    at full scale on this path, so the LSB values are the emitted power (measured:
+    60 LSB tone = -45.4 dBFS, 250 LSB = -4.3 dBFS at the receiver's scale top). The
+    symbols are scaled to a peak of AMP LSB (default 30), below the CW tone's level.
+
+Usage: gen_lte_tx.py [out.h] [peak_lsb]
+"""
+import cmath, math, sys
+
+AMP = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+OUT = sys.argv[1] if len(sys.argv) > 1 else "src/main/sdr5/sdr5_tx_lte.h"
+RATE = 3_000_000
+FFT = 200                 # 3e6 / 200 = 15 kHz exactly
+CP_LONG = 16              # first symbol of each slot (16 * 200/204 rounded)
+CP_SHORT = 14             # other symbols
+SUBFRAME = RATE // 1000   # 1 ms = 3000 samples
+BLOCK = 5 * SUBFRAME      # 5 ms = 15000 samples, PSS/SSS repeat every 5 ms
+NID1, NID2 = 70, 0        # PCI 210
+U_OF_NID2 = {0: 34, 1: 29, 2: 25}
+PSS_ROOT = U_OF_NID2[NID2]
+KS = [k for k in range(-31, 32) if k != 0]
+
+
+def pss_zc(u, length=63):
+    """LTE PSS (36.211 6.11.3.2): complex Zadoff-Chu, n = 31 unused."""
+    return [complex(math.cos(-math.pi * u * n * (n + 1) / length),
+                    math.sin(-math.pi * u * n * (n + 1) / length)) for n in range(length)]
+
+
+def mseq(init, taps, length):
+    x = list(init)
+    out = []
+    for _ in range(length):
+        out.append(x[0])
+        bit = 0
+        for t in taps:
+            bit ^= x[t]
+        x = x[1:] + [bit]
+    return out
+
+
+def sss_values(nid1, nid2, sub5=False):
+    """SSS (36.211 6.11.3.3) as 62 BPSK values in ascending subcarrier order."""
+    INIT = [0, 0, 0, 0, 1] + [0] * 26
+    s = [1 - 2 * v for v in mseq(INIT, [0, 3], 31)]
+    c = [1 - 2 * v for v in mseq(INIT, [0, 2], 31)]
+    z = [1 - 2 * v for v in mseq(INIT, [0, 1, 3], 31)]
+    qp = nid1 // 30
+    q = (nid1 + qp * (qp + 1) // 2) // 30
+    mp = nid1 + q * (q + 1) // 2
+    m0 = mp % 31
+    m1 = (m0 + mp // 31 + 1) % 31
+    d = [0] * 62
+    for n in range(31):
+        d[2 * n] = s[(n + (m1 if sub5 else m0)) % 31] * c[(n + nid2) % 31]
+        d[2 * n + 1] = (s[(n + (m0 if sub5 else m1)) % 31] * c[(n + nid2 + 3) % 31]
+                        * z[(n + (m1 % 8 if sub5 else m0 % 8)) % 31])
+    return d
+
+
+def values_by_k(seq_values):
+    """Ascending-order 62 values onto the LTE indices -31..-1, 1..31."""
+    return {k: seq_values[j] for j, k in enumerate(KS)}
+
+
+def pss_values():
+    """PSS values in ascending subcarrier order: index k carries d(n), n = k + 31."""
+    x = pss_zc(PSS_ROOT)
+    return [x[k + 31] for k in KS]
+
+
+def ofdm(vals):
+    """Render subcarriers into FFT samples: sum_k V[k] exp(j*2*pi*k*m/FFT)."""
+    out = []
+    for m in range(FFT):
+        acc = 0j
+        for k, v in vals.items():
+            e = cmath.exp(2j * math.pi * k * m / FFT)
+            acc += v * e
+        out.append(acc)
+    return out
+
+
+def scale(sym, peak):
+    top = max(max(abs(z.real), abs(z.imag)) for z in sym)
+    g = peak / top if top else 0.0
+    return [(int(round(z.real * g)), int(round(z.imag * g))) for z in sym]
+
+
+def with_cp(sym, cp):
+    return sym[-cp:] + sym
+
+
+def slot_layout():
+    """Symbol start positions and CP lengths inside one 0.5 ms slot (7 symbols)."""
+    starts, cps = [], []
+    pos = 0
+    for i in range(7):
+        cp = CP_LONG if i == 0 else CP_SHORT
+        starts.append(pos)
+        cps.append(cp)
+        pos += cp + FFT
+    return starts, cps     # slot length = 1500 samples at this rate
+
+
+def clamp10(v):
+    return max(-512, min(511, v))
+
+
+def main():
+    starts, cps = slot_layout()
+    slot_len = starts[6] + cps[6] + FFT
+    assert slot_len == SUBFRAME // 2, f"slot {slot_len} != {SUBFRAME // 2}"
+    sss_start = starts[5]                    # symbol 5 of subframe 0 (CP included)
+    pss_start = starts[6]                    # symbol 6, last of slot 0 (CP included)
+
+    sss_sym = with_cp(scale(ofdm(values_by_k(sss_values(NID1, NID2))), AMP), cps[5])
+    pss_sym = with_cp(scale(ofdm(values_by_k(pss_values())), AMP), cps[6])
+
+    block = [(0, 0)] * BLOCK
+    for i, v in enumerate(sss_sym):
+        block[sss_start + i] = v
+    for i, v in enumerate(pss_sym):
+        block[pss_start + i] = v
+    assert pss_start + len(pss_sym) == slot_len, "PSS must end on the slot boundary"
+    assert sss_start + len(sss_sym) <= pss_start, "SSS must sit right before PSS"
+
+    words = [(clamp10(i_) & 0x3FF) | ((clamp10(-q_) & 0x3FF) << 10) for (i_, q_) in block]
+    peak = max(max(abs(i_), abs(q_)) for (i_, q_) in block)
+
+    lines = [
+        "/* Auto-generated by tools/gen_lte_tx.py - do not edit by hand.",
+        f" * LTE FDD sync burst, {RATE} samples/s, FFT {FFT} (spacing exactly 15 kHz),",
+        " * normal cyclic prefix. SSS = symbol 5, PSS = symbol 6 (last symbol of slot 0):",
+        f" *   PSS root u = {PSS_ROOT} (NID2 = {NID2}), SSS NID1 = {NID1} -> PCI {3 * NID1 + NID2}.",
+        f" * Block is 5 ms ({BLOCK} samples), so repeating it puts PSS/SSS every 5 ms.",
+        f" * Peak amplitude baked at {AMP} LSB of 10-bit; the DAC is at full scale on the",
+        " * paced TX path, so these values are the emitted power. Q is negated because",
+        " * the TX path inverts Q (measured). Received at 10 Msps the sync symbol is 667",
+        " * samples and the period 50000 samples, matching sdr5_cell_tw.h. Const -> flash. */",
+        "#ifndef SDR5_TX_LTE_H",
+        "#define SDR5_TX_LTE_H",
+        "#include <stdint.h>",
+        f"#define SDR5_TX_LTE_RATE {RATE}",
+        f"#define SDR5_TX_LTE_N {BLOCK}",
+        f"#define SDR5_TX_LTE_SSS_POS {sss_start}",
+        f"#define SDR5_TX_LTE_PSS_POS {pss_start}",
+        f"#define SDR5_TX_LTE_PCI {3 * NID1 + NID2}",
+        "const uint32_t sdr5_tx_lte_3ms[] = {",
+    ]
+    for i in range(0, len(words), 8):
+        lines.append("    " + ",".join(str(w) for w in words[i:i + 8])
+                     + ("," if i + 8 < len(words) else ""))
+    lines += ["};", "#endif"]
+    open(OUT, "w").write("\n".join(lines) + "\n")
+    print(f"{OUT}: {BLOCK} samples (5 ms @ {RATE}), SSS at {sss_start} ({len(sss_sym)} samp),"
+          f" PSS at {pss_start} ({len(pss_sym)} samp), PCI {3 * NID1 + NID2},"
+          f" peak {peak} LSB, {len(lines)} lines")
+
+
+if __name__ == "__main__":
+    main()

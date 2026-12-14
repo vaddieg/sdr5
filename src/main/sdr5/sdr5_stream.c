@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdr5_scan.h"
+#include "sdr5_cell.h"
 
 /* Reliable diagnostic print: goes straight to the USB console, no log component.
  * (esp_log level handling is flaky here, so diagnostics use this instead.) */
@@ -122,6 +123,39 @@ void sdr5_scan_frame(uint8_t status) {
     }
     // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
     free(buf);
+}
+
+/* Cellular decode result: "S5CE" | status u8 | freq u32 LE | pci i16 LE | nid1 i16 |
+ * nid2 i16 | flags u8 (bit0 pss, bit1 sss, bit2 mib, bit3 plmn) | bw_rbs u8 |
+ * mcc i16 | mnc i16 | crc32 LE over everything before the crc (same convention as
+ * S5S1). status: 0 = capture + search ran, 1 = capture failed. Sent on the USB driver
+ * directly with the 3-attempt repeat, because one-shot console writes were
+ * intermittently dropped. */
+void sdr5_cell_frame(const sdr5_cell_result_t *r, uint8_t status) {
+    if (!usb_serial_jtag_is_connected() || !r) return;
+    uint8_t buf[28]; /* tag 4 + status 1 + freq 4 + pci/nid1/nid2 6 + flags 1 + bw 1
+                      * + mcc/mnc 4 + crc 4 = 25, rounded up */
+    size_t o = 0;
+    buf[o++] = 'S'; buf[o++] = '5'; buf[o++] = 'C'; buf[o++] = 'E';
+    buf[o++] = status;
+    uint32_t f = r->freq_mhz;
+    buf[o++] = f & 255; buf[o++] = (f >> 8) & 255; buf[o++] = (f >> 16) & 255; buf[o++] = (f >> 24) & 255;
+    int16_t v;
+    v = (int16_t)r->pci;   buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
+    v = (int16_t)r->nid1;  buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
+    v = (int16_t)r->nid2;  buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
+    buf[o++] = (uint8_t)((r->sync_ok ? 1 : 0) | (r->sss_ok ? 2 : 0) |
+                         (r->mib_ok ? 4 : 0) | (r->plmn_ok ? 8 : 0));
+    buf[o++] = (uint8_t)r->bw_rbs;
+    v = (int16_t)r->mcc;   buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
+    v = (int16_t)r->mnc;   buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
+    uint32_t crc = esp_rom_crc32_le(0, buf, o);
+    buf[o++] = crc & 255; buf[o++] = (crc >> 8) & 255;
+    buf[o++] = (crc >> 16) & 255; buf[o++] = (crc >> 24) & 255;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        usb_serial_jtag_write_bytes(buf, o, 50);
+        if (attempt < 2) esp_rom_delay_us(15000);
+    }
 }
 
 /* ---- Raw IQ stream (development aid) ------------------------------------- */

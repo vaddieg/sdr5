@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "sdr5_cell.h"
 
 /* sdr5 spectrum stream: one binary record per frame on the console (the
  * native USB Serial/JTAG port):
@@ -25,6 +26,10 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
  * list. status 0 = ok, 1 = error. Reads the current scan results (from
  * sdr5_scan.c) and streams one record if a host is attached. */
 void sdr5_scan_frame(uint8_t status);
+
+/* Cellular decode result ("S5CE"), one record per candidate frequency searched.
+ * status 0 = search ran, 1 = capture failed. */
+void sdr5_cell_frame(const sdr5_cell_result_t *r, uint8_t status);
 
 /* Stream a raw IQ buffer to the host (development aid): a S5IQ header
  * (freq Hz, sample rate Hz, n_samples), then the interleaved int16 I/Q in
