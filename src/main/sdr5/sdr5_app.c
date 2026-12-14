@@ -42,6 +42,7 @@
 #include "sdr5_scan.h"
 #include "sdr5_cell.h"
 #include "sdr5_stream.h"
+#include "sdr5_tx.h"
 
 static const char *TAG = "sdr5";
 
@@ -247,6 +248,7 @@ typedef enum {
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
+    ITEM_TX, /* CW test carrier (TX path, both boards, ~0 dBm conducted) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -288,6 +290,9 @@ typedef struct {
     int  cell_done;            /* number of candidates processed */
     sdr5_cell_result_t cell_found[16]; /* cells found so far */
     int  cell_nfound;
+    /* CW test carrier: TX owns the modem SRAM bank, so the capture stays frozen
+     * while it runs (the signal is meant to be seen on the other board). */
+    bool tx_cw;
     /* view */
     int ref_idx;
     int bright_idx;
@@ -966,11 +971,13 @@ static void menu_text(void) {
         text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
         text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
         char item[48];
-        for (int i = 0; i < ITEM_COUNT; i++) {
-#ifdef CONFIG_SDR5_BOARD_MINI
-            if (i == ITEM_CELL) continue; /* cellular scan is Board A only */
-#endif
-            switch (i) {
+        /* The item list is taller than the screen (20 lines in 17 rows), so it
+         * scrolls with menu_top like the preset and user-slot lists. A feature the
+         * current board cannot do stays listed as N/A instead of being skipped -
+         * that keeps the selection index equal to the drawn position. */
+        for (int i = 0; i < MENU_LINES && app->menu_top + i < ITEM_COUNT; i++) {
+            int it = app->menu_top + i;
+            switch (it) {
             case ITEM_PRESETS:
                 snprintf(item, sizeof(item), "PRESETS");
                 break;
@@ -1034,7 +1041,14 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "WI-FI SCAN");
                 break;
             case ITEM_CELL:
+#ifdef CONFIG_SDR5_BOARD_MINI
+                snprintf(item, sizeof(item), "CELL: N/A BOARD B");
+#else
                 snprintf(item, sizeof(item), "CELLULAR SCAN");
+#endif
+                break;
+            case ITEM_TX:
+                snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
                 break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
@@ -1048,9 +1062,12 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "POWER OFF");
                 break;
             }
-            bool sel = i == app->menu_sel;
+            bool sel = it == app->menu_sel;
             text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
         }
+        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
+        if (app->menu_top + MENU_LINES < ITEM_COUNT)
+            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
     }
 }
 
@@ -1099,8 +1116,10 @@ static void build_text(void) {
     else snprintf(b, sizeof(b), "LPF %d", lpf);
     text_add(156, 11, 1, c_text, b);
 
-    if (sdr_stream_enabled())
+    if (sdr_stream_enabled() && !app->tx_cw)
         text_add(208, 11, 1, c_chan, "STREAM");
+    else if (app->tx_cw)
+        text_add(208, 11, 1, c_warn, "TXCW"); /* transmitting: capture is frozen */
     else if (app->paused)
         text_add(208, 11, 1, c_warn, "PAUSED");
     else if (app->peak_hold)
@@ -1675,6 +1694,15 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+    case SDR5_CMD_TXCW: {
+        /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off).
+         * The capture freezes while it runs - TX owns the modem SRAM bank. */
+        if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
+        app->tx_cw = sdr5_tx_cw_active();
+        app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
 #ifndef CONFIG_SDR5_BOARD_MINI
     case SDR5_CMD_CELLULAR: {
         /* Start the cellular (LTE) scan+decode; the main loop walks the band
@@ -1720,9 +1748,6 @@ static void menu_move(int delta) {
     int s = app->menu_sel + delta;
     if (s < 0) s = delta < -1 ? 0 : count - 1;
     if (s >= count) s = delta > 1 ? count - 1 : 0;
-#ifdef CONFIG_SDR5_BOARD_MINI
-    if (s == ITEM_CELL) s = delta < 0 ? ITEM_SCAN : ITEM_SOUND; /* Board A only */
-#endif
     app->menu_sel = s;
     if (s < app->menu_top) app->menu_top = s;
     if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
@@ -1886,8 +1911,10 @@ static void handle_menu(encoder_t *e) {
                     app->redraw_full = true;
                 }
                 break;
-#ifndef CONFIG_SDR5_BOARD_MINI
             case ITEM_CELL:
+#ifdef CONFIG_SDR5_BOARD_MINI
+                show_message("CELL N/A HERE"); /* the cellular decode needs the XIAO */
+#else
                 /* Start the cellular scan; the main loop walks the band list and
                  * decodes each (slow). The normal UI is frozen while it runs. */
                 app->menu_open = false;
@@ -1896,8 +1923,21 @@ static void handle_menu(encoder_t *e) {
                 app->cell_done = 0;
                 app->cell_nfound = 0;
                 app->redraw_full = true;
-                break;
 #endif
+                break;
+            case ITEM_TX:
+                /* CW carrier at the tuned centre, ~0 dBm conducted. TX owns the
+                 * modem SRAM bank, so the spectrum capture stops while it runs. */
+                if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
+                    show_message("TX WIN 2.1-2.7G");
+                    break;
+                }
+                app->tx_cw = sdr5_tx_cw_active();
+                app->menu_open = false;
+                app->redraw_full = true;
+                show_message(app->tx_cw ? "TX CW ON" : "TX CW OFF");
+                sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
+                break;
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -2223,7 +2263,7 @@ void sdr5_app_run(void) {
         /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
          * and would make menu navigation clanky. The last frame stays up (the
          * else branch keeps fill_h/peak_px consistent with it). */
-        if (!app->paused && !(rate_is_sweep() && app->menu_open)) {
+        if (!app->paused && !app->tx_cw && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
                 if (app->target_mhz != app->tuned_mhz) {

@@ -11,7 +11,7 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..4f41d45 100644
+index bb82010..e2c27a4 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
@@ -34,7 +34,7 @@ index bb82010..4f41d45 100644
 +    if(NOT IDF_TARGET STREQUAL "esp32c5")
 +        message(FATAL_ERROR "ESP_SDR_SDR5 requires ESP32-C5")
 +    endif()
-+    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_cell.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_scan.c" "sdr5/sdr5_stream.c")
++    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_cell.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_scan.c" "sdr5/sdr5_stream.c" "sdr5/sdr5_tx.c")
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -520,10 +520,10 @@ index e083dfa..69607d8 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..6b3a2ab
+index 0000000..e925786
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2285 @@
+@@ -0,0 +1,2325 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -568,6 +568,7 @@ index 0000000..6b3a2ab
 +#include "sdr5_scan.h"
 +#include "sdr5_cell.h"
 +#include "sdr5_stream.h"
++#include "sdr5_tx.h"
 +
 +static const char *TAG = "sdr5";
 +
@@ -773,6 +774,7 @@ index 0000000..6b3a2ab
 +    ITEM_DETECT, /* which detection pattern guard mode uses */
 +    ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
 +    ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
++    ITEM_TX, /* CW test carrier (TX path, both boards, ~0 dBm conducted) */
 +    ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
 +    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
 +    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -814,6 +816,9 @@ index 0000000..6b3a2ab
 +    int  cell_done;            /* number of candidates processed */
 +    sdr5_cell_result_t cell_found[16]; /* cells found so far */
 +    int  cell_nfound;
++    /* CW test carrier: TX owns the modem SRAM bank, so the capture stays frozen
++     * while it runs (the signal is meant to be seen on the other board). */
++    bool tx_cw;
 +    /* view */
 +    int ref_idx;
 +    int bright_idx;
@@ -1492,11 +1497,13 @@ index 0000000..6b3a2ab
 +        text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
 +        text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
 +        char item[48];
-+        for (int i = 0; i < ITEM_COUNT; i++) {
-+#ifdef CONFIG_SDR5_BOARD_MINI
-+            if (i == ITEM_CELL) continue; /* cellular scan is Board A only */
-+#endif
-+            switch (i) {
++        /* The item list is taller than the screen (20 lines in 17 rows), so it
++         * scrolls with menu_top like the preset and user-slot lists. A feature the
++         * current board cannot do stays listed as N/A instead of being skipped -
++         * that keeps the selection index equal to the drawn position. */
++        for (int i = 0; i < MENU_LINES && app->menu_top + i < ITEM_COUNT; i++) {
++            int it = app->menu_top + i;
++            switch (it) {
 +            case ITEM_PRESETS:
 +                snprintf(item, sizeof(item), "PRESETS");
 +                break;
@@ -1560,7 +1567,14 @@ index 0000000..6b3a2ab
 +                snprintf(item, sizeof(item), "WI-FI SCAN");
 +                break;
 +            case ITEM_CELL:
++#ifdef CONFIG_SDR5_BOARD_MINI
++                snprintf(item, sizeof(item), "CELL: N/A BOARD B");
++#else
 +                snprintf(item, sizeof(item), "CELLULAR SCAN");
++#endif
++                break;
++            case ITEM_TX:
++                snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
 +                break;
 +            case ITEM_SOUND:
 +                snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
@@ -1574,9 +1588,12 @@ index 0000000..6b3a2ab
 +                snprintf(item, sizeof(item), "POWER OFF");
 +                break;
 +            }
-+            bool sel = i == app->menu_sel;
++            bool sel = it == app->menu_sel;
 +            text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
 +        }
++        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
++        if (app->menu_top + MENU_LINES < ITEM_COUNT)
++            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
 +    }
 +}
 +
@@ -1625,8 +1642,10 @@ index 0000000..6b3a2ab
 +    else snprintf(b, sizeof(b), "LPF %d", lpf);
 +    text_add(156, 11, 1, c_text, b);
 +
-+    if (sdr_stream_enabled())
++    if (sdr_stream_enabled() && !app->tx_cw)
 +        text_add(208, 11, 1, c_chan, "STREAM");
++    else if (app->tx_cw)
++        text_add(208, 11, 1, c_warn, "TXCW"); /* transmitting: capture is frozen */
 +    else if (app->paused)
 +        text_add(208, 11, 1, c_warn, "PAUSED");
 +    else if (app->peak_hold)
@@ -2201,6 +2220,15 @@ index 0000000..6b3a2ab
 +        app->redraw_full = true;
 +        return SDR5_ACK_OK;
 +    }
++    case SDR5_CMD_TXCW: {
++        /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off).
++         * The capture freezes while it runs - TX owns the modem SRAM bank. */
++        if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
++        app->tx_cw = sdr5_tx_cw_active();
++        app->menu_open = false;
++        app->redraw_full = true;
++        return SDR5_ACK_OK;
++    }
 +#ifndef CONFIG_SDR5_BOARD_MINI
 +    case SDR5_CMD_CELLULAR: {
 +        /* Start the cellular (LTE) scan+decode; the main loop walks the band
@@ -2226,7 +2254,7 @@ index 0000000..6b3a2ab
 +        if (n_ms < 20u) n_ms = 20u;
 +        if (n_ms > 400u) n_ms = 400u;
 +        sdr5_dbg("iqdump %u MHz %u ms lpf=%d gain=%d\n", mhz, n_ms, lpf, gain);
-+        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 20, lpf, gain) <= 0)
++        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 0, lpf, gain) <= 0) /* bw=0 wide, like the display */
 +            return SDR5_ACK_ERR_PARAM;
 +        sdr5_dbg("iqdump captured\n");
 +        app->redraw_full = true;
@@ -2246,9 +2274,6 @@ index 0000000..6b3a2ab
 +    int s = app->menu_sel + delta;
 +    if (s < 0) s = delta < -1 ? 0 : count - 1;
 +    if (s >= count) s = delta > 1 ? count - 1 : 0;
-+#ifdef CONFIG_SDR5_BOARD_MINI
-+    if (s == ITEM_CELL) s = delta < 0 ? ITEM_SCAN : ITEM_SOUND; /* Board A only */
-+#endif
 +    app->menu_sel = s;
 +    if (s < app->menu_top) app->menu_top = s;
 +    if (s >= app->menu_top + MENU_LINES) app->menu_top = s - MENU_LINES + 1;
@@ -2412,8 +2437,10 @@ index 0000000..6b3a2ab
 +                    app->redraw_full = true;
 +                }
 +                break;
-+#ifndef CONFIG_SDR5_BOARD_MINI
 +            case ITEM_CELL:
++#ifdef CONFIG_SDR5_BOARD_MINI
++                show_message("CELL N/A HERE"); /* the cellular decode needs the XIAO */
++#else
 +                /* Start the cellular scan; the main loop walks the band list and
 +                 * decodes each (slow). The normal UI is frozen while it runs. */
 +                app->menu_open = false;
@@ -2422,8 +2449,21 @@ index 0000000..6b3a2ab
 +                app->cell_done = 0;
 +                app->cell_nfound = 0;
 +                app->redraw_full = true;
-+                break;
 +#endif
++                break;
++            case ITEM_TX:
++                /* CW carrier at the tuned centre, ~0 dBm conducted. TX owns the
++                 * modem SRAM bank, so the spectrum capture stops while it runs. */
++                if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
++                    show_message("TX WIN 2.1-2.7G");
++                    break;
++                }
++                app->tx_cw = sdr5_tx_cw_active();
++                app->menu_open = false;
++                app->redraw_full = true;
++                show_message(app->tx_cw ? "TX CW ON" : "TX CW OFF");
++                sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
++                break;
 +            case ITEM_SOUND:
 +                app->sound_on = !app->sound_on;
 +                sdr5_buzzer_set_enabled(app->sound_on);
@@ -2749,7 +2789,7 @@ index 0000000..6b3a2ab
 +        /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
 +         * and would make menu navigation clanky. The last frame stays up (the
 +         * else branch keeps fill_h/peak_px consistent with it). */
-+        if (!app->paused && !(rate_is_sweep() && app->menu_open)) {
++        if (!app->paused && !app->tx_cw && !(rate_is_sweep() && app->menu_open)) {
 +            if (rate_is_sweep()) {
 +                /* Retune to the user's target if it moved, then stitch a pass. */
 +                if (app->target_mhz != app->tuned_mhz) {
@@ -3176,10 +3216,10 @@ index 0000000..41d100b
 +void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_cell.c b/main/sdr5/sdr5_cell.c
 new file mode 100644
-index 0000000..8193acf
+index 0000000..72d8dc6
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.c
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,293 @@
 +/*
 + * sdr5_cell.c — on-device LTE capture + PSS/SSS/MIB/SIB1 decode (Board A).
 + *
@@ -3221,8 +3261,10 @@ index 0000000..8193acf
 +int sdr5_cell_nsamples(void) { return s_n; }
 +int sdr5_cell_rate_mhz(void) { return s_rate_mhz; }
 +
-+/* 10-bit two's-complement field -> signed int16. */
-+static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v << 6) >> 6); }
++/* 10-bit two's-complement field -> signed int16. Must sign-extend bit 9:
++ * (v<<6)>>6 does NOT work (the shift runs on 32-bit int, bit 31 never set),
++ * so it returned 0..1023 and corrupted negative samples. Match sext10(). */
++static int16_t s10(int v) { v &= 0x3FF; return (int16_t)((v ^ 0x200) - 0x200); }
 +
 +int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int bw, int lpf, int gain) {
 +    int rate_mhz = rate_to_mhz(rate_code);
@@ -3244,7 +3286,9 @@ index 0000000..8193acf
 +     * improves the sync-signal SNR). */
 +    if (bw >= 0) sdr_bandwidth(bw);
 +    if (lpf >= 0) sdr_lpf(lpf);
-+    if (gain > 0) sdr_gain_set(true, (unsigned)gain); /* manual, avoid clipping */
++    /* gain: 0 = leave as-is; 255 = AGC; else manual PHY code. */
++    if (gain == 255) sdr_gain_set(false, 0);
++    else if (gain > 0) sdr_gain_set(true, (unsigned)gain);
 +    if (!sdr_tune(freq_mhz)) { sdr5_dbg("cell_cap tune FAIL\n"); return 0; }
 +    vTaskDelay(pdMS_TO_TICKS(60)); /* let the LO/DC settle */
 +
@@ -9074,10 +9118,10 @@ index 0000000..3984f6d
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..6e03d9a
+index 0000000..10915b1
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +#ifndef SDR5_CONTROL_H
 +#define SDR5_CONTROL_H
 +
@@ -9123,6 +9167,7 @@ index 0000000..6e03d9a
 +#define SDR5_CMD_SCAN       0x08
 +#define SDR5_CMD_CELLULAR   0x09 /* start cellular (LTE) scan+decode (Board A) */
 +#define SDR5_CMD_IQDUMP     0x0A /* capture raw IQ and stream to host (dev aid) */
++#define SDR5_CMD_TXCW       0x0B /* CW test carrier: byte0 1=on 0=off, at tuned freq */
 +
 +#define SDR5_ACK_OK         0
 +#define SDR5_ACK_ERR_PARAM  1
@@ -10167,3 +10212,123 @@ index 0000000..c3d9d92
 +/* Write a message straight to the USB console (the native Serial/JTAG port).
 + * Reliable: bypasses the log component entirely. For diagnostics. */
 +void sdr5_dbg(const char *fmt, ...);
+diff --git a/main/sdr5/sdr5_tx.c b/main/sdr5/sdr5_tx.c
+new file mode 100644
+index 0000000..5d7b808
+--- /dev/null
++++ b/main/sdr5/sdr5_tx.c
+@@ -0,0 +1,71 @@
++/* TX CW on the ESP32-C5, found in ESP-IDF's esp_phy blob for esp32c5.
++ *
++ *   esp_phy_wifi_tx_tone(start, chan, backoff)   librftest.a esp_phy_api.o
++ *       tail-calls start_tx_tone(...)            librftest.a phy_test.o
++ *
++ * start_tx_tone reads 0x600a041c and tests bit 31 (shifted left by 2, signed
++ * branch): with that bit set it converts its gain arguments as value*128/5
++ * masked to 12 bits, otherwise as value*32/5 masked to 10 bits, then tail-jumps
++ * into a writer taking six zero-extended byte arguments. So the emitted level is
++ * set by the `backoff` argument, in 0.25 dB attenuation units:
++ *
++ *   backoff  76 -> 19 dB below the chip's ~19 dBm conducted maximum (datasheet
++ *                 typ 19 dBm at 2.4 GHz, 1 Mbps DSSS) -> about 0 dBm conducted.
++ *   That equals the cert-test convention "txpwr level 8" (power ~ (level-8)*3 dB,
++ *   level 8 is around 0 dBm), which is the level this project deliberately uses.
++ *   Do not lower the backoff without re-checking the emitted power.
++ *
++ * The `chan` argument is documented in IDF as a Wi-Fi channel 1..14, but the C5
++ * PHY channel functions work in whole MHz (the RX side of this firmware calls
++ * set_rx_pbus_freq(mhz)), and the tone rides on that same LO/channel path - so we
++ * pass the tuned MHz here and confirm empirically with the second board: the
++ * received carrier must land at the tuned centre. If it lands elsewhere, the
++ * vendor really wants a channel number and this call changes accordingly.
++ *
++ * Turning the tone off leaves the RX DC tables stale (the TX sequence moves the
++ * same gain/DC machinery), so the restore path retunes: sdr_tune() re-runs
++ * prepare_rx() plus the RX calibration, which is what the display needs.
++ */
++#include "esp_phy_cert_test.h"
++
++#include "sdr5_rx.h"
++#include "sdr5_tx.h"
++
++#define SDR5_TX_BACKOFF 76 /* 76 * 0.25 dB = 19 dB down from ~19 dBm -> ~0 dBm (cert level 8) */
++
++/* TX-capable windows. The 5 GHz TX path is documented for 5180..5885 MHz (the
++ * C5 datasheet's 5 GHz Wi-Fi characteristics), and the C5 PLL demonstrably locks
++ * over 2140..2716 MHz (measured on the 2.4 GHz side). Outside these the TX path
++ * is unverified, so we refuse - transmitting into an unlocked LO is wasted power
++ * at best. */
++static const unsigned tx_windows[][2] = { { 2140u, 2716u }, { 5180u, 5885u } };
++
++static bool cw_active;
++static unsigned cw_mhz;
++
++static bool tx_allowed(unsigned mhz) {
++    for (unsigned i = 0; i < sizeof(tx_windows) / sizeof(tx_windows[0]); i++)
++        if (mhz >= tx_windows[i][0] && mhz <= tx_windows[i][1]) return true;
++    return false;
++}
++
++bool sdr5_tx_cw(unsigned mhz, bool on) {
++    if (!on) {
++        esp_phy_wifi_tx_tone(0, cw_mhz, SDR5_TX_BACKOFF);
++        cw_active = false;
++        sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
++        return true;
++    }
++    if (!tx_allowed(mhz)) return false;
++    /* Tune first: that brings the RF power domains, clocks and the LO up, and
++     * puts the carrier at the centre the display is showing. */
++    if (!sdr_tune(mhz)) return false;
++    esp_phy_wifi_tx_tone(1, mhz, SDR5_TX_BACKOFF);
++    cw_active = true;
++    cw_mhz = mhz;
++    return true;
++}
++
++bool sdr5_tx_cw_active(void) { return cw_active; }
++
++unsigned sdr5_tx_cw_mhz(void) { return cw_mhz; }
+diff --git a/main/sdr5/sdr5_tx.h b/main/sdr5/sdr5_tx.h
+new file mode 100644
+index 0000000..3522ea8
+--- /dev/null
++++ b/main/sdr5/sdr5_tx.h
+@@ -0,0 +1,30 @@
++#pragma once
++/* Raw transmit path on the ESP32-C5 (development test signal).
++ *
++ * Step 1 is the vendor tone generator: a CW carrier at the tuned centre, at a
++ * deliberately low level. The following steps will add a tone comb, CPU-paced
++ * IQ bursts and modem-SRAM replay once the CW path has been confirmed on air
++ * with the second board.
++ *
++ * Safety: the carrier runs at roughly 0 dBm conducted, which is about 1/20 of
++ * the 2.4 GHz home-Wi-Fi allowance (ETSI EN 300 328 caps non-adaptive 2.4 GHz
++ * equipment at 20 dBm / 100 mW). Prefer conducted measurements: join the two
++ * boards with coax through a 30-60 dB attenuator. Raw IQ emission is not a
++ * compliant Wi-Fi waveform, so keep bursts short, stay inside the allowed
++ * windows below, and avoid the 5.6-5.72 GHz radar band. A board that has run TX
++ * code should be regarded as tainted for any certified use.
++ *
++ * TX and RX share the modem SRAM bank and the LO chain, so the app freezes the
++ * spectrum capture while transmitting - which is exactly why the test signal is
++ * observed on the *other* board. No PSRAM is involved, so this works on both
++ * boards (the mini has none).
++ */
++#include <stdbool.h>
++#include <stdint.h>
++
++/* CW on/off at a whole-MHz frequency. Turning it off re-runs the RX prepare +
++ * calibration so the display keeps working. False when the frequency is outside
++ * the TX-capable windows. */
++bool sdr5_tx_cw(unsigned mhz, bool on);
++bool sdr5_tx_cw_active(void);
++unsigned sdr5_tx_cw_mhz(void); /* the frequency the tone was started on */
+diff --git a/patched_from.txt b/patched_from.txt
+new file mode 100644
+index 0000000..062fad2
+--- /dev/null
++++ b/patched_from.txt
+@@ -0,0 +1 @@
++cellular

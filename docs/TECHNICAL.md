@@ -186,10 +186,28 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
+  0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
 while idle, so it never has to receive while streaming.
+
+### CW test carrier (TX, step 1)
+
+`TXCW` (0x0B) keys the vendor tone generator at the currently tuned centre at
+about **0 dBm conducted** (vendor `backoff` 76 = 19 dB below the chip's ~19 dBm
+maximum, which is the cert-test convention "level 8"). `byte0`: 1 = on, 0 = off.
+The menu item `TX CW TEST` does the same from the encoder, and
+`tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ]` drives it over USB.
+
+TX owns the modem SRAM bank, so the transmitting board **freezes its own
+capture** — the test signal is meant to be observed on the other board. Stopping
+the carrier re-runs the RX prepare + DC calibration, so the display recovers.
+Only 2140–2716 MHz and 5180–5885 MHz are accepted (the documented C5 TX path and
+the measured PLL lock range). Prefer **conducted** coupling: coax plus a 30–60 dB
+attenuator between the boards. Raw IQ emission is not a compliant Wi-Fi waveform,
+so keep bursts short, stay off the 5.6–5.72 GHz radar band, and treat a board
+that has run TX code as tainted for certified use.
 
 ### Wi-Fi SSID scan (device → host)
 
