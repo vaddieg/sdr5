@@ -186,7 +186,8 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
-  0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre
+  0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre,
+        u8 attenuation in 0.25 dB units (0 = keep the current level)
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
@@ -194,31 +195,72 @@ while idle, so it never has to receive while streaming.
 
 ### CW test carrier (TX, step 1)
 
-`TXCW` (0x0B) keys the vendor tone generator at the currently tuned centre at
-about **0 dBm conducted** (vendor `backoff` 76 = 19 dB below the chip's ~19 dBm
-maximum, which is the cert-test convention "level 8"). `byte0`: 1 = on, 0 = off.
-The menu item `TX CW TEST` does the same from the encoder, and
-`tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ]` drives it over USB.
+`TXCW` (0x0B) keys the vendor tone generator at the currently tuned centre. The
+carrier level is the vendor attenuation in **0.25 dB units**: the default is
+**88 units**, which IDF's convention puts at 22 dB below the chip's ~19 dBm
+conducted maximum (about -3 dBm). `byte0`: 1 = on, 0 = off; optional `byte1` sets
+the attenuation (0 = keep the current level), so the level is settled by
+measurement without reflashing. The menu item `TX CW TEST` does the same from the
+encoder, and `tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ] [BACKOFF]` drives it over USB.
+
+Levels measured (Board B keyed at 2450 MHz, Board A receiving at 2452 MHz, RX gain
+50, frames attributed by arrival time so a frame can never be confused with a
+different TX state): TX off **−70.0 dBFS** with a −71.3 dB floor (nothing emitted),
+76 units **−40.0 dBFS**, 88 units **−44.9 dBFS**. So the higher attenuation reads
+**4.9 dB quieter** - at least half the power, which is why 88 is the default. The
+absolute dBm values remain unverified until a conducted measurement through an
+attenuator anchors them. Re-keying without a full release in between makes the
+level ignore the argument entirely (readings jumped between ~−15 and ~−40 dBFS), so
+a level change is only meaningful after `tone(0)` + `esp_phy_test_start_stop(0)` and
+a fresh key.
 
 Measured with **Board B transmitting and Board A receiving** (Board A is the only
 board that can decode cellular): keying 2450 MHz appeared at **-2.03 MHz** from a
 2452 MHz receiver and keying 2456 MHz at **+3.97 MHz**, so the vendor's `chan`
 argument is a whole **MHz** value on the C5, not a Wi-Fi channel number despite
-the header comment. Keying settles within about **2 s** and stopping within about
-**4 s**. At RX gain 50 the carrier read **-42.8 dBFS** over a **-69.2 dB** floor,
-and the image position (+2 MHz, i.e. 2454 MHz) stayed at the floor - better than
-30 dB image rejection. Turning the carrier off needs both `esp_phy_wifi_tx_tone(0,`
-and `esp_phy_test_start_stop(0)`; the tone stop alone left a ~16 dB residual
-above the floor for a few seconds.
+the header comment. Keying settles within about **1 s**; the carrier bin stands
+**25 dB above the floor** while keyed and returns to the floor after release.
+Turning the carrier off calls both `esp_phy_wifi_tx_tone(0,…)` and
+`esp_phy_test_start_stop(0)`, because IDF documents the latter as the way to "end
+TX/RX state".
+
+Two earlier numbers are **withdrawn**: "the tone stop alone leaves a ~16 dB
+residual" and ">30 dB image rejection". Both came from runs whose frames were
+attributed to phases by request order, and this device answers an `ACQUIRE` several
+seconds later - so a reply can land inside the next phase's window and be counted
+for the wrong TX state. All trustworthy TX numbers here attribute frames by
+**arrival time** during one long capture. Image rejection and the exact release
+profile still need a clean re-measurement.
 
 TX owns the modem SRAM bank, so the transmitting board **freezes its own
 capture** — the test signal is meant to be observed on the other board. Stopping
 the carrier re-runs the RX prepare + DC calibration, so the display recovers.
-Only 2140–2716 MHz and 5180–5885 MHz are accepted (the documented C5 TX path and
-the measured PLL lock range). Prefer **conducted** coupling: coax plus a 30–60 dB
-attenuator between the boards. Raw IQ emission is not a compliant Wi-Fi waveform,
-so keep bursts short, stay off the 5.6–5.72 GHz radar band, and treat a board
-that has run TX code as tainted for certified use.
+
+**The emitted range is not the receiver's range.** The software clamp that used to
+restrict keying to "2140–2716 MHz and 5180–5885 MHz" was removed and the real range
+measured, keyed frequency by frequency (Board B transmitting, Board A receiving at
+keyed + 2 MHz, TX toggled inside one long capture so frames are attributed by
+arrival time):
+
+| keyed MHz | carrier-bin change when keyed | emits? |
+|---|---|---|
+| 1800, 1845 | −2.0 dB, +0.1 dB | **no** |
+| 2100 | −0.2 dB | no |
+| 2140, 2200, 2300 | +18.0, +29.3, +20.1 dB | yes |
+| 2450, 2500, 2600, 2700 | +23.6, +30.9, +31.0, +16.1 dB | yes |
+| 2750, 2900, 3000, 3300 | +7.3, −0.2, +3.1, +2.5 dB | **no** |
+| 4734 | −0.1 dB | no |
+| 5000 | +10.8 dB | yes |
+| 5100–5800 | 0…+5 dB | unresolved (real 5 GHz signals sit exactly at the measurement position, and the returned level is weaker than at 2.4 GHz) |
+
+So the transmitter works roughly over **2140–2716 MHz** and in the 5 GHz region
+(≥5000 MHz proven), while the receiver tunes 400–6000 MHz. **Cellular bands cannot
+be transmitted in** — 1.8 GHz is silent — which is why the LTE-shaped test signal
+lives at 2.4 GHz. Keying itself stays unrestricted in code; this table is what the
+operator needs. Prefer **conducted** coupling: coax plus a 30–60 dB attenuator
+between the boards. Raw IQ emission is not a compliant Wi-Fi waveform, so keep
+keying short, stay off the 5.6–5.72 GHz radar band, and treat a board that has run
+TX code as tainted for certified use.
 
 ### Wi-Fi SSID scan (device → host)
 

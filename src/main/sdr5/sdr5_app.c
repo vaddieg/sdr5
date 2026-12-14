@@ -1695,8 +1695,10 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         return SDR5_ACK_OK;
     }
     case SDR5_CMD_TXCW: {
-        /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off).
+        /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off;
+         * optional byte1: attenuation in 0.25 dB units, 0 = keep current).
          * The capture freezes while it runs - TX owns the modem SRAM bank. */
+        if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
         if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
         app->tx_cw = sdr5_tx_cw_active();
         app->menu_open = false;
@@ -1929,7 +1931,7 @@ static void handle_menu(encoder_t *e) {
                 /* CW carrier at the tuned centre, ~0 dBm conducted. TX owns the
                  * modem SRAM bank, so the spectrum capture stops while it runs. */
                 if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
-                    show_message("TX WIN 2.1-2.7G");
+                    show_message("TX TUNE FAILED");
                     break;
                 }
                 app->tx_cw = sdr5_tx_cw_active();
