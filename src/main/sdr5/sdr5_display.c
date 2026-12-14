@@ -48,6 +48,12 @@ static bool hw_ready;
 /* One-time SPI/GPIO bring-up. Must not be repeated per reconfiguration. */
 static void lcd_hardware_init(void) {
     if (hw_ready) return;
+    /* Release any deep-sleep pad holds left from the last POWER OFF: config
+     * writes to a held pad are ignored, so re-init would silently fail. */
+    const int hold_pins[] = { SDR5_DISPLAY_DC, SDR5_DISPLAY_CS, SDR5_DISPLAY_RST,
+                              SDR5_SPI_SCK, SDR5_SPI_MOSI };
+    for (size_t i = 0; i < sizeof hold_pins / sizeof hold_pins[0]; i++)
+        gpio_hold_dis(hold_pins[i]);
     gpio_config_t out = {
         .pin_bit_mask = (1ull << SDR5_DISPLAY_DC) | (1ull << SDR5_DISPLAY_CS) |
                         (1ull << SDR5_DISPLAY_RST),
@@ -153,6 +159,9 @@ void lcd_fill(uint16_t color) {
 }
 
 void lcd_backlight_init(void) {
+    /* A pad hold from the last POWER OFF survives wake; release before the
+     * PWM binding, otherwise the pad keeps the old (latched) state. */
+    gpio_hold_dis(SDR5_BL);
     ledc_timer_config_t t = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_8_BIT,
@@ -176,11 +185,46 @@ void lcd_backlight_set(uint8_t duty) {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
+/* Latch one pad in a defined state across deep sleep. On the C5 a GPIO hold
+ * survives deep sleep automatically (SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
+ * is 1, so no global gpio_deep_sleep_hold_en exists), keeping the pad level
+ * while the digital GPIO domain is unpowered instead of floating. */
+static void sleep_hold_pin(int pin, int level) {
+    ESP_ERROR_CHECK(gpio_reset_pin(pin));
+    gpio_config_t c = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = level ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = level ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&c));
+    gpio_set_level(pin, level);
+    ESP_ERROR_CHECK(gpio_hold_en(pin));
+}
+
 /* Power the display down for deep sleep: backlight off, then put the ST7789
  * into Sleep-In so its standby current drops to microamps (GRAM is retained,
- * but we re-init on the next boot anyway). */
+ * but we re-init on the next boot anyway).
+ *
+ * Deep sleep unpowers the digital GPIO domain, so the LEDC routing and every
+ * pad config vanish and all pins float. The panel keeps its LDO supply (the
+ * board does not switch VCC), so a floating BLK lets the backlight circuit
+ * leak - measured 0.7 V on Board B's IO15 with the panel not truly dark.
+ * Hence every panel pad is latched before esp_deep_sleep_start(): BL low with
+ * a pull-down (as a plain GPIO output - only that can survive sleep), CS
+ * inactive high, DC/SCK/MOSI low, RST high (a low RST would reset the
+ * controller back out of Sleep-In). */
 void lcd_sleep(void) {
     lcd_backlight_set(0);
     lcd_cmd(0x28, NULL, 0); /* DISPOFF */
+    vTaskDelay(pdMS_TO_TICKS(10));
     lcd_cmd(0x10, NULL, 0); /* SLEEPIN */
+    vTaskDelay(pdMS_TO_TICKS(10));
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    sleep_hold_pin(SDR5_BL, 0);
+    sleep_hold_pin(SDR5_DISPLAY_CS, 1);
+    sleep_hold_pin(SDR5_DISPLAY_DC, 0);
+    sleep_hold_pin(SDR5_DISPLAY_RST, 1);
+    sleep_hold_pin(SDR5_SPI_SCK, 0);
+    sleep_hold_pin(SDR5_SPI_MOSI, 0);
 }

@@ -13,6 +13,10 @@ bool sdr5_battery_init(void);
  * Returns 0 if the read failed / not initialised. */
 int sdr5_battery_mv(void);
 
+/* Before deep sleep: latch the sense load switch OFF so a floating EN pad
+ * does not keep the divider leaky through the sleep (no-op on Board B). */
+void sdr5_battery_off(void);
+
 /* Approximate state of charge, 0-100, from the LiPo voltage (in mV). Returns
  * -1 if mv is non-positive. */
 int sdr5_battery_percent_from_mv(int mv);

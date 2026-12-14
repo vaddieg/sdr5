@@ -1617,7 +1617,8 @@ static void sdr5_power_off(void) {
     /* Brief window to show the message + let the button bounce settle (so we
      * never sleep with the pin still low and immediately re-trigger the wake). */
     vTaskDelay(pdMS_TO_TICKS(300));
-    lcd_sleep(); /* backlight off + ST7789 sleep-in */
+    lcd_sleep(); /* backlight off + ST7789 sleep-in + pad latches for the sleep */
+    sdr5_battery_off(); /* keep the sense load switch off across the sleep */
     rtc_gpio_pullup_en((gpio_num_t)SDR5_ENC_SW);
     /* io_mask is a *bitmask of GPIO numbers* (bit N = pin N), so a pin must be
      * shifted. For GPIO0 the bare pin number (0) would select no pins. */

@@ -40,6 +40,7 @@ bool sdr5_battery_init(void) {
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type = GPIO_INTR_DISABLE,
         };
+        gpio_hold_dis(SDR5_BATT_SENSE_EN); /* released from a POWER OFF latch */
         if (gpio_config(&gc) != ESP_OK) return false;
         gpio_set_level(SDR5_BATT_SENSE_EN, 1);
     }
@@ -75,6 +76,16 @@ bool sdr5_battery_init(void) {
     gpio_set_level(SDR5_BATT_SENSE_EN, 0);
     ESP_LOGI(TAG, "init ok; sense raw=%d sense=%dmV batt=%dmV", raw, mv, mv * BAT_DIVIDER);
     return true;
+}
+
+/* Power-off path: latch the sense switch OFF across deep sleep. A floating
+ * EN pad keeps the TPS22916 half-on and the 2x100k divider leaky; on the C5
+ * a pad hold survives deep sleep by itself, so this costs microamps. */
+void sdr5_battery_off(void) {
+    if (SDR5_BATT_SENSE_EN < 0) return; /* Board B: divider is hardwired */
+    gpio_set_level(SDR5_BATT_SENSE_EN, 0);
+    gpio_pulldown_en(SDR5_BATT_SENSE_EN);
+    gpio_hold_en(SDR5_BATT_SENSE_EN);
 }
 
 int sdr5_battery_mv(void) {

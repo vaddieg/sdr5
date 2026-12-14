@@ -36,7 +36,7 @@ idf.py -B build-mini -p <portB> flash
 * **After every code change**: `cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch`
   and verify it applies on a fresh no-checkout clone of `3ab3b65b…`:
   `git clone --no-checkout … && git checkout 3ab3b65b… && git apply --check ../patches/sdr5-c5.patch`.
-  Current patch: **13 705 lines**, verified clean.
+  Current patch: **13 765 lines**, verified clean.
 * Board B: delete `esp-sdr/build-mini/sdkconfig` whenever `sdkconfig.defaults.sdr5mini` changes.
 * Board sizes now: A `1 136 848` B, B `945 776` B. Board A's app partition is 4 MB
   (cellular flash tables live in rodata — the C5 BSS guard
@@ -172,7 +172,25 @@ same port — console logs are readable there, useful for `pss peak=… periodic
   it or the list finishes).
 * USB ports vanish intermittently ⇒ any long test needs reconnect logic (`tools/lte_hw_test.py`
   has it, including re-keying the TX board after its reboot).
+* **Deep sleep unpowers the C5's digital GPIO domain**: every pad config (LEDC
+  routing, level, pulls) vanishes and the pins float while the panel keeps its
+  LDO supply — that was the power-off backlight bug (0.7 V leaked onto Board B's
+  BLK/IO15). Fix: latch pads with `gpio_hold_en()` before `esp_deep_sleep_start()`
+  (the C5 keeps holds through deep sleep per pin — `SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP`,
+  there is no global `gpio_deep_sleep_hold_en()`), and `gpio_hold_dis()` them at
+  init because config writes to a held pad are silently ignored.
 * Single captures are not evidence; instrumentation via `--wrap`, never edit the PHY blob.
+
+## Linux host state (recreated here)
+
+* `.venv` recreated (pyserial 3.5 + numpy + pillow); apt deps + ESP-IDF installed:
+  `~/esp/esp-idf` @ `25fe69f9` (submodules complete), toolchain via `install.sh esp32c5`
+  (aarch64 works). `esp-sdr/` cloned @ `3ab3b65b` + esp-dsp submodule, patch applied,
+  `patched_from.txt = cellular`.
+* Board B flashed from this host and verified (boot log + confirmed power-off fix).
+  Only one board attached at handoff time (`/dev/ttyACM0` = Board B).
+* On Linux a plain port open does **not** always reset the USB-JTAG board — pulse
+  DTR+RTS high then low (like esptool `--after hard-reset`) to get the boot log.
 
 ## Next steps (in order)
 
