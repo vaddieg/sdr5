@@ -256,8 +256,12 @@ arrival time):
 So the transmitter works roughly over **2140–2716 MHz** and in the 5 GHz region
 (≥5000 MHz proven), while the receiver tunes 400–6000 MHz. **Cellular bands cannot
 be transmitted in** — 1.8 GHz is silent — which is why the LTE-shaped test signal
-lives at 2.4 GHz. Keying itself stays unrestricted in code; this table is what the
-operator needs. Prefer **conducted** coupling: coax plus a 30–60 dB attenuator
+lives at 2.4 GHz. Those two windows (**2140–2716** and **4734–5900 MHz**) are the
+characterised ranges for *both* directions and are declared once in
+`sdr5_bands.h`; nothing is blocked outside them — instead the **frequency counter
+turns grey** while tuned outside, which marks the reading as experimental (the
+receiver's reach down to 400 MHz was always experimental) while keying outside them
+simply emits nothing. Prefer **conducted** coupling: coax plus a 30–60 dB attenuator
 between the boards. Raw IQ emission is not a compliant Wi-Fi waveform, so keep
 keying short, stay off the 5.6–5.72 GHz radar band, and treat a board that has run
 TX code as tainted for certified use.

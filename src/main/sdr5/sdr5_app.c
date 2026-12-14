@@ -43,6 +43,7 @@
 #include "sdr5_cell.h"
 #include "sdr5_stream.h"
 #include "sdr5_tx.h"
+#include "sdr5_bands.h"
 
 static const char *TAG = "sdr5";
 
@@ -1080,8 +1081,13 @@ static void build_text(void) {
 #endif
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
+    /* Grey while outside the characterised windows. The device does tune and
+     * measure there (the receiver reaches 400..6000 MHz), but the front-end
+     * response outside 2140..2716 / 4734..5900 MHz is undocumented, so the reading
+     * is marked as experimental instead of being refused. */
+    uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
     snprintf(b, sizeof(b), "%u", app->target_mhz);
-    text_add(fx, 3, 2, tuning ? c_peak : c_text, b);
+    text_add(fx, 3, 2, fcol, b);
     text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
     if (app->tune_speed >= 10)
         text_add(fx + text_width(b, 2) + 4, 3, 1, c_warn, "x10");

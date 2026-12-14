@@ -122,7 +122,9 @@
  * (matching the RX PLL lock we had measured there) and somewhere in the 5 GHz region.
  * Cellular bands (1.8 GHz especially) cannot be transmitted in, which is why the LTE
  * test signal lives at 2.4 GHz. Nothing is clamped in code - the caller decides, and
- * this table is what the caller should know.
+ * this table is what the caller should know. The shared windows are declared once in
+ * sdr5_bands.h and surfaced by the UI: the frequency counter turns grey while tuned
+ * outside them (that marks the reading as experimental instead of refusing the tune).
  */
 static bool cw_active;
 static unsigned cw_mhz;

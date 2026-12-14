@@ -527,10 +527,10 @@ index e083dfa..c4df6c6 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..5bb442c
+index 0000000..0e3c696
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2327 @@
+@@ -0,0 +1,2333 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -576,6 +576,7 @@ index 0000000..5bb442c
 +#include "sdr5_cell.h"
 +#include "sdr5_stream.h"
 +#include "sdr5_tx.h"
++#include "sdr5_bands.h"
 +
 +static const char *TAG = "sdr5";
 +
@@ -1613,8 +1614,13 @@ index 0000000..5bb442c
 +#endif
 +    app->ntext = 0;
 +    bool tuning = app->target_mhz != app->tuned_mhz;
++    /* Grey while outside the characterised windows. The device does tune and
++     * measure there (the receiver reaches 400..6000 MHz), but the front-end
++     * response outside 2140..2716 / 4734..5900 MHz is undocumented, so the reading
++     * is marked as experimental instead of being refused. */
++    uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
 +    snprintf(b, sizeof(b), "%u", app->target_mhz);
-+    text_add(fx, 3, 2, tuning ? c_peak : c_text, b);
++    text_add(fx, 3, 2, fcol, b);
 +    text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
 +    if (app->tune_speed >= 10)
 +        text_add(fx + text_width(b, 2) + 4, 3, 1, c_warn, "x10");
@@ -2857,6 +2863,32 @@ index 0000000..5bb442c
 +        }
 +        vTaskDelay(1);
 +    }
++}
+diff --git a/main/sdr5/sdr5_bands.h b/main/sdr5/sdr5_bands.h
+new file mode 100644
+index 0000000..887fddd
+--- /dev/null
++++ b/main/sdr5/sdr5_bands.h
+@@ -0,0 +1,20 @@
++#pragma once
++/* Officially supported RF ranges of the ESP32-C5 front end - the same two windows
++ * for receive and transmit: 2140..2716 MHz and 4734..5900 MHz.
++ *
++ * Our own measurements agree with them for transmit: keying a carrier produced a
++ * clear tone at 2140, 2200, 2300, 2450, 2500, 2600, 2700 and 5000 MHz, and nothing
++ * at 1800, 1845, 2100, 2750, 2900, 3000, 3300 or 4734 MHz.
++ *
++ * Nothing is refused outside these windows. The receiver demonstrably tunes and
++ * reports a spectrum across 400..6000 MHz (that reach is experimental: gain ladder,
++ * image rejection, DC tables and calibration behaviour outside the supported windows
++ * are undocumented), and keying outside them simply emits nothing. Rather than
++ * blocking the tune, the UI draws the frequency counter in grey so the operator can
++ * see that the current reading is outside the characterised range.
++ */
++#include <stdbool.h>
++
++static inline bool sdr5_band_supported(unsigned mhz) {
++    return (mhz >= 2140u && mhz <= 2716u) || (mhz >= 4734u && mhz <= 5900u);
 +}
 diff --git a/main/sdr5/sdr5_battery.c b/main/sdr5/sdr5_battery.c
 new file mode 100644
@@ -10223,10 +10255,10 @@ index 0000000..c3d9d92
 +void sdr5_dbg(const char *fmt, ...);
 diff --git a/main/sdr5/sdr5_tx.c b/main/sdr5/sdr5_tx.c
 new file mode 100644
-index 0000000..45e805c
+index 0000000..f3c9f2c
 --- /dev/null
 +++ b/main/sdr5/sdr5_tx.c
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,165 @@
 +/* TX CW on the ESP32-C5, found in ESP-IDF's esp_phy blob for esp32c5.
 + *
 + *   esp_phy_wifi_tx_tone(start, chan, backoff)   librftest.a esp_phy_api.o
@@ -10351,7 +10383,9 @@ index 0000000..45e805c
 + * (matching the RX PLL lock we had measured there) and somewhere in the 5 GHz region.
 + * Cellular bands (1.8 GHz especially) cannot be transmitted in, which is why the LTE
 + * test signal lives at 2.4 GHz. Nothing is clamped in code - the caller decides, and
-+ * this table is what the caller should know.
++ * this table is what the caller should know. The shared windows are declared once in
++ * sdr5_bands.h and surfaced by the UI: the frequency counter turns grey while tuned
++ * outside them (that marks the reading as experimental instead of refusing the tune).
 + */
 +static bool cw_active;
 +static unsigned cw_mhz;
