@@ -15,15 +15,28 @@
  *   level 8 is around 0 dBm), which is the level this project deliberately uses.
  *   Do not lower the backoff without re-checking the emitted power.
  *
- * The `chan` argument is documented in IDF as a Wi-Fi channel 1..14, but the C5
- * PHY channel functions work in whole MHz (the RX side of this firmware calls
- * set_rx_pbus_freq(mhz)), and the tone rides on that same LO/channel path - so we
- * pass the tuned MHz here and confirm empirically with the second board: the
- * received carrier must land at the tuned centre. If it lands elsewhere, the
- * vendor really wants a channel number and this call changes accordingly.
+ * The `chan` argument is documented in IDF as a Wi-Fi channel 1..14, but on the
+ * C5 it is the frequency in whole MHz - measured, not assumed: keying Board A at
+ * 2450 MHz while Board B was tuned to 2452 MHz put the received carrier at
+ * -1.96 MHz from Board B's centre (i.e. at 2450 MHz, within its 18 kHz bin grid),
+ * and retuning Board A to 2456 MHz moved it to +4.04 MHz. Whole MHz it is, same
+ * convention as the RX side's set_rx_pbus_freq(mhz).
  *
- * Turning the tone off leaves the RX DC tables stale (the TX sequence moves the
- * same gain/DC machinery), so the restore path retunes: sdr_tune() re-runs
+ * Keying is asynchronous inside the blob: the carrier is NOT present immediately
+ * after esp_phy_wifi_tx_tone(1,...) returns (measured ~1.5 dBFS below the settled
+ * value at 0.3 s, nothing at all in one run). Give it about 2 s before measuring
+ * or relying on the emission.
+ *
+ * Turning the tone off is not enough by itself. Measured with the second board:
+ * after esp_phy_wifi_tx_tone(0,...) the carrier bin stayed 13 dB above the floor
+ * for seconds (weaker emission, not noise), and cleared only after a while. IDF
+ * documents the reason: esp_phy_test_start_stop() is "used to stop transmitting
+ * or receiving state" - value 3 before TX/RX, value 0 "to end TX/RX state". So
+ * the off path must call esp_phy_test_start_stop(0); the on path calls it with 3
+ * first, as documented.
+ *
+ * Turning the tone off also leaves the RX DC tables stale (the TX sequence moves
+ * the same gain/DC machinery), so the restore path retunes: sdr_tune() re-runs
  * prepare_rx() plus the RX calibration, which is what the display needs.
  */
 #include "esp_phy_cert_test.h"
@@ -52,7 +65,9 @@ static bool tx_allowed(unsigned mhz) {
 bool sdr5_tx_cw(unsigned mhz, bool on) {
     if (!on) {
         esp_phy_wifi_tx_tone(0, cw_mhz, SDR5_TX_BACKOFF);
+        esp_phy_test_start_stop(0); /* ends the TX/RX state - tone(0) alone leaks */
         cw_active = false;
+        cw_mhz = 0;
         sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
         return true;
     }
@@ -60,6 +75,7 @@ bool sdr5_tx_cw(unsigned mhz, bool on) {
     /* Tune first: that brings the RF power domains, clocks and the LO up, and
      * puts the carrier at the centre the display is showing. */
     if (!sdr_tune(mhz)) return false;
+    esp_phy_test_start_stop(3); /* IDF: "set to 3 before TX/RX" */
     esp_phy_wifi_tx_tone(1, mhz, SDR5_TX_BACKOFF);
     cw_active = true;
     cw_mhz = mhz;

@@ -200,6 +200,17 @@ maximum, which is the cert-test convention "level 8"). `byte0`: 1 = on, 0 = off.
 The menu item `TX CW TEST` does the same from the encoder, and
 `tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ]` drives it over USB.
 
+Measured with **Board B transmitting and Board A receiving** (Board A is the only
+board that can decode cellular): keying 2450 MHz appeared at **-2.03 MHz** from a
+2452 MHz receiver and keying 2456 MHz at **+3.97 MHz**, so the vendor's `chan`
+argument is a whole **MHz** value on the C5, not a Wi-Fi channel number despite
+the header comment. Keying settles within about **2 s** and stopping within about
+**4 s**. At RX gain 50 the carrier read **-42.8 dBFS** over a **-69.2 dB** floor,
+and the image position (+2 MHz, i.e. 2454 MHz) stayed at the floor - better than
+30 dB image rejection. Turning the carrier off needs both `esp_phy_wifi_tx_tone(0,`
+and `esp_phy_test_start_stop(0)`; the tone stop alone left a ~16 dB residual
+above the floor for a few seconds.
+
 TX owns the modem SRAM bank, so the transmitting board **freezes its own
 capture** — the test signal is meant to be observed on the other board. Stopping
 the carrier re-runs the RX prepare + DC calibration, so the display recovers.
