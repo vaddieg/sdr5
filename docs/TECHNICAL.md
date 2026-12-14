@@ -188,6 +188,9 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
   0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre,
         u8 attenuation in 0.25 dB units (0 = keep the current level)
+  0x0C  u8 txiq (1 = start the paced I/Q signal, 0 = stop), u8 waveform
+        (0 = two-tone comb, 1 = single tone, 2 = constant word), u16 LE tone kHz,
+        u8 amplitude (or I for a constant word), i8 Q (constant word only)
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
@@ -265,6 +268,69 @@ simply emits nothing. Prefer **conducted** coupling: coax plus a 30–60 dB atte
 between the boards. Raw IQ emission is not a compliant Wi-Fi waveform, so keep
 keying short, stay off the 5.6–5.72 GHz radar band, and treat a board that has run
 TX code as tainted for certified use.
+
+### Paced I/Q test signal (TX, step 2)
+
+A single CW line cannot exercise the receiver's passband, image response or any
+decoder, so `TXIQ` (0x0C, menu item `TX IQ COMB`) keys the TX chain and then feeds
+baseband samples **by hand** at a CPU-paced rate. `sdr5_tx_iq.c` does this:
+
+* `esp_phy_wifi_tx_tone(1,…)` powers the TX chain and sets the LO, then the vendor
+  `phy_stop_tx_tone(1)` switches the tone generator off while leaving the chain
+  powered — it clears bit 18 of `0x600a041c`/`0x600a0420`, sets bits 1..0 of
+  `0x600a040c` and tail-calls `phy_dac_scale_set(1)`, which writes `0xFF` into the
+  I (bits 23..16) and Q (bits 15..8) scale fields of `0x600a0c04`. So the DAC runs at
+  **full scale** and the word value alone sets the emitted amplitude.
+* Samples go to `0x600a0c08` (TXDC): one packed word per write, I in bits 9..0 and
+  Q in bits 19..10, two's-complement 10-bit — the same layout the RX dump produces.
+  Bit 26 of that register selects manual injection instead of the Wi-Fi TX FSM; bit
+  25 is the band/IQ swap the PHY picked for the tuned band, so a burst preserves the
+  upper bits, sets bit 26, and restores the register exactly when it ends.
+* Timing comes from the CPU cycle counter: 240 MHz / 3 MS/s = exactly **80 cycles
+  per sample**, and the loop waits for the deadline instead of delaying. Emitting
+  runs in chunks of ~4 ms with interrupts off, then the task yields so the tick,
+  flash and USB drivers keep running.
+* The word table is one millisecond long (3000 samples) and its tones are whole
+  multiples of 1 kHz, so chunk boundaries are seamless.
+
+Measured with **Board B emitting at 2500 MHz, Board A receiving at 2502 MHz**, gain
+50, on/off switched inside one long capture (arrival-time attribution):
+
+| waveform | received position | level over floor |
+|---|---|---|
+| constant word I=250 | exactly the carrier (−2.0 MHz) | **−4.3 dBFS — at the top of the receiver's scale, never use amplitudes near full scale** |
+| tone +500 kHz, 60 LSB | −1.531 MHz (i.e. 2500.5 MHz) | +36.5 dB |
+| tone +500 kHz, 15 LSB | −1.531 MHz | +14.8 dB |
+| tone +500 kHz, 4 LSB / 1 LSB | not distinguishable from the floor | ~0 dB |
+| comb +500 kHz 12 LSB + +1200 kHz 8 LSB | −1.531 MHz and −3.250→−0.844 MHz | +13.7 dB and ~10 dB |
+
+Two conclusions: the pacing holds (tones land on their exact offsets, not smeared),
+and amplitude behaves as a linear power control — 4× amplitude measured 13 dB, as
+the expected 12 dB. 60 LSB matches the CW tone at attenuation 88 (−45.4 vs −44.9
+dBFS), so the default comb amplitudes (12/8 LSB) sit roughly 14 dB below that.
+
+**The TX path inverts Q.** A tone built as an analytic signal (I = sin, Q = cos, so
+it sits above the carrier) arrived *below* the carrier — at 2499.47 MHz for a
++500 kHz tone — and the +1.2 MHz tone arrived at 2498.75 MHz. That is the same
+convention as the RX dump, which stores Q negated. `pack10()` therefore negates Q so
+the callers can describe spectra in the usual "positive frequency = above carrier"
+sense; after that fix the tones measured at 2500.5 MHz and 2501.2 MHz.
+
+Retuning is held while an emitter runs (moving the LO mid-burst would drag the
+emission away from the frequency the other board is watching), and CW and I/Q keying
+are mutually exclusive — TX owns one modem SRAM bank and one LO.
+
+#### Cellular scan band list
+
+`cell_bands[]` in `sdr5_app.c` is the list the `CELLULAR` scan walks, one centre per
+LTE band. It now holds only the bands at or above 2 GHz (**B1 2100 DL 2140 MHz, B7
+2600 DL 2655 MHz**): every sub-2 GHz candidate was measured and is dead here — the
+terminated-antenna sweep shows a clean RX front end, the sub-2 GHz energy is one
+broadband external emitter (1.45–2.18 GHz) with no PSS anywhere, and the one band
+checkable against a phone (B3, EARFCN 1600 → 1845 MHz, PCI 210) showed no downlink
+reaching the antenna. Since each candidate costs minutes of on-device correlation,
+dropping B2/B3/B8/B20/B28 makes the whole scan several times faster. Tuning presets
+are untouched — this list only drives the cellular scan.
 
 ### Wi-Fi SSID scan (device → host)
 

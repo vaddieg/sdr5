@@ -142,21 +142,31 @@ void sdr5_tx_set_backoff(unsigned units) {
     if (cw_active) esp_phy_wifi_tx_tone(1, cw_mhz, tx_backoff);
 }
 
-bool sdr5_tx_cw(unsigned mhz, bool on) {
-    if (!on) {
-        esp_phy_wifi_tx_tone(0, cw_mhz, tx_backoff);
-        esp_phy_test_start_stop(0); /* ends the TX/RX state - tone(0) alone leaks */
-        cw_active = false;
-        sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
-        return true;
-    }
+bool sdr5_tx_chain_on(unsigned mhz) {
     /* Tune first: that brings the RF power domains, clocks and the LO up, and
-     * puts the carrier at the centre the display is showing. */
+     * puts the emission at the centre the display is showing. */
     if (!sdr_tune(mhz)) return false;
     esp_phy_test_start_stop(3); /* IDF: "set to 3 before TX/RX" */
     esp_phy_wifi_tx_tone(1, mhz, tx_backoff);
-    cw_active = true;
     cw_mhz = mhz;
+    return true;
+}
+
+void sdr5_tx_chain_off(unsigned mhz) {
+    unsigned f = mhz ? mhz : cw_mhz;
+    esp_phy_wifi_tx_tone(0, f, tx_backoff);
+    esp_phy_test_start_stop(0); /* ends the TX/RX state, per IDF */
+    sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
+}
+
+bool sdr5_tx_cw(unsigned mhz, bool on) {
+    if (!on) {
+        sdr5_tx_chain_off(cw_mhz);
+        cw_active = false;
+        return true;
+    }
+    if (!sdr5_tx_chain_on(mhz)) return false;
+    cw_active = true;
     return true;
 }
 

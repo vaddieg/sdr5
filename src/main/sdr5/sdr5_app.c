@@ -30,6 +30,7 @@
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 
 #include "sdr5_battery.h"
 #include "sdr5_board.h"
@@ -43,6 +44,7 @@
 #include "sdr5_cell.h"
 #include "sdr5_stream.h"
 #include "sdr5_tx.h"
+#include "sdr5_tx_iq.h"
 #include "sdr5_bands.h"
 
 static const char *TAG = "sdr5";
@@ -119,15 +121,21 @@ static const unsigned gain_steps[] = {10, 20, 30, 40, 50, 60, 70, 80};
  * representative centre per common band; the sync search finds the cell if the
  * broadcast falls within the captured window. MHz + short label. */
 #ifndef CONFIG_SDR5_BOARD_MINI
-/* Downlink centre frequencies (base-station transmit) per LTE band. */
+/* Downlink centre frequencies (base-station transmit) per LTE band.
+ * Only the windows at or above 2 GHz are probed. Everything below 2 GHz was
+ * measured and is dead for us: with the antenna terminated the RX front end is
+ * clean, and in the live sweeps the sub-2 GHz energy is one broadband external
+ * emitter (1.45-2.18 GHz), not a cell - no PSS anywhere, and the one band we
+ * could cross-check with a phone (B3, EARFCN 1600 -> 1845 MHz, PCI 210) showed
+ * no downlink reaching the antenna either. Each candidate costs minutes of
+ * on-device correlation, so dropping them makes the whole scan much faster. */
 static const struct { unsigned mhz; const char *band; } cell_bands[] = {
     {2140, "B1 2100 DL"},
-    {1960, "B2 1900 DL"},
-    {1842, "B3 1800 DL"},
     {2655, "B7 2600 DL"},
-    {942,  "B8 900 DL"},
-    {847,  "B20 800 DL"},
-    {718,  "B28 700 DL"},
+    /* Removed after measurement (no downlink observed, and the TX test path
+     * cannot key these bands either): {1960, "B2 1900 DL"},
+     * {1842, "B3 1800 DL"}, {942, "B8 900 DL"}, {847, "B20 800 DL"},
+     * {718, "B28 700 DL"}. */
 };
 #define CELL_BAND_COUNT (int)(sizeof(cell_bands) / sizeof(cell_bands[0]))
 #endif
@@ -250,6 +258,7 @@ typedef enum {
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
     ITEM_TX, /* CW test carrier (TX path, both boards, ~0 dBm conducted) */
+    ITEM_TXIQ, /* paced I/Q two-tone comb (step 2: a modulated test signal) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -294,6 +303,9 @@ typedef struct {
     /* CW test carrier: TX owns the modem SRAM bank, so the capture stays frozen
      * while it runs (the signal is meant to be seen on the other board). */
     bool tx_cw;
+    bool tx_iq;                  /* paced I/Q comb running */
+    uint32_t *iq_tab;            /* packed IQ10 words, allocated while TX IQ runs */
+    unsigned iq_n;
     /* view */
     int ref_idx;
     int bright_idx;
@@ -1051,6 +1063,9 @@ static void menu_text(void) {
             case ITEM_TX:
                 snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
                 break;
+            case ITEM_TXIQ:
+                snprintf(item, sizeof(item), "TX IQ COMB: %s", app->tx_iq ? "ON" : "OFF");
+                break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1122,8 +1137,10 @@ static void build_text(void) {
     else snprintf(b, sizeof(b), "LPF %d", lpf);
     text_add(156, 11, 1, c_text, b);
 
-    if (sdr_stream_enabled() && !app->tx_cw)
+    if (sdr_stream_enabled() && !app->tx_cw && !app->tx_iq)
         text_add(208, 11, 1, c_chan, "STREAM");
+    else if (app->tx_iq)
+        text_add(208, 11, 1, c_warn, "TXIQ"); /* transmitting I/Q: capture frozen */
     else if (app->tx_cw)
         text_add(208, 11, 1, c_warn, "TXCW"); /* transmitting: capture is frozen */
     else if (app->paused)
@@ -1644,6 +1661,63 @@ static void do_capture(void) {
     app->redraw_full = true; /* back to live display */
 }
 
+/* Step-2 test signal: a CPU-paced two-tone comb. Both tones are at positive
+ * frequencies relative to the carrier with different amplitudes, so the receiving
+ * board tells us two things at once: whether the TX Q path mirrors the spectrum
+ * (a negated Q would put them below centre) and whether the word amplitudes reach
+ * the DAC in the ratio we wrote. Rate 3 MS/s is the rate the LTE waveform will use
+ * (an exact 15 kHz subcarrier spacing and 80 CPU cycles per sample at 240 MHz). */
+#define TXIQ_RATE      3000000u
+#define TXIQ_TONE1_KHZ 500  /* +0.5 MHz, the louder tone */
+#define TXIQ_TONE2_KHZ 1200 /* +1.2 MHz, the quieter tone */
+/* Amplitude in 10-bit LSB. The DAC runs at full scale on this path, so the word
+ * value is the power control (measured at 500 kHz, gain 50, on the receiving board):
+ * 250 LSB read -4.3 dBFS - essentially the top of the receiver's scale, so never
+ * use anything near full scale; 60 LSB read -45.4 dBFS, about the same level as the
+ * CW tone at attenuation 88 (-44.9 dBFS); 15 LSB read -58.5 dBFS; below ~4 LSB the
+ * tone vanishes into the floor. 12/8 LSB therefore sits roughly 14 dB under the
+ * already-low CW tone while staying comfortably measurable. */
+#define TXIQ_AMP1      12
+#define TXIQ_AMP2      8
+#define TXIQ_CAP       3000 /* one millisecond at 3 MS/s, seamless when repeated */
+
+static void txiq_off(void) {
+    sdr5_tx_iq_stop();
+    app->tx_iq = false;
+    if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
+}
+
+/* kind: 0 comb, 1 single analytic tone at khz/amp, 2 constant word (I=amp, Q=q). */
+static bool txiq_on(unsigned kind, unsigned khz, unsigned amp, int qval) {
+    /* TX owns the modem SRAM bank and the LO: only one emitter runs at a time. */
+    if (app->tx_iq) txiq_off();
+    if (app->tx_cw) { sdr5_tx_cw(app->tuned_mhz, false); app->tx_cw = false; }
+    if (!app->iq_tab)
+        app->iq_tab = heap_caps_malloc(TXIQ_CAP * sizeof(uint32_t),
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!app->iq_tab) return false;
+    switch (kind) {
+    case 1:
+        app->iq_n = sdr5_tx_iq_build_tone(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
+                                          khz ? khz : TXIQ_TONE1_KHZ,
+                                          amp ? amp : TXIQ_AMP1);
+        break;
+    case 2:
+        app->iq_n = sdr5_tx_iq_build_dc(app->iq_tab, TXIQ_CAP, (int)(amp ? amp : TXIQ_AMP1), qval);
+        break;
+    default:
+        app->iq_n = sdr5_tx_iq_build_comb(app->iq_tab, TXIQ_CAP, TXIQ_RATE,
+                                          TXIQ_TONE1_KHZ, TXIQ_TONE2_KHZ, TXIQ_AMP1, TXIQ_AMP2);
+        break;
+    }
+    if (app->iq_n == 0 || !sdr5_tx_iq_start(app->tuned_mhz, app->iq_tab, app->iq_n, TXIQ_RATE)) {
+        free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0;
+        return false;
+    }
+    app->tx_iq = true;
+    return true;
+}
+
 static int apply_host_cmd(const sdr5_cmd_t *c) {
     ESP_LOGI(TAG, "D: host cmd id=0x%02x len=%u", c->id, c->len);
     switch (c->id) {
@@ -1700,11 +1774,25 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+    case SDR5_CMD_TXIQ:
+        /* Paced I/Q emission at the tuned centre. byte0 1=start 0=stop;
+         * byte1 waveform kind (0 comb, 1 analytic tone, 2 constant word);
+         * byte2..3 tone offset in kHz (u16 LE, kind 1); byte4 amplitude (kind 1)
+         * or I value (kind 2); byte5 Q value (kind 2, signed). Omitted bytes keep
+         * the defaults, which give the comb. */
+        if (hcmd_u8(c, 0) == 0) { if (app->tx_iq) txiq_off(); app->redraw_full = true; return SDR5_ACK_OK; }
+        if (!txiq_on(hcmd_u8(c, 1), hcmd_u16(c, 2), hcmd_u8(c, 4), (int)(int8_t)hcmd_u8(c, 5)))
+            return SDR5_ACK_ERR_RANGE;
+        app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
     case SDR5_CMD_TXCW: {
         /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off;
          * optional byte1: attenuation in 0.25 dB units, 0 = keep current).
          * The capture freezes while it runs - TX owns the modem SRAM bank. */
         if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
+        if (hcmd_u8(c, 0) != 0 && app->tx_iq) { sdr5_tx_iq_stop(); app->tx_iq = false;
+            if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; } }
         if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
         app->tx_cw = sdr5_tx_cw_active();
         app->menu_open = false;
@@ -1934,8 +2022,13 @@ static void handle_menu(encoder_t *e) {
 #endif
                 break;
             case ITEM_TX:
-                /* CW carrier at the tuned centre, ~0 dBm conducted. TX owns the
-                 * modem SRAM bank, so the spectrum capture stops while it runs. */
+                /* CW carrier at the tuned centre. TX owns the modem SRAM bank, so
+                 * the spectrum capture stops while it runs, and only one emitter
+                 * (CW or I/Q) is powered at a time. */
+                if (!app->tx_cw && app->tx_iq) {
+                    sdr5_tx_iq_stop(); app->tx_iq = false;
+                    if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
+                }
                 if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
                     show_message("TX TUNE FAILED");
                     break;
@@ -1945,6 +2038,19 @@ static void handle_menu(encoder_t *e) {
                 app->redraw_full = true;
                 show_message(app->tx_cw ? "TX CW ON" : "TX CW OFF");
                 sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
+                break;
+            case ITEM_TXIQ:
+                /* Paced I/Q two-tone comb at the tuned centre (+0.5 MHz loud, +1.2
+                 * MHz quiet): passband, image and Q-sign checks on the other board. */
+                if (app->tx_iq) txiq_off();
+                else if (!txiq_on(0, 0, 0, 0)) {
+                    show_message("TX IQ FAILED"); /* tune failed or no room for the table */
+                    break;
+                }
+                app->menu_open = false;
+                app->redraw_full = true;
+                show_message(app->tx_iq ? "TX IQ ON" : "TX IQ OFF");
+                sdr5_buzzer_beep(app->tx_iq ? 2200 : 900, 40);
                 break;
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
@@ -2265,13 +2371,16 @@ void sdr5_app_run(void) {
             continue;
         }
 
-        if (!rate_is_sweep()) retune_if_due(e.net != 0);
+        /* Retuning is held while an emitter runs: moving the LO mid-burst would drag
+         * the emission away from the frequency the other board is watching. Stop the
+         * emitter first, retune, then key again. */
+        if (!rate_is_sweep() && !app->tx_cw && !app->tx_iq) retune_if_due(e.net != 0);
         bool wf_new = false;
         int64_t tp0 = esp_timer_get_time(), tp1 = tp0, tp2 = tp0;
         /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
          * and would make menu navigation clanky. The last frame stays up (the
          * else branch keeps fill_h/peak_px consistent with it). */
-        if (!app->paused && !app->tx_cw && !(rate_is_sweep() && app->menu_open)) {
+        if (!app->paused && !app->tx_cw && !app->tx_iq && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
                 if (app->target_mhz != app->tuned_mhz) {

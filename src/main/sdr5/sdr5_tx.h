@@ -51,7 +51,15 @@ bool sdr5_tx_cw_active(void);
 unsigned sdr5_tx_cw_mhz(void); /* the frequency the tone was started on */
 
 /* TX attenuation in the vendor's 0.25 dB units: higher = quieter. The default is
- * 88 (~-3 dBm conducted). Clamped to 40..200. Re-keys immediately if a carrier
- * is running, and like all keying it settles in about 2 s. */
+ * 88, which the vendor convention puts at ~-3 dBm conducted and which measured 4.9
+ * dB quieter than 76. Clamped to 40..200. Re-keys immediately if a carrier is
+ * running, though a level change is only meaningful after a full release (see the
+ * note in sdr5_tx.c). */
 void sdr5_tx_set_backoff(unsigned units);
 unsigned sdr5_tx_backoff(void);
+
+/* TX chain power, shared with the paced I/Q path (sdr5_tx_iq). chain_on tunes and
+ * brings the TX chain up with the tone generator running; chain_off stops the tone,
+ * ends the PHY test state and restores the receive path. */
+bool sdr5_tx_chain_on(unsigned mhz);
+void sdr5_tx_chain_off(unsigned mhz);

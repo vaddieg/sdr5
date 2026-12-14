@@ -44,6 +44,7 @@
 #define SDR5_CMD_CELLULAR   0x09 /* start cellular (LTE) scan+decode (Board A) */
 #define SDR5_CMD_IQDUMP     0x0A /* capture raw IQ and stream to host (dev aid) */
 #define SDR5_CMD_TXCW       0x0B /* CW test carrier: byte0 1=on 0=off, byte1 attenuation (0.25 dB units, 0=keep) */
+#define SDR5_CMD_TXIQ       0x0C /* paced I/Q comb: byte0 1=start, 0=stop (at tuned freq) */
 
 #define SDR5_ACK_OK         0
 #define SDR5_ACK_ERR_PARAM  1
