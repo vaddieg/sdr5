@@ -34,6 +34,7 @@
 #include "sdr5_battery.h"
 #include "sdr5_board.h"
 #include "sdr5_buzzer.h"
+#include "sdr5_cal.h"
 #include "sdr5_control.h"
 #include "sdr5_display.h"
 #include "sdr5_encoder.h"
@@ -229,6 +230,7 @@ typedef enum {
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
+    ITEM_CAL, /* receiver calibration from a 50-ohm terminator (Board A only) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -940,8 +942,11 @@ static void menu_text(void) {
         text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
         text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
         char item[48];
-        for (int i = 0; i < ITEM_COUNT; i++) {
-            switch (i) {
+        /* The item list outgrew the screen (19 lines in 17 rows), so it scrolls
+         * with menu_top exactly like the preset and user-slot lists. */
+        for (int i = 0; i < MENU_LINES && app->menu_top + i < ITEM_COUNT; i++) {
+            int it = app->menu_top + i;
+            switch (it) {
             case ITEM_PRESETS:
                 snprintf(item, sizeof(item), "PRESETS");
                 break;
@@ -1012,13 +1017,34 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "WATERFALL: %s", wf_names[app->wf_mode]);
                 break;
             }
+            case ITEM_CAL: {
+#ifdef CONFIG_SDR5_BOARD_MINI
+                /* Board B's antenna is soldered to the module: a terminator can
+                 * never be attached, so nothing here is measurable on it. */
+                snprintf(item, sizeof(item), "CAL: N/A ANTENNA");
+#else
+                const sdr5_cal_t *t = sdr5_cal_table();
+                if (!t)
+                    snprintf(item, sizeof(item), "CALIBRATE (50 OHM)");
+                else {
+                    int sg = (int)t->safe_gain >= (int)GAIN_STEPS ? (int)sdr_gain_max()
+                                                                  : (int)gain_steps[t->safe_gain];
+                    snprintf(item, sizeof(item), "CAL: FL %d LO %+d GAIN %d",
+                             (int)t->ref_floor, (int)t->lo_db[t->gain_ref], sg);
+                }
+#endif
+                break;
+            }
             case ITEM_SLEEP:
                 snprintf(item, sizeof(item), "POWER OFF");
                 break;
             }
-            bool sel = i == app->menu_sel;
+            bool sel = it == app->menu_sel;
             text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
         }
+        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
+        if (app->menu_top + MENU_LINES < ITEM_COUNT)
+            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
     }
 }
 
@@ -1684,6 +1710,152 @@ static void user_open(bool save) {
     menu_stamp();
 }
 
+/* ---------- receiver calibration (50-ohm terminator; Board A only) ----------
+ * One pass measures all three terminated-input tables: noise floor vs
+ * (frequency x gain), LO leakage + internal spurs, and rail clipping vs gain.
+ * The setup is fixed and stored with the numbers so they can always be checked
+ * against the conditions they were taken in: fixed gain, 40 MHz span (flat
+ * edge-to-edge, so no sweep stitch), 40 MHz bandwidth, PHY auto LPF, DC notch
+ * on. A 50-ohm terminator is a calibrated noise source (-174 dBm/Hz available
+ * power), so nothing outside the receiver can colour the result. */
+#define CAL_FRAMES    3   /* captures per point: take the median, drop one bad frame */
+#define CAL_EDGE_SKIP 10  /* columns at the capture edge: filter roll-off, not noise */
+#define CAL_LO_SKIP   20  /* columns within +-2.5 MHz of DC: LO-leak skirts */
+#define CAL_RAIL      505 /* |sample| at or above this counts as pinned at a 10-bit rail */
+#define CAL_SETTLE_MS 20  /* LO/DC-table settle after each tune (recal runs inside sdr_tune) */
+
+static void cal_status(const char *s) {
+    snprintf(app->msg, sizeof(app->msg), "%s", s);
+    app->msg_until_ms = now_ms() + 60000; /* stays up for the whole pass */
+    draw_frame(false);
+}
+
+/* One measurement point: tune, settle, capture CAL_FRAMES snapshots and take
+ * the median floor, the DC magnitude (LO leakage, straight from the raw
+ * samples), the rail-pinned fraction, and the strongest peak outside the LO
+ * skirts. Levels come from spectrum_from_samples(), i.e. absolute dBFS. */
+static bool cal_point(int gi, int fi) {
+    unsigned mhz = sdr5_cal_freqs[fi];
+    if (!sdr_tune(mhz)) return false;
+    app->tuned_mhz = app->target_mhz = mhz; /* the display follows the pass */
+    build_markers();
+    vTaskDelay(pdMS_TO_TICKS(CAL_SETTLE_MS));
+    float fl[CAL_FRAMES], lo[CAL_FRAMES], cl[CAL_FRAMES], pk[CAL_FRAMES];
+    int pkc[CAL_FRAMES];
+    int nf = 0;
+    for (int f = 0; f < CAL_FRAMES; f++) {
+        const uint32_t *s = NULL;
+        uint32_t us = 0;
+        if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK) continue;
+        spectrum_from_samples(s, SAMPLES); /* -> app->cap_db */
+        float v[W];
+        int n = 0;
+        for (int x = CAL_EDGE_SKIP; x < W - CAL_EDGE_SKIP; x++) v[n++] = app->cap_db[x];
+        qsort(v, (size_t)n, sizeof(float), cmp_float);
+        fl[nf] = v[n / 2];
+        /* Mean I/Q is the DC component = LO leak, stated the same way as cap_db
+         * (full scale = 0 dBFS). Q arrives negated; magnitude is unaffected. */
+        int64_t si = 0, sq = 0;
+        unsigned rail = 0;
+        for (unsigned j = 0; j < SAMPLES; j++) {
+            int i = sext10(s[j]), q = sext10(s[j] >> 10);
+            si += i;
+            sq += q;
+            if (i >= CAL_RAIL || i <= -CAL_RAIL || q >= CAL_RAIL || q <= -CAL_RAIL) rail++;
+        }
+        double mi = (double)si / (double)SAMPLES, mq = (double)sq / (double)SAMPLES;
+        lo[nf] = (float)(20.0 * log10(sqrt(mi * mi + mq * mq) / 512.0 + 1e-9));
+        cl[nf] = 100.0f * (float)rail / (float)SAMPLES;
+        int best = CAL_LO_SKIP;
+        float bv = -1000.0f;
+        for (int x = CAL_LO_SKIP; x < W - CAL_LO_SKIP; x++)
+            if (app->cap_db[x] > bv) { bv = app->cap_db[x]; best = x; }
+        pk[nf] = bv;
+        pkc[nf] = best;
+        nf++;
+    }
+    if (!nf) return false;
+    qsort(fl, (size_t)nf, sizeof(float), cmp_float);
+    qsort(lo, (size_t)nf, sizeof(float), cmp_float);
+    qsort(cl, (size_t)nf, sizeof(float), cmp_float);
+    int k = nf / 2;
+    int top = 0;
+    for (int f = 1; f < nf; f++)
+        if (pk[f] > pk[top]) top = f;
+    float floor = fl[k];
+    float span = (float)rates[app->rate_idx].span;
+    unsigned pk_mhz = (unsigned)((float)mhz - span / 2.0f
+                                 + ((float)pkc[top] + 0.5f) * span / (float)W);
+    sdr5_cal_point(gi, fi, floor, lo[k] - floor, cl[k], pk[top] - floor, pk_mhz);
+    return true;
+}
+
+static void run_calibration(void) {
+#ifdef CONFIG_SDR5_BOARD_MINI
+    show_message("CAL N/A: ANTENNA"); /* soldered antenna: no terminator possible */
+#else
+    int was_rate = app->rate_idx, was_bw = app->bw_idx, was_lpf = app->lpf_idx;
+    bool was_agc = app->agc, was_notch = app->dc_notch, was_hold = app->peak_hold;
+    unsigned was_gain = app->gain_idx, was_mhz = app->tuned_mhz;
+    bool was_paused = app->paused;
+    char m[40];
+
+    app->paused = true; /* the main loop must not sample while we tune around */
+    app->rate_idx = 3;  /* 40 MHz span */
+    app->bw_idx = 2;    /* bandwidth 40 MHz */
+    app->lpf_idx = 0;   /* LPF auto */
+    app->dc_notch = true;
+    app->peak_hold = false;
+    app->agc = false;
+    sdr_bandwidth(bw_values[app->bw_idx]);
+    sdr_lpf(lpf_values[app->lpf_idx]);
+    sdr5_cal_begin(NFFT, app->rate_idx, app->bw_idx, app->lpf_idx, DEFAULT_GAIN_IDX);
+
+    bool err = false;
+    int64_t t0 = esp_timer_get_time();
+    for (int gi = 0; gi < SDR5_CAL_NG && !err; gi++) {
+        unsigned code = gi >= (int)GAIN_STEPS ? sdr_gain_max() : gain_steps[gi];
+        app->gain_idx = (unsigned)gi; /* the status bar shows where the pass is */
+        if (!sdr_gain_set(true, code)) { err = true; break; }
+        for (int fi = 0; fi < SDR5_CAL_NF; fi++) {
+            snprintf(m, sizeof(m), "CAL %d/%d %uM", gi + 1, (int)SDR5_CAL_NG, sdr5_cal_freqs[fi]);
+            cal_status(m);
+            if (!cal_point(gi, fi)) { err = true; break; }
+        }
+    }
+
+    /* put back whatever the user had before the pass */
+    app->rate_idx = was_rate;
+    app->bw_idx = was_bw;
+    app->lpf_idx = was_lpf;
+    app->dc_notch = was_notch;
+    app->peak_hold = was_hold;
+    app->agc = was_agc;
+    app->gain_idx = was_gain;
+    app->paused = was_paused;
+    app->tuned_mhz = app->target_mhz = was_mhz;
+    sdr_bandwidth(bw_values[app->bw_idx]);
+    sdr_lpf(lpf_values[app->lpf_idx]);
+    apply_gain();
+    if (!sdr_tune(was_mhz)) show_message("OUT OF RANGE");
+    app->floor_db = -1000.0f; /* gain changed under the scale: re-seed it */
+    build_markers();
+    wf_clear();
+    app->redraw_full = true;
+
+    if (err) { show_message("CAL FAILED"); return; }
+    sdr5_cal_finish();
+    if (!sdr5_cal_store()) { show_message("CAL NVS ERR"); return; }
+    const sdr5_cal_t *t = sdr5_cal_table();
+    int sg = (int)t->safe_gain >= (int)GAIN_STEPS ? (int)sdr_gain_max()
+                                                  : (int)gain_steps[t->safe_gain];
+    snprintf(m, sizeof(m), "CAL OK %d dB GAIN %d %.0fs", (int)t->ref_floor, sg,
+             (float)(esp_timer_get_time() - t0) * 1e-6f);
+    show_message(m);
+    sdr5_buzzer_beep(1600, 60);
+#endif
+}
+
 static void handle_menu(encoder_t *e) {
     if (e->net || e->released) menu_stamp(); /* any interaction resets the idle timer */
     if (e->net > 0) menu_move(e->net > 2 ? 1 : e->net);
@@ -1775,6 +1947,11 @@ static void handle_menu(encoder_t *e) {
                 if (app->agc != was_agc) wf_clear(); /* only on AGC<->fixed switch: the
                  * scale basis changes. A fixed-gain level change keeps the absolute
                  * scale, so the waterfall history stays valid. */
+                /* Calibration knows where this board's ADC rails start: warn, but
+                 * never cap - the gain choice stays with the user. */
+                int safe = sdr5_cal_safe_gain();
+                if (!app->agc && safe >= 0 && app->gain_idx > (unsigned)safe)
+                    show_message("ABOVE CAL GAIN");
                 break;
             }
             case ITEM_PEAK:
@@ -1829,6 +2006,11 @@ static void handle_menu(encoder_t *e) {
                 app->wf_mode = (app->wf_mode + 1) % 3;
                 app->wf_nacc = 0;
                 app->redraw_full = true;
+                break;
+            case ITEM_CAL:
+                app->menu_open = false;
+                app->redraw_full = true;
+                run_calibration();
                 break;
             case ITEM_SLEEP:
                 sdr5_power_off();
@@ -1896,6 +2078,7 @@ void sdr5_app_run(void) {
     app->detect = presets[0].det; /* seed the detection pattern */
     app->sound_on = true;         /* buzzer on by default */
     settings_load();              /* restore persisted brightness + sound */
+    sdr5_cal_load();              /* stored 50-ohm calibration table, if present */
     lcd_backlight_set(bright_steps[app->bright_idx]);
     sdr5_buzzer_set_enabled(app->sound_on);
     sdr_bandwidth(bw_values[app->bw_idx]); /* widest analog filter by default */
