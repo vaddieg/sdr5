@@ -400,6 +400,43 @@ corrected tables before anything is claimed again. What still stands is the
 terminated-antenna measurement (a clean RX front end, and the 1.45-2.18 GHz energy
 arriving through the antenna).
 
+#### Hardware decode: two more real bugs (CFO and SSS conjugation), now fixed
+
+With the corrected references the on-device decoder still failed on the board's own
+transmitted burst - PSS locked (u=34) but SSS reported nid1=102/17 instead of 70, with
+peak/base 3.2 against its gate of 8. The TX table was **not** the cause: its PSS/SSS
+subcarriers match the RX references at **cos = 1.0** (an earlier "cos 0.107" reading
+came from comparing against the *conjugate* reference, which is the wrong comparison -
+see below). Two independent bugs were found by replicating the firmware's exact integer
+arithmetic on the host and confirmed on hardware:
+
+1. **Carrier frequency offset.** Board A and board B run on independent crystals; the
+   measured offset at 2.5 GHz is **~34 kHz**. A sync symbol is 667 samples, so 34 kHz is
+   several full phase turns across one symbol - the 667-tap SSS matched filter then
+   suffers a Dirichlet (sinc) loss of ~9x, which is exactly the missing peak/base.
+   PSS survived only because its gate is looser (16x over the mean). Fix:
+   `sdr5_cell_cfo_estimate()` slides the **non-conjugate** PSS correlation over both
+   symbol position (anchor ±96, step 4 - with a large offset the PSS correlation peak
+   sits tens of samples off the true symbol, so a fixed window locks onto a Dirichlet
+   alias) and frequency (coarse ±120 kHz step 2 kHz, fine ±2 kHz step 200 Hz); then
+   `sdr5_cell_derotate()` multiplies the window by the conjugate ramp in place (Q32
+   phase accumulator, 256-entry Q15 tables in the new const-flash `sdr5_trig.h`).
+   On the real capture the estimator returned **-34 000 Hz**, the measured offset.
+2. **SSS conjugation mismatch.** `sdr5_cell_capture` stores `s_iq = I - j*Q_raw`,
+   which is the **conjugate** of the received baseband (the Q negation done at `pack10`
+   and in the IQ dump is undone at capture). A matched filter must therefore correlate
+   **non-conjugate** (`sum z*ref`) to line up with a conjugated signal. The PSS pass
+   already did this - which is why it found u=34 correctly - but the SSS pass used the
+   conjugate form (`sum z*conj(ref)`), which is only right for a non-conjugated signal,
+   so on this buffer it maximised over the wrong group. Making SSS non-conjugate,
+   identical arithmetic to PSS, fixed it. On the host: conjugate gave nid1=17 ratio 2.9
+   (rejected); non-conjugate gave nid1=70 ratio 13.7 (accepted, PCI 210).
+
+A useful diagnostic rule fell out of this: **two correlation stages that disagree on
+conjugation can never both decode the same buffer.** PSS locking while SSS failed was
+the clue. Hardware now answers `S5CE pci=210 nid1=70 nid2=0 flags=0x03` at 2515 MHz
+(2500 MHz carries strong external energy at the centre bin and is unsuitable).
+
 Result frame to the host, one per candidate searched:
 
 ```

@@ -36,9 +36,9 @@ idf.py -B build-mini -p <portB> flash
 * **After every code change**: `cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch`
   and verify it applies on a fresh no-checkout clone of `3ab3b65b…`:
   `git clone --no-checkout … && git checkout 3ab3b65b… && git apply --check ../patches/sdr5-c5.patch`.
-  Current patch: **13 765 lines**, verified clean.
+  Current patch: **14 020 lines**, verified clean.
 * Board B: delete `esp-sdr/build-mini/sdkconfig` whenever `sdkconfig.defaults.sdr5mini` changes.
-* Board sizes now: A `1 136 848` B, B `945 776` B. Board A's app partition is 4 MB
+* Board sizes now: A `1 140 784` B, B `947 328` B. Board A's app partition is 4 MB
   (cellular flash tables live in rodata — the C5 BSS guard
   `ASSERT(_bss_end <= 0x40820000)` rejects putting them in RAM).
 
@@ -108,12 +108,32 @@ references, coarse PSS picks u=34 with ratio **1585** over the mean, **5 ms peri
 1.000**, and SSS for NID1=70 wins one symbol *before* the PSS hit. SSS neighbours only
 differ by ~1.2 dB (36.211's SSS set is near-orthogonal) ⇒ best-candidate-wins is right.
 
-**Step 3 is NOT yet confirmed on hardware.** The decode run never answered because the
-RX board's USB port kept dropping (`OSError [Errno 6] Device not configured`) and the
-board rebooted before finishing the search. That is the first thing to redo on Linux:
-`tools/lte_hw_test.py <txPort> <rxPort>` style flow — key `TXIQ kind 3` at 2500 MHz on
-B, then `CELLULAR` 0x09 with `byte1..2 = 2500 u16 LE` and `byte3 = gain (60)` on A, and
-read the `S5CE` frame (expect `pci=210 nid1=70 nid2=0 flags=0x03`).
+**Step 3 CONFIRMED on hardware: the on-device decoder returns PCI 210.**
+`tools/lte_hw_test.py /dev/cu.usbmodem1101 /dev/cu.usbmodem1201 60` at **2515 MHz**
+(2500 MHz carries strong external energy): B keys `TXIQ kind 3`, A probes `CELLULAR`
+0x09 (gain 60) and answers `S5CE status=0 freq=2515 pci=210 nid1=70 nid2=0 flags=0x03`
+(×3). Console: `pss … root=2 clusters=1 clag=8204us found=1` then
+`sss nid2=0 nid1=70 sf=0 peak/base=14.1 ok=1`. Two real bugs blocked this — **neither
+was the TX table**, which is correct (its PSS/SSS subcarriers match the RX references
+at cos = 1.0; an earlier "broken table / cos 0.107" read came from comparing against
+the *conjugate* reference):
+
+1. **CFO.** The two boards run independent crystals; ~14 ppm at 2.5 GHz is ~34 kHz.
+   Over one 667-sample sync symbol that is several phase turns, costing the SSS matched
+   filter ~9× (Dirichlet loss ⇒ peak/base 3.2 < the 8 gate) while the looser PSS gate
+   still passed. Fix: `sdr5_cell_cfo_estimate()` slides the *non-conjugate* PSS
+   correlation (detected root — valid for every NID2) over position (anchor ±96, step 4)
+   and frequency (±120 kHz step 2 kHz, then ±2 kHz step 200 Hz); `sdr5_cell_derotate()`
+   removes the ramp in place. Q32 phase accumulator + 256-entry Q15 tables in the new
+   `sdr5_trig.h` (**const flash** — `tools/gen_trig.py`; the C5 BSS guard leaves ~170 B,
+   and the SSS `re/im` scratch buffers are reused for the derotated reference).
+2. **SSS conjugation mismatch.** `sdr5_cell_capture` stores `s_iq = I − j·Q_raw`, the
+   **conjugate** of the received baseband. The PSS pass is non-conjugate (`Σ z·ref`) so
+   it locked correctly (u=34), but the SSS pass was conjugate (`Σ z·conj(ref)`) — only
+   correct for a non-conjugated signal — so on this buffer it picked the wrong group
+   (nid1=102/17, never 70). Fix: SSS is now non-conjugate too, identical arithmetic to
+   PSS. Validated end-to-end on the host (synthetic burst *and* the old 2515 MHz
+   capture): conjugate → nid1=17 ratio 2.9; non-conjugate → nid1=70 ratio 13.7, PCI 210.
 
 ## Cellular — what was fixed here (important)
 
@@ -194,11 +214,11 @@ same port — console logs are readable there, useful for `pss peak=… periodic
 
 ## Next steps (in order)
 
-1. **Step 3 hardware decode**: key `TXIQ kind 3` at 2500 MHz on B, probe A at 2500 MHz
-   (`0x09`, gain 60) ⇒ expect `S5CE` with PCI 210. This is the first time the on-device
-   detector gets a signal it should definitely decode. If it fails, read the console
-   `pss peak=… mean=… periodic=…` lines — they separate "no signal" from "wrong reference".
-2. Then PBCH/MIB + SIB1 (PLMN, then operator name) — MIB/SIB1 decode stages still absent.
+1. **Step 3 hardware decode: DONE** — the on-device detector returns PCI 210 at
+   2515 MHz (CFO estimate + de-rotation, SSS made non-conjugate; see above). The decode
+   chain PSS → CFO → SSS → PCI is proven end-to-end on hardware.
+2. Then PBCH/MIB + SIB1 (PLMN, then operator name) — MIB/SIB1 decode stages still absent
+   (the next decode milestones now that sync is solid).
 3. Clean re-measurements: TX release profile and image rejection (time-attributed).
 4. Step 4: modem-SRAM DMA replay (`0x600a900c`) for gapless 40/80 MS/s playback +
    host-uploaded waveforms.

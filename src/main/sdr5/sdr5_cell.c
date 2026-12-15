@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "sdr5_rx.h"
 #include "sdr5_stream.h" /* sdr5_dbg */
+#include "sdr5_trig.h"   /* const Q15 sin/cos tables for the CFO de-rotation */
 
 /* rate_code -> sample rate in Msps (SDR_RATE_10M=3 ... SDR_RATE_80M=0). */
 static int rate_to_mhz(unsigned rate_code) {
@@ -81,7 +82,16 @@ int sdr5_cell_capture(unsigned freq_mhz, unsigned n_ms, unsigned rate_code, int 
         for (unsigned i = 0; i < chunk; i++) {
             uint32_t w = s[i];
             s_iq[2 * captured + 2 * i]     = s10((int)w);          /* I */
-            s_iq[2 * captured + 2 * i + 1] = s10((int)(w >> 10));  /* Q (stored -Q) */
+            /* Q: the dump's Q field arrives negated (RX-side convention). Negating it
+             * again here restores the true sign for the correlators. Measured with the
+             * board's own LTE burst, whose PSS root is known (u = 34): the detector's
+             * best correlation came out at root index 1 = u 29, and conjugation maps a
+             * Zadoff-Chu root u to 63 - u (63 - 34 = 29), i.e. the samples reaching the
+             * correlator were conjugated relative to the references. The emitter's Q
+             * inversion is already compensated in pack10(), so the waveform arrives
+             * analytic and only the dump's sign has to be undone. This fixes PSS root
+             * selection and SSS correlation together. */
+            s_iq[2 * captured + 2 * i + 1] = (int16_t)(-s10((int)(w >> 10)));  /* Q, true sign */
         }
         captured += (int)chunk;
     }
@@ -98,6 +108,11 @@ static int s_sss_len = SDR5_CELL_TW_L; /* time-domain symbol length (samples) */
 #define SSS_TW_MAX SDR5_CELL_TW_L
 static const int16_t *s_tw_re = sdr5_cell_tw_re;
 static const int16_t *s_tw_im = sdr5_cell_tw_im;
+/* Shared 667-sample scratch buffers. A 667-sample sequence will not fit the
+ * 8 KB task stack, so they live here (BSS). find_sss fills them with the SSS
+ * candidate; the CFO search reuses them for its derotated PSS reference (it
+ * runs first, and find_sss refills them before use, so they never overlap). */
+static int16_t s_re[SSS_TW_MAX], s_im[SSS_TW_MAX];
 
 /* ---------- Stage 1: PSS detection ---------- */
 
@@ -173,27 +188,44 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
         }
     }
 
-    /* Sanity: peak should stand well above the mean correlation power. */
     /* Two gates, because a lone correlation spike is not a cell:
      *   - the peak must stand well above the mean correlation power, and
-     *   - the same root must recur exactly 5 ms later. LTE sends PSS once per
-     *     half-frame, so periodicity at lag = rate * 5 ms is what separates a real
-     *     cell from a burst of noise or a digital artifact. Verified on the host
-     *     against the generated LTE burst (ratio 1.000) and on synthetic noise
-     *     (no such second peak). */
+     *   - the same root must RECUR later in the capture. LTE sends PSS once per 5 ms
+     *     half-frame, so recurrence is what separates a cell from a noise burst or a
+     *     digital artifact.
+     *
+     * Recurrence is counted as CLUSTERS anywhere in a window after the peak, not at
+     * one exact lag. Measured with our own test emitter: its received period is the
+     * 5 ms table period plus the emitter's inter-chunk yield, and that gap jitters
+     * (tick + scheduling, observed 6.3 ms and 8.09 ms in different runs), so a
+     * single-lag check kept failing (best lag 8.2 ms once, 6.3 ms next, pow2 ~0 both
+     * times) even though the sync waveform itself was perfect. Counting strong peaks
+     * in a window is jitter-tolerant; a real cell puts exactly one cluster at 5 ms.
+     * Stride 8 keeps the extra pass cheap (~7 M operations). */
     int64_t mean = cnt ? sum / cnt : 0;
-    int lag = s_rate_mhz * 5000; /* 5 ms in samples at this capture rate */
-    bool periodic = false;
-    int64_t pow2 = 0;
-    if (maxpos >= 0 && maxpos + lag + s_sss_len <= n) {
-        pow2 = pss_pow_at(maxpos + lag, s_pss_root);
-        periodic = pow2 > maxpow / 4;
+    int clusters = 0;
+    int cluster_pos = -1;
+    int64_t cluster_pow = 0;   /* strongest repeated correlation peak */
+    if (maxpos >= 0) {
+        int lo = maxpos + s_rate_mhz * 3500;   /* >= 3.5 ms after the peak */
+        int hi = maxpos + s_rate_mhz * 12000;  /* <= 12 ms after the peak */
+        if (hi > n - s_sss_len) hi = n - s_sss_len;
+        const int gap = s_rate_mhz * 1500;     /* 1.5 ms apart = different transmissions */
+        int last = lo - gap;
+        for (int p = lo; p <= hi; p += 8) {
+            int64_t p2 = pss_pow_at(p, s_pss_root);
+            if (p2 <= maxpow / 4) continue;
+            if (p - last > gap) { clusters++; last = p; }
+            if (p2 > cluster_pow) { cluster_pow = p2; cluster_pos = p; }
+        }
     }
+    bool periodic = clusters >= 1;
     bool found = maxpow > 16 * mean && maxpow > 1000 && periodic;
 
-    sdr5_dbg("pss peak=%lld mean=%lld pos=%d root=%d lag2=%lld periodic=%d found=%d\n",
-             (long long)maxpow, (long long)mean, maxpos, s_pss_root,
-             (long long)pow2, (int)periodic, (int)found);
+    sdr5_dbg("pss peak=%lld mean=%lld pos=%d root=%d clusters=%d cpos=%d clag=%uus cpow=%lld found=%d\n",
+             (long long)maxpow, (long long)mean, maxpos, s_pss_root, clusters, cluster_pos,
+             cluster_pos >= 0 ? (unsigned)((cluster_pos - maxpos) / (unsigned)s_rate_mhz) : 0u,
+             (long long)cluster_pow, (int)found);
     s_pss_peak = maxpos;
     if (out) {
         out->sync_ok = found;
@@ -204,6 +236,100 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
         out->nid2 = found ? 2 - s_pss_root : -1;
     }
     return found;
+}
+
+/* ---- Carrier frequency offset (CFO) estimation and correction ------------
+ * The two boards run independent crystals. At 2.5 GHz a mere ~14 ppm mismatch
+ * is a ~35 kHz carrier offset; over one 667-sample (66.7 us) sync symbol that
+ * is several full phase turns. The SSS matched filter (a 667-tap correlation)
+ * loses ~8x to that (Dirichlet-kernel sinc loss), which is exactly why the
+ * board's own LTE burst - a perfect PSS, correct NID2 - reported peak/base
+ * only 3.2 against the 8x gate. The PSS survives because its gate (16x mean)
+ * is more lenient, so frame timing is fine; only the SSS needs the offset
+ * removed.
+ *
+ * The offset is estimated by sliding the SAME non-conjugate PSS correlation
+ * find_pss uses (valid at the detected root for every NID2) over a small
+ * position window and a frequency grid. The position slide matters: with a
+ * large offset find_pss's peak can sit tens of samples off the true symbol,
+ * and a fixed-window estimate then locks onto a Dirichlet alias (measured on
+ * the test burst: -3.8 kHz instead of the true -34 kHz). All DSP below is
+ * integer; the sin/cos tables live in sdr5_trig.h as const flash arrays (the
+ * C5 BSS guard leaves almost no internal-RAM headroom for new statics). */
+
+/* Power of the non-conjugate PSS correlation at one position against a
+ * pre-derotated reference. Same arithmetic as the coarse PSS pass. */
+static int64_t cfo_corr(int p, const int16_t *gre, const int16_t *gim) {
+    int64_t ar = 0, ai = 0;
+    for (int k = 0; k < s_sss_len; k++) {
+        int16_t x = s_iq[2 * (p + k)], y = s_iq[2 * (p + k) + 1];
+        ar += (int64_t)x * gre[k] - (int64_t)y * gim[k];
+        ai += (int64_t)x * gim[k] + (int64_t)y * gre[k];
+    }
+    return ar * ar + ai * ai;
+}
+
+/* gre/gim = pss_ref[detected root] derotated by hz (Q32 phase accumulator +
+ * 256-entry Q15 tables). der = exp(-j*2*pi*hz*k/FS) = c - j*s. */
+static void cfo_build_ref(int hz, int16_t *gre, int16_t *gim) {
+    const int16_t *re = s_pss_ref_re[s_pss_root], *im = s_pss_ref_im[s_pss_root];
+    const int64_t den = (int64_t)s_rate_mhz * 1000000LL;
+    uint32_t dphi = (uint32_t)(((int64_t)hz * 4294967296LL) / den);
+    uint32_t phase = 0;
+    for (int k = 0; k < s_sss_len; k++) {
+        uint32_t idx = phase >> 24;
+        int32_t c = sdr5_cos[idx], s = sdr5_sin[idx];
+        gre[k] = (int16_t)(((int32_t)re[k] * c + (int32_t)im[k] * s) >> 15);
+        gim[k] = (int16_t)(((int32_t)im[k] * c - (int32_t)re[k] * s) >> 15);
+        phase += dphi;
+    }
+}
+
+/* Estimate the carrier offset in Hz. anchor = the PSS peak find_pss reported. */
+static int sdr5_cell_cfo_estimate(int anchor) {
+    int best_hz = 0, best_pos = anchor;
+    int64_t best = 0;
+    /* Coarse: -120..+120 kHz in 2 kHz steps (the matched-filter main lobe is
+     * +-FS/L = +-15 kHz wide, so 2 kHz never skips the peak), positions
+     * anchor+-96 in steps of 4. +-120 kHz covers ~20 ppm at 6 GHz. */
+    for (int hz = -120000; hz <= 120000; hz += 2000) {
+        cfo_build_ref(hz, s_re, s_im);
+        for (int p = anchor - 96; p <= anchor + 96; p += 4) {
+            if (p < 0 || p + s_sss_len > s_n) continue;
+            int64_t pw = cfo_corr(p, s_re, s_im);
+            if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
+        }
+    }
+    /* Fine: +-2 kHz in 200 Hz steps, position best_pos+-6 in steps of 2. */
+    for (int hz = best_hz - 2000; hz <= best_hz + 2000; hz += 200) {
+        cfo_build_ref(hz, s_re, s_im);
+        for (int p = best_pos - 6; p <= best_pos + 6; p += 2) {
+            if (p < 0 || p + s_sss_len > s_n) continue;
+            int64_t pw = cfo_corr(p, s_re, s_im);
+            if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
+        }
+    }
+    return best_hz;
+}
+
+/* De-rotate samples [start, start+len) of s_iq in place by hz. The SSS
+ * correlator is phase-invariant, so the phase reference (here 0 at `start`)
+ * does not matter - only that the ramp is removed. */
+static void sdr5_cell_derotate(int start, int len, int hz) {
+    if (start < 0) { len += start; start = 0; }
+    if (len > s_n - start) len = s_n - start;
+    const int64_t den = (int64_t)s_rate_mhz * 1000000LL;
+    uint32_t dphi = (uint32_t)(((int64_t)hz * 4294967296LL) / den);
+    uint32_t phase = 0;
+    for (int i = 0; i < len; i++) {
+        int n = start + i;
+        uint32_t idx = phase >> 24;
+        int32_t c = sdr5_cos[idx], s = sdr5_sin[idx];
+        int16_t x = s_iq[2 * n], y = s_iq[2 * n + 1];
+        s_iq[2 * n]     = (int16_t)(((int32_t)x * c + (int32_t)y * s) >> 15);
+        s_iq[2 * n + 1] = (int16_t)(((int32_t)y * c - (int32_t)x * s) >> 15);
+        phase += dphi;
+    }
 }
 
 /* ---- Stage 2: SSS (full PCI) -------------------------------------------- */
@@ -250,7 +376,18 @@ static void sss_seq(int nid1, int nid2, int sub5, int16_t *re, int16_t *im) {
 }
 
 /* Correlate the captured IQ with one SSS (len samples) over a window; return
- * the best |power| (int64) and its absolute position. */
+ * the best |power| (int64) and its absolute position.
+ *
+ * NON-CONJUGATE (sum z*ref, same arithmetic as the PSS pass) - this matters.
+ * sdr5_cell_capture stores s_iq = I - j*Q_raw, i.e. the CONJUGATE of the
+ * received baseband (the capture negates Q; see the s10()/IQ extraction above).
+ * A conjugate matched filter (sum z*conj(ref)) is only correct for the raw
+ * (non-conjugated) signal, so on this buffer it correlates conj(sss) against
+ * conj(ref) and picks the wrong group. Measured end-to-end on a synthetic burst
+ * with the board's real ~34 kHz offset: conjugate SSS returned nid1=17 (ratio
+ * 2.9, rejected), non-conjugate returns nid1=70 (ratio 13.7, PCI 210). The PSS
+ * pass was already non-conjugate, which is why PSS locked (u=34) while SSS
+ * never did - the two stages disagreed on conjugation. */
 static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
                              const int16_t *re, const int16_t *im, int *pos) {
     int64_t best = 0; int bp = -1;
@@ -258,8 +395,8 @@ static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
         int64_t ar = 0, ai = 0;
         for (int k = 0; k < s_sss_len; k++) {
             int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
-            ar += (int64_t)x * re[k] + (int64_t)y * im[k];
-            ai += (int64_t)y * re[k] - (int64_t)x * im[k];
+            ar += (int64_t)x * re[k] - (int64_t)y * im[k];
+            ai += (int64_t)x * im[k] + (int64_t)y * re[k];
         }
         int64_t c = ar * ar / s_sss_len + ai * ai / s_sss_len; /* normalise by length */
         if (c > best) { best = c; bp = p; }
@@ -278,35 +415,44 @@ bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
     int hi = center + 100; if (hi > n - s_sss_len) hi = n - s_sss_len;
     if (hi <= lo) return false;
 
-    /* Static buffers: a 667-sample sequence won't fit the 8 KB task stack. */
-    static int16_t re[SSS_TW_MAX], im[SSS_TW_MAX];
     /* Search all (nid1, nid2, subframe) -- the SSS is specific to the PCI. */
     int64_t best = 0; int best_nid1 = -1, best_nid2 = -1, best_sf = 0, best_pos = -1;
     for (int nid2 = 0; nid2 < 3; nid2++)
         for (int nid1 = 0; nid1 < 168; nid1++)
             for (int sf = 0; sf < 2; sf++) {
-                sss_seq(nid1, nid2, sf, re, im);
+                sss_seq(nid1, nid2, sf, s_re, s_im);
                 int p;
-                int64_t c = sss_correlate(s_iq, lo, hi, re, im, &p);
+                int64_t c = sss_correlate(s_iq, lo, hi, s_re, s_im, &p);
                 if (c > best) { best = c; best_nid1 = nid1; best_nid2 = nid2; best_sf = sf; best_pos = p; }
             }
 
     /* Baseline: mean peak of a few wrong groups in the same window. */
     int64_t base = 0;
     for (int g = 10; g < 40; g += 5) {
-        sss_seq(g, best_nid2, 0, re, im);
-        base += sss_correlate(s_iq, lo, hi, re, im, NULL);
+        sss_seq(g, best_nid2, 0, s_re, s_im);
+        base += sss_correlate(s_iq, lo, hi, s_re, s_im, NULL);
     }
     base /= 6;
     bool ok = best_nid1 >= 0 && best > 8 * base;
+    if (ok && out && out->nid2 >= 0 && best_nid2 != out->nid2) {
+        sdr5_dbg("sss nid2 mismatch: pss=%d sss=%d\n", out->nid2, best_nid2);
+        ok = false;
+    }
 
     sdr5_dbg("sss nid2=%d nid1=%d sf=%d pos=%d peak/base=%.1f ok=%d\n",
              best_nid2, best_nid1, best_sf, best_pos, (double)best / (double)(base + 1), (int)ok);
     if (out) {
-        out->nid2 = best_nid2;
+        /* NID2 comes from the PSS root and is authoritative: SSS only adds NID1.
+         * An earlier version overwrote nid2 with the SSS winner even when the SSS
+         * failed, which reported a wrong NID2 (2) next to a correct PSS (0). If the
+         * SSS winner disagrees with the PSS-derived NID2 the cell identity is
+         * inconsistent, so it is not accepted. */
         out->nid1 = ok ? best_nid1 : -1;
         out->sss_ok = ok;
-        if (ok) out->pci = 3 * best_nid1 + best_nid2;
+        if (ok) {
+            out->nid2 = best_nid2;
+            out->pci = 3 * best_nid1 + best_nid2;
+        }
     }
     return ok;
 }
@@ -324,6 +470,14 @@ bool sdr5_cell_scan(unsigned freq_mhz, unsigned gain, sdr5_cell_result_t *out) {
                               (int)(gain ? gain : 40));
     if (n <= 0) return false;
     sdr5_cell_find_pss(out);
-    if (out->sync_ok) sdr5_cell_find_sss(out);
+    if (out->sync_ok) {
+        /* Remove the board-to-board carrier offset before the SSS matched
+         * filter, or the ~8x Dirichlet loss drops the true SSS below the gate
+         * (see the CFO section above). */
+        int cfo = sdr5_cell_cfo_estimate(s_pss_peak);
+        sdr5_dbg("cfo est %d Hz (anchor %d root %d)\n", cfo, s_pss_peak, s_pss_root);
+        sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo);
+        sdr5_cell_find_sss(out);
+    }
     return true;
 }

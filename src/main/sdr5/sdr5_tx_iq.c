@@ -28,6 +28,7 @@ extern void phy_stop_tx_tone(uint32_t arg);
 #define TXDC_WORD_MASK 0x000fffffu
 
 #define TXIQ_CHUNK_MS 4  /* interrupt-free emit per chunk; then yield for TXIQ_GAP_MS */
+#define TXIQ_CHUNK_MAX_MS 6 /* upper bound for one interrupt-free chunk */
 #define TXIQ_GAP_MS   2
 
 static volatile bool running;
@@ -85,8 +86,23 @@ bool sdr5_tx_iq_start(unsigned mhz, const uint32_t *tab, unsigned n, unsigned ra
     step_cycles = 240000000u / rate_hz;
     words = tab;
     word_count = n;
-    chunk_samples = TXIQ_CHUNK_MS * rate_hz / 1000u;   /* samples emitted per chunk */
-    if (chunk_samples == 0) chunk_samples = 1;
+    /* Chunk boundaries must fall on WHOLE periods of the word table. The emitted
+     * waveform has to stay periodic in real time: with a 4 ms chunk running against a
+     * 5 ms / 15000-sample LTE table, the burst arrived chopped at a boundary that is
+     * not a multiple of its period, and the sync repetition vanished entirely (the
+     * PSS peak was ~2300x the mean but periodicity was ~0). Round the chunk to whole
+     * periods, preferring at least TXIQ_CHUNK_MS but never exceeding
+     * TXIQ_CHUNK_MAX_MS; a table longer than the cap emits one whole period per
+     * chunk, since breaking periodicity is worse than a longer masked section. */
+    unsigned want = TXIQ_CHUNK_MS * rate_hz / 1000u;
+    unsigned periods = want / n;
+    if (periods == 0) periods = 1;
+    chunk_samples = periods * n;
+    unsigned cap = TXIQ_CHUNK_MAX_MS * rate_hz / 1000u;
+    while (chunk_samples > cap && periods > 1) {
+        periods--;
+        chunk_samples = periods * n;
+    }
     running = true;
     active = true;
     if (xTaskCreate(txiq_task, "sdr5txiq", 2048, NULL, 6, NULL) != pdPASS) {

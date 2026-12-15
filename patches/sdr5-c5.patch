@@ -3446,10 +3446,10 @@ index 0000000..41d100b
 +void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_cell.c b/main/sdr5/sdr5_cell.c
 new file mode 100644
-index 0000000..5e207d7
+index 0000000..b692c84
 --- /dev/null
 +++ b/main/sdr5/sdr5_cell.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,483 @@
 +/*
 + * sdr5_cell.c — on-device LTE capture + PSS/SSS/MIB/SIB1 decode (Board A).
 + *
@@ -3469,6 +3469,7 @@ index 0000000..5e207d7
 +#include "freertos/FreeRTOS.h"
 +#include "sdr5_rx.h"
 +#include "sdr5_stream.h" /* sdr5_dbg */
++#include "sdr5_trig.h"   /* const Q15 sin/cos tables for the CFO de-rotation */
 +
 +/* rate_code -> sample rate in Msps (SDR_RATE_10M=3 ... SDR_RATE_80M=0). */
 +static int rate_to_mhz(unsigned rate_code) {
@@ -3533,7 +3534,16 @@ index 0000000..5e207d7
 +        for (unsigned i = 0; i < chunk; i++) {
 +            uint32_t w = s[i];
 +            s_iq[2 * captured + 2 * i]     = s10((int)w);          /* I */
-+            s_iq[2 * captured + 2 * i + 1] = s10((int)(w >> 10));  /* Q (stored -Q) */
++            /* Q: the dump's Q field arrives negated (RX-side convention). Negating it
++             * again here restores the true sign for the correlators. Measured with the
++             * board's own LTE burst, whose PSS root is known (u = 34): the detector's
++             * best correlation came out at root index 1 = u 29, and conjugation maps a
++             * Zadoff-Chu root u to 63 - u (63 - 34 = 29), i.e. the samples reaching the
++             * correlator were conjugated relative to the references. The emitter's Q
++             * inversion is already compensated in pack10(), so the waveform arrives
++             * analytic and only the dump's sign has to be undone. This fixes PSS root
++             * selection and SSS correlation together. */
++            s_iq[2 * captured + 2 * i + 1] = (int16_t)(-s10((int)(w >> 10)));  /* Q, true sign */
 +        }
 +        captured += (int)chunk;
 +    }
@@ -3550,6 +3560,11 @@ index 0000000..5e207d7
 +#define SSS_TW_MAX SDR5_CELL_TW_L
 +static const int16_t *s_tw_re = sdr5_cell_tw_re;
 +static const int16_t *s_tw_im = sdr5_cell_tw_im;
++/* Shared 667-sample scratch buffers. A 667-sample sequence will not fit the
++ * 8 KB task stack, so they live here (BSS). find_sss fills them with the SSS
++ * candidate; the CFO search reuses them for its derotated PSS reference (it
++ * runs first, and find_sss refills them before use, so they never overlap). */
++static int16_t s_re[SSS_TW_MAX], s_im[SSS_TW_MAX];
 +
 +/* ---------- Stage 1: PSS detection ---------- */
 +
@@ -3625,27 +3640,44 @@ index 0000000..5e207d7
 +        }
 +    }
 +
-+    /* Sanity: peak should stand well above the mean correlation power. */
 +    /* Two gates, because a lone correlation spike is not a cell:
 +     *   - the peak must stand well above the mean correlation power, and
-+     *   - the same root must recur exactly 5 ms later. LTE sends PSS once per
-+     *     half-frame, so periodicity at lag = rate * 5 ms is what separates a real
-+     *     cell from a burst of noise or a digital artifact. Verified on the host
-+     *     against the generated LTE burst (ratio 1.000) and on synthetic noise
-+     *     (no such second peak). */
++     *   - the same root must RECUR later in the capture. LTE sends PSS once per 5 ms
++     *     half-frame, so recurrence is what separates a cell from a noise burst or a
++     *     digital artifact.
++     *
++     * Recurrence is counted as CLUSTERS anywhere in a window after the peak, not at
++     * one exact lag. Measured with our own test emitter: its received period is the
++     * 5 ms table period plus the emitter's inter-chunk yield, and that gap jitters
++     * (tick + scheduling, observed 6.3 ms and 8.09 ms in different runs), so a
++     * single-lag check kept failing (best lag 8.2 ms once, 6.3 ms next, pow2 ~0 both
++     * times) even though the sync waveform itself was perfect. Counting strong peaks
++     * in a window is jitter-tolerant; a real cell puts exactly one cluster at 5 ms.
++     * Stride 8 keeps the extra pass cheap (~7 M operations). */
 +    int64_t mean = cnt ? sum / cnt : 0;
-+    int lag = s_rate_mhz * 5000; /* 5 ms in samples at this capture rate */
-+    bool periodic = false;
-+    int64_t pow2 = 0;
-+    if (maxpos >= 0 && maxpos + lag + s_sss_len <= n) {
-+        pow2 = pss_pow_at(maxpos + lag, s_pss_root);
-+        periodic = pow2 > maxpow / 4;
++    int clusters = 0;
++    int cluster_pos = -1;
++    int64_t cluster_pow = 0;   /* strongest repeated correlation peak */
++    if (maxpos >= 0) {
++        int lo = maxpos + s_rate_mhz * 3500;   /* >= 3.5 ms after the peak */
++        int hi = maxpos + s_rate_mhz * 12000;  /* <= 12 ms after the peak */
++        if (hi > n - s_sss_len) hi = n - s_sss_len;
++        const int gap = s_rate_mhz * 1500;     /* 1.5 ms apart = different transmissions */
++        int last = lo - gap;
++        for (int p = lo; p <= hi; p += 8) {
++            int64_t p2 = pss_pow_at(p, s_pss_root);
++            if (p2 <= maxpow / 4) continue;
++            if (p - last > gap) { clusters++; last = p; }
++            if (p2 > cluster_pow) { cluster_pow = p2; cluster_pos = p; }
++        }
 +    }
++    bool periodic = clusters >= 1;
 +    bool found = maxpow > 16 * mean && maxpow > 1000 && periodic;
 +
-+    sdr5_dbg("pss peak=%lld mean=%lld pos=%d root=%d lag2=%lld periodic=%d found=%d\n",
-+             (long long)maxpow, (long long)mean, maxpos, s_pss_root,
-+             (long long)pow2, (int)periodic, (int)found);
++    sdr5_dbg("pss peak=%lld mean=%lld pos=%d root=%d clusters=%d cpos=%d clag=%uus cpow=%lld found=%d\n",
++             (long long)maxpow, (long long)mean, maxpos, s_pss_root, clusters, cluster_pos,
++             cluster_pos >= 0 ? (unsigned)((cluster_pos - maxpos) / (unsigned)s_rate_mhz) : 0u,
++             (long long)cluster_pow, (int)found);
 +    s_pss_peak = maxpos;
 +    if (out) {
 +        out->sync_ok = found;
@@ -3656,6 +3688,100 @@ index 0000000..5e207d7
 +        out->nid2 = found ? 2 - s_pss_root : -1;
 +    }
 +    return found;
++}
++
++/* ---- Carrier frequency offset (CFO) estimation and correction ------------
++ * The two boards run independent crystals. At 2.5 GHz a mere ~14 ppm mismatch
++ * is a ~35 kHz carrier offset; over one 667-sample (66.7 us) sync symbol that
++ * is several full phase turns. The SSS matched filter (a 667-tap correlation)
++ * loses ~8x to that (Dirichlet-kernel sinc loss), which is exactly why the
++ * board's own LTE burst - a perfect PSS, correct NID2 - reported peak/base
++ * only 3.2 against the 8x gate. The PSS survives because its gate (16x mean)
++ * is more lenient, so frame timing is fine; only the SSS needs the offset
++ * removed.
++ *
++ * The offset is estimated by sliding the SAME non-conjugate PSS correlation
++ * find_pss uses (valid at the detected root for every NID2) over a small
++ * position window and a frequency grid. The position slide matters: with a
++ * large offset find_pss's peak can sit tens of samples off the true symbol,
++ * and a fixed-window estimate then locks onto a Dirichlet alias (measured on
++ * the test burst: -3.8 kHz instead of the true -34 kHz). All DSP below is
++ * integer; the sin/cos tables live in sdr5_trig.h as const flash arrays (the
++ * C5 BSS guard leaves almost no internal-RAM headroom for new statics). */
++
++/* Power of the non-conjugate PSS correlation at one position against a
++ * pre-derotated reference. Same arithmetic as the coarse PSS pass. */
++static int64_t cfo_corr(int p, const int16_t *gre, const int16_t *gim) {
++    int64_t ar = 0, ai = 0;
++    for (int k = 0; k < s_sss_len; k++) {
++        int16_t x = s_iq[2 * (p + k)], y = s_iq[2 * (p + k) + 1];
++        ar += (int64_t)x * gre[k] - (int64_t)y * gim[k];
++        ai += (int64_t)x * gim[k] + (int64_t)y * gre[k];
++    }
++    return ar * ar + ai * ai;
++}
++
++/* gre/gim = pss_ref[detected root] derotated by hz (Q32 phase accumulator +
++ * 256-entry Q15 tables). der = exp(-j*2*pi*hz*k/FS) = c - j*s. */
++static void cfo_build_ref(int hz, int16_t *gre, int16_t *gim) {
++    const int16_t *re = s_pss_ref_re[s_pss_root], *im = s_pss_ref_im[s_pss_root];
++    const int64_t den = (int64_t)s_rate_mhz * 1000000LL;
++    uint32_t dphi = (uint32_t)(((int64_t)hz * 4294967296LL) / den);
++    uint32_t phase = 0;
++    for (int k = 0; k < s_sss_len; k++) {
++        uint32_t idx = phase >> 24;
++        int32_t c = sdr5_cos[idx], s = sdr5_sin[idx];
++        gre[k] = (int16_t)(((int32_t)re[k] * c + (int32_t)im[k] * s) >> 15);
++        gim[k] = (int16_t)(((int32_t)im[k] * c - (int32_t)re[k] * s) >> 15);
++        phase += dphi;
++    }
++}
++
++/* Estimate the carrier offset in Hz. anchor = the PSS peak find_pss reported. */
++static int sdr5_cell_cfo_estimate(int anchor) {
++    int best_hz = 0, best_pos = anchor;
++    int64_t best = 0;
++    /* Coarse: -120..+120 kHz in 2 kHz steps (the matched-filter main lobe is
++     * +-FS/L = +-15 kHz wide, so 2 kHz never skips the peak), positions
++     * anchor+-96 in steps of 4. +-120 kHz covers ~20 ppm at 6 GHz. */
++    for (int hz = -120000; hz <= 120000; hz += 2000) {
++        cfo_build_ref(hz, s_re, s_im);
++        for (int p = anchor - 96; p <= anchor + 96; p += 4) {
++            if (p < 0 || p + s_sss_len > s_n) continue;
++            int64_t pw = cfo_corr(p, s_re, s_im);
++            if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
++        }
++    }
++    /* Fine: +-2 kHz in 200 Hz steps, position best_pos+-6 in steps of 2. */
++    for (int hz = best_hz - 2000; hz <= best_hz + 2000; hz += 200) {
++        cfo_build_ref(hz, s_re, s_im);
++        for (int p = best_pos - 6; p <= best_pos + 6; p += 2) {
++            if (p < 0 || p + s_sss_len > s_n) continue;
++            int64_t pw = cfo_corr(p, s_re, s_im);
++            if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
++        }
++    }
++    return best_hz;
++}
++
++/* De-rotate samples [start, start+len) of s_iq in place by hz. The SSS
++ * correlator is phase-invariant, so the phase reference (here 0 at `start`)
++ * does not matter - only that the ramp is removed. */
++static void sdr5_cell_derotate(int start, int len, int hz) {
++    if (start < 0) { len += start; start = 0; }
++    if (len > s_n - start) len = s_n - start;
++    const int64_t den = (int64_t)s_rate_mhz * 1000000LL;
++    uint32_t dphi = (uint32_t)(((int64_t)hz * 4294967296LL) / den);
++    uint32_t phase = 0;
++    for (int i = 0; i < len; i++) {
++        int n = start + i;
++        uint32_t idx = phase >> 24;
++        int32_t c = sdr5_cos[idx], s = sdr5_sin[idx];
++        int16_t x = s_iq[2 * n], y = s_iq[2 * n + 1];
++        s_iq[2 * n]     = (int16_t)(((int32_t)x * c + (int32_t)y * s) >> 15);
++        s_iq[2 * n + 1] = (int16_t)(((int32_t)y * c - (int32_t)x * s) >> 15);
++        phase += dphi;
++    }
 +}
 +
 +/* ---- Stage 2: SSS (full PCI) -------------------------------------------- */
@@ -3702,7 +3828,18 @@ index 0000000..5e207d7
 +}
 +
 +/* Correlate the captured IQ with one SSS (len samples) over a window; return
-+ * the best |power| (int64) and its absolute position. */
++ * the best |power| (int64) and its absolute position.
++ *
++ * NON-CONJUGATE (sum z*ref, same arithmetic as the PSS pass) - this matters.
++ * sdr5_cell_capture stores s_iq = I - j*Q_raw, i.e. the CONJUGATE of the
++ * received baseband (the capture negates Q; see the s10()/IQ extraction above).
++ * A conjugate matched filter (sum z*conj(ref)) is only correct for the raw
++ * (non-conjugated) signal, so on this buffer it correlates conj(sss) against
++ * conj(ref) and picks the wrong group. Measured end-to-end on a synthetic burst
++ * with the board's real ~34 kHz offset: conjugate SSS returned nid1=17 (ratio
++ * 2.9, rejected), non-conjugate returns nid1=70 (ratio 13.7, PCI 210). The PSS
++ * pass was already non-conjugate, which is why PSS locked (u=34) while SSS
++ * never did - the two stages disagreed on conjugation. */
 +static int64_t sss_correlate(const int16_t *iq, int lo, int hi,
 +                             const int16_t *re, const int16_t *im, int *pos) {
 +    int64_t best = 0; int bp = -1;
@@ -3710,8 +3847,8 @@ index 0000000..5e207d7
 +        int64_t ar = 0, ai = 0;
 +        for (int k = 0; k < s_sss_len; k++) {
 +            int16_t x = iq[2 * (p + k)], y = iq[2 * (p + k) + 1];
-+            ar += (int64_t)x * re[k] + (int64_t)y * im[k];
-+            ai += (int64_t)y * re[k] - (int64_t)x * im[k];
++            ar += (int64_t)x * re[k] - (int64_t)y * im[k];
++            ai += (int64_t)x * im[k] + (int64_t)y * re[k];
 +        }
 +        int64_t c = ar * ar / s_sss_len + ai * ai / s_sss_len; /* normalise by length */
 +        if (c > best) { best = c; bp = p; }
@@ -3730,35 +3867,44 @@ index 0000000..5e207d7
 +    int hi = center + 100; if (hi > n - s_sss_len) hi = n - s_sss_len;
 +    if (hi <= lo) return false;
 +
-+    /* Static buffers: a 667-sample sequence won't fit the 8 KB task stack. */
-+    static int16_t re[SSS_TW_MAX], im[SSS_TW_MAX];
 +    /* Search all (nid1, nid2, subframe) -- the SSS is specific to the PCI. */
 +    int64_t best = 0; int best_nid1 = -1, best_nid2 = -1, best_sf = 0, best_pos = -1;
 +    for (int nid2 = 0; nid2 < 3; nid2++)
 +        for (int nid1 = 0; nid1 < 168; nid1++)
 +            for (int sf = 0; sf < 2; sf++) {
-+                sss_seq(nid1, nid2, sf, re, im);
++                sss_seq(nid1, nid2, sf, s_re, s_im);
 +                int p;
-+                int64_t c = sss_correlate(s_iq, lo, hi, re, im, &p);
++                int64_t c = sss_correlate(s_iq, lo, hi, s_re, s_im, &p);
 +                if (c > best) { best = c; best_nid1 = nid1; best_nid2 = nid2; best_sf = sf; best_pos = p; }
 +            }
 +
 +    /* Baseline: mean peak of a few wrong groups in the same window. */
 +    int64_t base = 0;
 +    for (int g = 10; g < 40; g += 5) {
-+        sss_seq(g, best_nid2, 0, re, im);
-+        base += sss_correlate(s_iq, lo, hi, re, im, NULL);
++        sss_seq(g, best_nid2, 0, s_re, s_im);
++        base += sss_correlate(s_iq, lo, hi, s_re, s_im, NULL);
 +    }
 +    base /= 6;
 +    bool ok = best_nid1 >= 0 && best > 8 * base;
++    if (ok && out && out->nid2 >= 0 && best_nid2 != out->nid2) {
++        sdr5_dbg("sss nid2 mismatch: pss=%d sss=%d\n", out->nid2, best_nid2);
++        ok = false;
++    }
 +
 +    sdr5_dbg("sss nid2=%d nid1=%d sf=%d pos=%d peak/base=%.1f ok=%d\n",
 +             best_nid2, best_nid1, best_sf, best_pos, (double)best / (double)(base + 1), (int)ok);
 +    if (out) {
-+        out->nid2 = best_nid2;
++        /* NID2 comes from the PSS root and is authoritative: SSS only adds NID1.
++         * An earlier version overwrote nid2 with the SSS winner even when the SSS
++         * failed, which reported a wrong NID2 (2) next to a correct PSS (0). If the
++         * SSS winner disagrees with the PSS-derived NID2 the cell identity is
++         * inconsistent, so it is not accepted. */
 +        out->nid1 = ok ? best_nid1 : -1;
 +        out->sss_ok = ok;
-+        if (ok) out->pci = 3 * best_nid1 + best_nid2;
++        if (ok) {
++            out->nid2 = best_nid2;
++            out->pci = 3 * best_nid1 + best_nid2;
++        }
 +    }
 +    return ok;
 +}
@@ -3776,7 +3922,15 @@ index 0000000..5e207d7
 +                              (int)(gain ? gain : 40));
 +    if (n <= 0) return false;
 +    sdr5_cell_find_pss(out);
-+    if (out->sync_ok) sdr5_cell_find_sss(out);
++    if (out->sync_ok) {
++        /* Remove the board-to-board carrier offset before the SSS matched
++         * filter, or the ~8x Dirichlet loss drops the true SSS below the gate
++         * (see the CFO section above). */
++        int cfo = sdr5_cell_cfo_estimate(s_pss_peak);
++        sdr5_dbg("cfo est %d Hz (anchor %d root %d)\n", cfo, s_pss_peak, s_pss_root);
++        sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo);
++        sdr5_cell_find_sss(out);
++    }
 +    return true;
 +}
 diff --git a/main/sdr5/sdr5_cell.h b/main/sdr5/sdr5_cell.h
@@ -11342,6 +11496,91 @@ index 0000000..f94701e
 +/* Write a message straight to the USB console (the native Serial/JTAG port).
 + * Reliable: bypasses the log component entirely. For diagnostics. */
 +void sdr5_dbg(const char *fmt, ...);
+diff --git a/main/sdr5/sdr5_trig.h b/main/sdr5/sdr5_trig.h
+new file mode 100644
+index 0000000..9f76701
+--- /dev/null
++++ b/main/sdr5/sdr5_trig.h
+@@ -0,0 +1,79 @@
++/* GENERATED by tools/gen_trig.py - do not edit by hand.
++ * Q15 sin/cos tables (256 entries, 1.4 deg steps) for the cellular
++ * CFO de-rotation in sdr5_cell.c. const => lives in flash, not BSS. */
++#ifndef SDR5_TRIG_H
++#define SDR5_TRIG_H
++
++#include <stdint.h>
++
++static const int16_t sdr5_cos[256] = {
++     32767,  32757,  32728,  32678,  32609,  32521,  32412,  32285,
++     32137,  31971,  31785,  31580,  31356,  31113,  30852,  30571,
++     30273,  29956,  29621,  29268,  28898,  28510,  28105,  27683,
++     27245,  26790,  26319,  25832,  25329,  24811,  24279,  23731,
++     23170,  22594,  22005,  21403,  20787,  20159,  19519,  18868,
++     18204,  17530,  16846,  16151,  15446,  14732,  14010,  13279,
++     12539,  11793,  11039,  10278,   9512,   8739,   7962,   7179,
++      6393,   5602,   4808,   4011,   3212,   2410,   1608,    804,
++         0,   -804,  -1608,  -2410,  -3212,  -4011,  -4808,  -5602,
++     -6393,  -7179,  -7962,  -8739,  -9512, -10278, -11039, -11793,
++    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530,
++    -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
++    -23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790,
++    -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
++    -30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971,
++    -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
++    -32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285,
++    -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
++    -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683,
++    -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
++    -23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868,
++    -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
++    -12539, -11793, -11039, -10278,  -9512,  -8739,  -7962,  -7179,
++     -6393,  -5602,  -4808,  -4011,  -3212,  -2410,  -1608,   -804,
++         0,    804,   1608,   2410,   3212,   4011,   4808,   5602,
++      6393,   7179,   7962,   8739,   9512,  10278,  11039,  11793,
++     12539,  13279,  14010,  14732,  15446,  16151,  16846,  17530,
++     18204,  18868,  19519,  20159,  20787,  21403,  22005,  22594,
++     23170,  23731,  24279,  24811,  25329,  25832,  26319,  26790,
++     27245,  27683,  28105,  28510,  28898,  29268,  29621,  29956,
++     30273,  30571,  30852,  31113,  31356,  31580,  31785,  31971,
++     32137,  32285,  32412,  32521,  32609,  32678,  32728,  32757,
++};
++
++static const int16_t sdr5_sin[256] = {
++         0,    804,   1608,   2410,   3212,   4011,   4808,   5602,
++      6393,   7179,   7962,   8739,   9512,  10278,  11039,  11793,
++     12539,  13279,  14010,  14732,  15446,  16151,  16846,  17530,
++     18204,  18868,  19519,  20159,  20787,  21403,  22005,  22594,
++     23170,  23731,  24279,  24811,  25329,  25832,  26319,  26790,
++     27245,  27683,  28105,  28510,  28898,  29268,  29621,  29956,
++     30273,  30571,  30852,  31113,  31356,  31580,  31785,  31971,
++     32137,  32285,  32412,  32521,  32609,  32678,  32728,  32757,
++     32767,  32757,  32728,  32678,  32609,  32521,  32412,  32285,
++     32137,  31971,  31785,  31580,  31356,  31113,  30852,  30571,
++     30273,  29956,  29621,  29268,  28898,  28510,  28105,  27683,
++     27245,  26790,  26319,  25832,  25329,  24811,  24279,  23731,
++     23170,  22594,  22005,  21403,  20787,  20159,  19519,  18868,
++     18204,  17530,  16846,  16151,  15446,  14732,  14010,  13279,
++     12539,  11793,  11039,  10278,   9512,   8739,   7962,   7179,
++      6393,   5602,   4808,   4011,   3212,   2410,   1608,    804,
++         0,   -804,  -1608,  -2410,  -3212,  -4011,  -4808,  -5602,
++     -6393,  -7179,  -7962,  -8739,  -9512, -10278, -11039, -11793,
++    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530,
++    -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
++    -23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790,
++    -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
++    -30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971,
++    -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
++    -32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285,
++    -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
++    -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683,
++    -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
++    -23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868,
++    -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
++    -12539, -11793, -11039, -10278,  -9512,  -8739,  -7962,  -7179,
++     -6393,  -5602,  -4808,  -4011,  -3212,  -2410,  -1608,   -804,
++};
++
++#endif  /* SDR5_TRIG_H */
 diff --git a/main/sdr5/sdr5_tx.c b/main/sdr5/sdr5_tx.c
 new file mode 100644
 index 0000000..3a48922
@@ -11596,10 +11835,10 @@ index 0000000..48a8563
 +void sdr5_tx_chain_off(unsigned mhz);
 diff --git a/main/sdr5/sdr5_tx_iq.c b/main/sdr5/sdr5_tx_iq.c
 new file mode 100644
-index 0000000..8813cdc
+index 0000000..ff894ad
 --- /dev/null
 +++ b/main/sdr5/sdr5_tx_iq.c
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,188 @@
 +/* CPU-paced I/Q transmit on the ESP32-C5. See sdr5_tx_iq.h for how the injection
 + * was found and what each register does.
 + */
@@ -11630,6 +11869,7 @@ index 0000000..8813cdc
 +#define TXDC_WORD_MASK 0x000fffffu
 +
 +#define TXIQ_CHUNK_MS 4  /* interrupt-free emit per chunk; then yield for TXIQ_GAP_MS */
++#define TXIQ_CHUNK_MAX_MS 6 /* upper bound for one interrupt-free chunk */
 +#define TXIQ_GAP_MS   2
 +
 +static volatile bool running;
@@ -11687,8 +11927,23 @@ index 0000000..8813cdc
 +    step_cycles = 240000000u / rate_hz;
 +    words = tab;
 +    word_count = n;
-+    chunk_samples = TXIQ_CHUNK_MS * rate_hz / 1000u;   /* samples emitted per chunk */
-+    if (chunk_samples == 0) chunk_samples = 1;
++    /* Chunk boundaries must fall on WHOLE periods of the word table. The emitted
++     * waveform has to stay periodic in real time: with a 4 ms chunk running against a
++     * 5 ms / 15000-sample LTE table, the burst arrived chopped at a boundary that is
++     * not a multiple of its period, and the sync repetition vanished entirely (the
++     * PSS peak was ~2300x the mean but periodicity was ~0). Round the chunk to whole
++     * periods, preferring at least TXIQ_CHUNK_MS but never exceeding
++     * TXIQ_CHUNK_MAX_MS; a table longer than the cap emits one whole period per
++     * chunk, since breaking periodicity is worse than a longer masked section. */
++    unsigned want = TXIQ_CHUNK_MS * rate_hz / 1000u;
++    unsigned periods = want / n;
++    if (periods == 0) periods = 1;
++    chunk_samples = periods * n;
++    unsigned cap = TXIQ_CHUNK_MAX_MS * rate_hz / 1000u;
++    while (chunk_samples > cap && periods > 1) {
++        periods--;
++        chunk_samples = periods * n;
++    }
 +    running = true;
 +    active = true;
 +    if (xTaskCreate(txiq_task, "sdr5txiq", 2048, NULL, 6, NULL) != pdPASS) {
@@ -11857,7 +12112,7 @@ index 0000000..c44c16d
 +unsigned sdr5_tx_iq_build_dc(uint32_t *out, unsigned cap, int i, int q);
 diff --git a/main/sdr5/sdr5_tx_lte.h b/main/sdr5/sdr5_tx_lte.h
 new file mode 100644
-index 0000000..019750b
+index 0000000..cd198aa
 --- /dev/null
 +++ b/main/sdr5/sdr5_tx_lte.h
 @@ -0,0 +1,1895 @@
@@ -11866,7 +12121,7 @@ index 0000000..019750b
 + * normal cyclic prefix. SSS = symbol 5, PSS = symbol 6 (last symbol of slot 0):
 + *   PSS root u = 34 (NID2 = 0), SSS NID1 = 70 -> PCI 210.
 + * Block is 5 ms (15000 samples), so repeating it puts PSS/SSS every 5 ms.
-+ * Peak amplitude baked at 30 LSB of 10-bit; the DAC is at full scale on the
++ * Peak amplitude baked at 60 LSB of 10-bit; the DAC is at full scale on the
 + * paced TX path, so these values are the emitted power. Q is negated because
 + * the TX path inverts Q (measured). Received at 10 Msps the sync symbol is 667
 + * samples and the period 50000 samples, matching sdr5_cell_tw.h. Const -> flash. */
@@ -12013,60 +12268,60 @@ index 0000000..019750b
 +    0,0,0,0,0,0,0,0,
 +    0,0,0,0,0,0,0,0,
 +    0,0,0,0,0,0,0,0,
-+    1047554,0,2045,3068,3069,2049,1028,1047556,
-+    1047552,1047547,1047547,1047554,1047566,25,30,25,
-+    1038,1026,3067,3067,1024,1028,1047556,1046529,
-+    1047549,1047548,1048573,0,1026,2049,3071,2045,
-+    1021,1048575,1047553,2,1025,2047,3070,2047,
-+    0,1047553,1046529,1046528,1047551,1048574,2046,3070,
-+    3070,3070,2046,0,2,3,1047555,1047553,
-+    1048574,1048573,1048572,1048573,1023,1024,2048,2048,
-+    2048,1024,0,1047552,1046528,1047551,1048575,0,
-+    1024,1024,2047,1022,1048574,1048575,1047552,0,
-+    1024,3071,3071,3071,0,1047553,1046530,1046529,
-+    1046528,1048575,1022,1021,2045,2045,2046,1024,
-+    1025,1027,1027,1,1048575,1047550,1047550,1047550,
-+    1048575,0,1024,3071,3071,2047,1023,1047552,
-+    1047552,1047552,0,1024,1024,1024,1023,1048575,
-+    1047551,1047551,1047552,0,2047,3070,3070,3070,
-+    2047,1,1047555,1047555,1047553,1047552,1048574,1048573,
-+    1048573,1021,1022,2047,2048,2049,2050,1025,
-+    0,1047551,1047551,1047551,1047552,0,1024,2047,
-+    2046,1022,1048575,1047552,1047552,0,2047,3071,
-+    2048,1024,0,1047552,1046528,1046528,1046528,1047552,
-+    1023,2045,2044,2045,2046,1025,1027,3,
-+    2,0,1048574,1047550,1047550,1047550,1048574,2046,
-+    3071,2048,2049,1025,0,1048575,1047550,1048575,
-+    1047553,2,1025,2047,1021,1048573,1047551,1046529,
-+    1047554,0,2045,3068,3069,2049,1028,1047556,
-+    1047552,1047547,1047547,1047554,1047566,25,1017,1033218,
-+    1026060,1031187,1044502,10261,16404,12308,22,1036311,
-+    1030162,1034249,1045501,7154,12270,7154,1045501,1034249,
-+    1030162,1036311,22,12308,16404,10261,1044502,1031187,
-+    1026060,1033218,1017,15348,20469,13304,1046523,1032189,
-+    1025023,1027077,1034254,1040406,1040409,1035281,1029121,1029106,
-+    1036268,1047539,9218,15374,16400,14343,12280,10221,
-+    7145,1004,1043439,1038318,1039340,1048556,14321,24571,
-+    25604,16391,1027,1036286,1030142,1033221,1044495,7191,
-+    14360,17428,16400,13329,10261,4118,1044496,1035269,
-+    1032187,1036280,1047551,14345,25613,27654,20472,8170,
-+    1047524,1046503,5102,15346,21491,20469,13308,6153,
-+    3092,5142,9225,11253,7140,1046498,1037295,1029121,
-+    1027084,1028104,1032184,1036265,1040357,1047535,8191,15371,
-+    20492,17411,9207,1045487,1034224,1029112,1029122,1032201,
-+    1034252,1032201,1029122,1029112,1034224,1045487,9207,17411,
-+    20492,15371,8191,1047535,1040357,1036265,1032184,1028104,
-+    1027084,1029121,1037295,1046498,7140,11253,9225,5142,
-+    3092,6153,13308,20469,21491,15346,5102,1046503,
-+    1047524,8170,20472,27654,25613,14345,1047551,1036280,
-+    1032187,1035269,1044496,4118,10261,13329,16400,17428,
-+    14360,7191,1044495,1033221,1030142,1036286,1027,16391,
-+    25604,24571,14321,1048556,1039340,1038318,1043439,1004,
-+    7145,10221,12280,14343,16400,15374,9218,1047539,
-+    1036268,1029106,1029121,1035281,1040409,1040406,1034254,1027077,
-+    1025023,1032189,1046523,13304,20469,15348,1017,1033218,
-+    1026060,1031187,1044502,10261,16404,12308,22,1036311,
-+    1030162,1034249,1045501,7154,0,0,0,0,
++    1046542,1035283,1036311,1042457,1045529,1041429,1033230,1027075,
++    1033207,1048560,21488,36857,37895,23572,25,1025044,
++    1010695,1013753,1029104,2032,17399,21507,15374,7189,
++    3097,6169,12311,13331,2062,1030153,1006598,992260,
++    993283,1005569,1023997,1038328,1046518,2041,3072,2055,
++    1045514,1030148,1011703,994281,988130,998376,1019897,1042447,
++    10271,17444,19482,20487,22512,23516,19408,12240,
++    6107,6127,12294,20503,23579,16399,5113,1043428,
++    1041374,1045484,3080,8226,9260,9247,11265,12260,
++    4054,1033179,1008618,990196,990191,1011678,1040333,9164,
++    2015,1025022,997403,992293,1013788,1034,29695,31749,
++    12313,1034283,1017903,1019936,1032196,1041388,1038307,1029099,
++    1025019,1034244,7168,26611,30693,20451,5100,1044477,
++    1045515,2065,3088,1043469,1031181,1026066,1032214,1047575,
++    10258,10251,8,1038347,1038354,1047,16406,22546,
++    17421,5133,1045520,1046545,3083,6141,1045484,1030115,
++    1019877,1023987,1041408,14340,25595,21483,12259,9196,
++    16388,28704,30767,14379,1036313,1016837,1020927,1047562,
++    34844,56357,51227,25598,1048543,1041356,10189,38878,
++    60399,60404,41962,17371,1046486,1038308,1037313,1039391,
++    1039404,1040418,1045512,5100,9182,7140,1045497,1032207,
++    1025051,1028119,1036294,1044463,1044443,1038288,1031120,1027036,
++    1028080,1028103,1029146,1031204,1038367,6159,30713,52200,
++    62434,56297,38903,18436,3082,1046535,1045504,1048569,
++    4086,12280,26621,43009,55299,56324,41990,18441,
++    1046542,1035283,1036311,1042457,1045529,1041429,1033230,1027075,
++    1033207,1048560,21488,36857,37895,23572,1010,1018884,
++    1004568,1013799,1040428,19498,32807,24616,1068,1024045,
++    1011749,1018898,1041401,14309,23517,14309,1041401,1018898,
++    1011749,1024045,1068,24616,32807,19498,1040428,1013799,
++    1004568,1018884,1010,29673,38890,24561,1043447,1013754,
++    1000446,1004553,1020955,1033261,1033265,1021985,1009666,1009636,
++    1022936,1045478,17411,30748,32800,27661,23536,18394,
++    12243,2008,1036253,1027036,1030103,1048535,26595,49143,
++    51208,32781,2054,1022972,1010684,1017865,1039390,14381,
++    29743,34856,32801,27682,19498,8236,1040417,1022986,
++    1014774,1022961,1046526,27665,50201,54285,39920,15317,
++    1045448,1043406,10203,29668,41958,39913,26615,11281,
++    6185,10284,17427,21482,12232,1043396,1023966,1009667,
++    1004568,1007631,1014768,1021906,1031114,1044446,14334,30742,
++    40984,35846,18414,1041375,1019872,1009648,1009667,1015826,
++    1018904,1015826,1009667,1009648,1019872,1041375,18414,35846,
++    40984,30742,14334,1044446,1031114,1021906,1014768,1007631,
++    1004568,1009667,1023966,1043396,12232,21482,17427,10284,
++    6185,11281,26615,39913,41958,29668,10203,1043406,
++    1045448,15317,39920,54285,50201,27665,1046526,1022961,
++    1014774,1022986,1040417,8236,19498,27682,32801,34856,
++    29743,14381,1039390,1017865,1010684,1022972,2054,32781,
++    51208,49143,26595,1048535,1030103,1027036,1036253,2008,
++    12243,18394,23536,27661,32800,30748,17411,1045478,
++    1022936,1009636,1009666,1021985,1033265,1033261,1020955,1004553,
++    1000446,1013754,1043447,24561,38890,29673,1010,1018884,
++    1004568,1013799,1040428,19498,32807,24616,1068,1024045,
++    1011749,1018898,1041401,14309,0,0,0,0,
 +    0,0,0,0,0,0,0,0,
 +    0,0,0,0,0,0,0,0,
 +    0,0,0,0,0,0,0,0,

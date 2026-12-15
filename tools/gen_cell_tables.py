@@ -46,25 +46,31 @@ def pss_values(u):
     return [x[k + 31] for k in KS]
 
 
-def mseq(init, taps, length):
-    """m-sequence from a shift register; taps count from the current output."""
-    x = list(init)
-    out = []
-    for _ in range(length):
-        out.append(x[0])
-        bit = 0
-        for t in taps:
-            bit ^= x[t]
-        x = x[1:] + [bit]
-    return out
+def mseq31(offsets):
+    """Length-31 m-sequence as defined in 36.211: a 5-stage register with
+    x(n) = XOR of x(n-k) for k in offsets, initial state x(0..3)=0, x(4)=1.
+    Returns +-1 (0 -> +1, 1 -> -1). NOTE: an earlier version here ran the feedback
+    through a 31-long register (bit = x[0]^x[t]) - that is a degree-31 LFSR with
+    period 2^31-1, not the spec's 5-stage sequence, so every SSS value it produced
+    was wrong. Measured consequence: the board's own LTE burst had a perfect PSS
+    (root u=34 found, periodicity ok) but no SSS matched any of the 168 groups
+    (best/median only 1.3) - the transmitted SSS simply was not an LTE SSS."""
+    x = [0, 0, 0, 0, 1]
+    for n in range(5, 31):
+        b = 0
+        for k in offsets:
+            b ^= x[n - k]
+        x.append(b)
+    return [1 - 2 * v for v in x]
 
 
 def sss_values(nid1, nid2, sub5=False):
-    """SSS (36.211 6.11.3.3): interleaved BPSK pairs, ascending k order."""
-    INIT = [0, 0, 0, 0, 1] + [0] * 26
-    s = [1 - 2 * v for v in mseq(INIT, [0, 3], 31)]      # x0
-    c = [1 - 2 * v for v in mseq(INIT, [0, 2], 31)]      # x1
-    z = [1 - 2 * v for v in mseq(INIT, [0, 1, 3], 31)]   # x2
+    """SSS (36.211 6.11.2): interleaved BPSK pairs, ascending k order.
+    s: x(n)=x(n-3)+x(n-5); c: x(n)=x(n-2)+x(n-5); z: x(n)=x(n-1)+x(n-3)+x(n-4)+x(n-5)
+    (identical to the firmware's sss_init, so TX and RX agree)."""
+    s = mseq31([3, 5])
+    c = mseq31([2, 5])
+    z = mseq31([1, 3, 4, 5])
     qp = nid1 // 30
     q = (nid1 + qp * (qp + 1) // 2) // 30
     mp = nid1 + q * (q + 1) // 2

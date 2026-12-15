@@ -23,13 +23,16 @@ Why these numbers:
     emitted RF spectrum matches the intended one. Amplitude is baked in: the DAC runs
     at full scale on this path, so the LSB values are the emitted power (measured:
     60 LSB tone = -45.4 dBFS, 250 LSB = -4.3 dBFS at the receiver's scale top). The
-    symbols are scaled to a peak of AMP LSB (default 30), below the CW tone's level.
+    symbols are scaled to a peak of AMP LSB (default 60). Measured with peak 30 the
+    burst's subcarriers landed at ~-54 dBFS at the receiver (floor ~-63), which is
+    thin margin for on-device correlation; 60 LSB puts them near the CW tone's
+    ~-45 dBFS, still far below the scale top (250 LSB = -4.3 dBFS).
 
 Usage: gen_lte_tx.py [out.h] [peak_lsb]
 """
 import cmath, math, sys
 
-AMP = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+AMP = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 OUT = sys.argv[1] if len(sys.argv) > 1 else "src/main/sdr5/sdr5_tx_lte.h"
 RATE = 3_000_000
 FFT = 200                 # 3e6 / 200 = 15 kHz exactly
@@ -49,24 +52,25 @@ def pss_zc(u, length=63):
                     math.sin(-math.pi * u * n * (n + 1) / length)) for n in range(length)]
 
 
-def mseq(init, taps, length):
-    x = list(init)
-    out = []
-    for _ in range(length):
-        out.append(x[0])
-        bit = 0
-        for t in taps:
-            bit ^= x[t]
-        x = x[1:] + [bit]
-    return out
+def mseq31(offsets):
+    """Length-31 m-sequence exactly as 36.211 defines it: 5-stage register,
+    x(n) = XOR of x(n-k) for k in offsets, initial x(0..3)=0, x(4)=1 -> +-1.
+    Matches the firmware's sss_init. (An earlier version used a 31-long register with
+    feedback x[0]^x[t], i.e. a degree-31 LFSR, so the burst's SSS was not an LTE SSS.)"""
+    x = [0, 0, 0, 0, 1]
+    for n in range(5, 31):
+        b = 0
+        for k in offsets:
+            b ^= x[n - k]
+        x.append(b)
+    return [1 - 2 * v for v in x]
 
 
 def sss_values(nid1, nid2, sub5=False):
-    """SSS (36.211 6.11.3.3) as 62 BPSK values in ascending subcarrier order."""
-    INIT = [0, 0, 0, 0, 1] + [0] * 26
-    s = [1 - 2 * v for v in mseq(INIT, [0, 3], 31)]
-    c = [1 - 2 * v for v in mseq(INIT, [0, 2], 31)]
-    z = [1 - 2 * v for v in mseq(INIT, [0, 1, 3], 31)]
+    """SSS (36.211 6.11.2) as 62 BPSK values in ascending subcarrier order."""
+    s = mseq31([3, 5])
+    c = mseq31([2, 5])
+    z = mseq31([1, 3, 4, 5])
     qp = nid1 // 30
     q = (nid1 + qp * (qp + 1) // 2) // 30
     mp = nid1 + q * (q + 1) // 2
