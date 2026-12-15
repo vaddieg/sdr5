@@ -200,6 +200,12 @@ same port — console logs are readable there, useful for `pss peak=… periodic
   there is no global `gpio_deep_sleep_hold_en()`), and `gpio_hold_dis()` them at
   init because config writes to a held pad are silently ignored.
 * Single captures are not evidence; instrumentation via `--wrap`, never edit the PHY blob.
+* **A Wi-Fi scan can _find_ networks yet still report "SCAN FAIL"**: `get_ap_records()`
+  needs an internal-RAM burst, and this build runs with the internal heap nearly empty
+  (Wi-Fi driver/PHY + app statics; the cellular `s_re`/`s_im` BSS was the last straw). At
+  ~167 B free it returns `ESP_FAIL` despite 24–30 APs found. Fix: keep `s_aps`/`recs` in
+  PSRAM, allocated _lazily at scan start_ (a boot-time `MALLOC_CAP_SPIRAM` alloc hangs the
+  board). Board B (no PSRAM) falls back to SRAM — net-neutral. See docs/TECHNICAL.md.
 
 ## Linux host state (recreated here)
 

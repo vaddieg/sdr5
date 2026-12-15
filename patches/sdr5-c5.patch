@@ -10945,10 +10945,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..fb650f0
+index 0000000..c266733
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,241 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -10966,10 +10966,11 @@ index 0000000..fb650f0
 +#include "freertos/semphr.h"
 +#include "sdr5_display.h" /* lcd_rgb() */
 +#include "sdr5_rx.h"      /* sdr_tune() */
++#include "esp_heap_caps.h" /* heap_caps_malloc(): PSRAM-backed AP list */
 +
 +static SemaphoreHandle_t s_lock;
 +static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
-+static sdr5_ap_t s_aps[SDR5_SCAN_MAX];
++static sdr5_ap_t *s_aps = NULL; /* PSRAM-backed; allocated in sdr5_scan_start() */
 +static int s_count = 0;
 +static bool s_init = false;
 +static bool s_host_reply = false; /* set by the app when a host asked for the scan */
@@ -11064,13 +11065,27 @@ index 0000000..fb650f0
 +
 +    /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
 +     * get_ap_records() takes the max count in and returns the actual count,
-+     * and frees the driver's AP list, so it is called exactly once. */
-+    wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
++     * and frees the driver's AP list, so it is called exactly once.
++     *
++     * Allocate from PSRAM first. This build's internal heap is critically low
++     * (the Wi-Fi driver/PHY plus the SDR app consume most internal SRAM), and
++     * esp_wifi_scan_get_ap_records() needs an internal-RAM burst to hand the
++     * results back -- with the heap exhausted it returns ESP_FAIL even though
++     * the scan already found the networks. Keeping both this AP list and the
++     * persistent s_aps array (allocated in sdr5_scan_start()) in PSRAM leaves
++     * the internal heap headroom for that burst. get_ap_records() only
++     * CPU-copies the driver's cached results into this buffer (never a DMA
++     * target), so a PSRAM buffer is safe; fall back to internal with no PSRAM. */
++    wifi_ap_record_t *recs = heap_caps_malloc((size_t)want * sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM);
++    if (!recs)
++        recs = heap_caps_malloc((size_t)want * sizeof(wifi_ap_record_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 +    uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
-+    esp_err_t er = (recs && want > 0) ? esp_wifi_scan_get_ap_records(&got, recs) : ESP_FAIL;
++    esp_err_t er = ESP_FAIL;
++    if (recs && want > 0) er = esp_wifi_scan_get_ap_records(&got, recs);
 +    if (er == ESP_OK) {
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
-+        for (uint16_t i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
++        uint16_t store = s_aps ? got : 0; /* never write through a NULL array */
++        for (uint16_t i = 0; i < store && i < SDR5_SCAN_MAX; i++) {
 +            sdr5_ap_t *a = &s_aps[i];
 +            int sl = (int)strlen((const char *)recs[i].ssid);
 +            if (sl > 32) sl = 32;
@@ -11082,7 +11097,7 @@ index 0000000..fb650f0
 +            a->auth = (int)recs[i].authmode;
 +            a->hidden = (sl == 0);
 +        }
-+        s_count = got;
++        s_count = store;
 +        s_state = SDR5_SCAN_DONE;
 +        xSemaphoreGive(s_lock);
 +    } else {
@@ -11109,6 +11124,23 @@ index 0000000..fb650f0
 +    s_state = SDR5_SCAN_RUNNING;
 +    s_count = 0;
 +    xSemaphoreGive(s_lock);
++
++    /* Allocate the AP array lazily, at scan time rather than at boot, and keep
++     * it in PSRAM (not internal BSS) so it does not eat the internal heap. This
++     * build's internal heap is critically low (~1.4 KB free at scan start, ~167 B
++     * once the scan has run) because the Wi-Fi driver/PHY plus the SDR app
++     * consume most internal SRAM, and esp_wifi_scan_get_ap_records() needs an
++     * internal-RAM burst to hand results back -- with the heap exhausted it
++     * returns ESP_FAIL even though the scan already found the networks. Keeping
++     * sdr5_ap_t s_aps[SDR5_SCAN_MAX] (~3.5 KB) out of BSS returns that much heap
++     * for the scan. Allocating here (app fully up, PSRAM already proven working
++     * by the cellular s_iq buffer) rather than in sdr5_scan_init() avoids
++     * touching PSRAM during early boot. Fall back to internal with no PSRAM. */
++    if (!s_aps) {
++        s_aps = heap_caps_malloc(SDR5_SCAN_MAX * sizeof(sdr5_ap_t), MALLOC_CAP_SPIRAM);
++        if (!s_aps)
++            s_aps = heap_caps_malloc(SDR5_SCAN_MAX * sizeof(sdr5_ap_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    }
 +
 +    /* The SDR front end leaves the PHY locked to the last tune frequency
 +     * (prepare_rx() -> phy_chip_set_chan(frequency_mhz, ...)). If the user was

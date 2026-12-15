@@ -464,6 +464,23 @@ The scan temporarily hands the radio to the Wi-Fi driver (STA mode), then
 restores the SDR burst path. On-screen, networks in span are labelled at their
 frequency (red = open, yellow = WPA3, orange = WPA2/other) with RSSI + type.
 
+**Internal-RAM budget — why a scan can _find_ networks yet still report failure.**
+This build runs with the internal heap nearly empty: the Wi-Fi driver/PHY plus the SDR
+app's static allocations consume most of the C5's internal SRAM.
+`esp_wifi_scan_get_ap_records()` needs an internal-RAM burst to copy the driver's cached
+results out, and with the heap exhausted it returns `ESP_FAIL` even though the scan
+already found the networks — the app then shows "SCAN FAIL". The cellular feature's extra
+internal BSS (`s_re`/`s_im` DSP scratch) was the last straw that pushed an already-tight
+heap under that threshold. Fix: keep both result buffers out of internal BSS — the
+persistent AP array `sdr5_ap_t s_aps[SDR5_SCAN_MAX]` (~3.5 KB) and the transient
+`wifi_ap_record_t` list come from **PSRAM** (`MALLOC_CAP_SPIRAM`), returning ~3.4 KB of
+internal heap for the driver's burst (free internal at the call 167 B → ~4.9 KB; `er`
+257 → 0). `s_aps` is allocated _lazily in `sdr5_scan_start()`, not at boot_ — a
+`MALLOC_CAP_SPIRAM` allocation during early boot hangs the board, whereas at scan time
+PSRAM is already proven working. Board B (mini) has no PSRAM, so both fall back to
+`MALLOC_CAP_INTERNAL`; that is net-neutral there, because moving `s_aps` out of BSS frees
+exactly the bytes the heap then allocates.
+
 Test tool:
 
 ```sh
