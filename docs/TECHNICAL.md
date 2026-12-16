@@ -437,6 +437,41 @@ conjugation can never both decode the same buffer.** PSS locking while SSS faile
 the clue. Hardware now answers `S5CE pci=210 nid1=70 nid2=0 flags=0x03` at 2515 MHz
 (2500 MHz carries strong external energy at the centre bin and is unsuitable).
 
+`0x09` with a MHz argument probes one centre frequency. The receiver tunes in whole
+MHz, while an LTE carrier sits anywhere on the 100 kHz EARFCN raster - so a real cell
+is almost never exactly centred. The detector covers that with the wide search below.
+
+#### Wide frequency-offset search (off-centre carriers)
+
+The narrow CFO trim spans only ±120 kHz, but whole-MHz tuning can put the carrier up
+to ±500 kHz off DC, and the test emitter has been driven ±1 MHz. Crucially, the
+Zadoff-Chu PSS correlation is **invariant to carrier offset** (ideal periodic
+autocorrelation), so `find_pss` locks even a MHz away - it is the SSS (a plain BPSK
+sequence) that dies, which is what triggers the rescue:
+
+1. **Narrow path** (always first): PSS → CFO estimate (±120 kHz) → derotate the SSS
+   window → SSS matched filter. If the SSS gate passes, done.
+2. **Wide rescue** (only when the SSS gate rejects): re-capture a clean buffer (the
+   narrow pass already derotated a window of the first one), then:
+   - *anchor*: lag autocorrelation `z[p+k]·conj(z[p+k+lag])` - the offset is a
+     constant phase factor, so the magnitude is exactly offset-immune. The lag is
+     searched 4–9 ms in 0.2 ms steps: a real cell repeats its sync every 5 ms, the
+     CPU-paced test emitter every ~8.2 ms (flash reads while interrupts are masked
+     slow the pacing below 3 MS/s).
+   - *offset estimate*: full 667-tap derotated-PSS correlation over a ±1.25 MHz grid
+     at 15 kHz, position ±1100 around the anchor at stride 8, all 3 roots; refined
+     ±7.5 kHz / 500 Hz. Full taps matter: a 134-tap partial correlation is not
+     discriminative (TX chunk-edge artifacts beat the true replica ~200×).
+   - *verification*: the same (hz, root) must reproduce at pos ± lag (searched ±100
+     for the emitter's per-chunk pacing jitter). A greedy 2-D grid otherwise locks
+     spurious peaks that are stronger than the true one.
+   - then derotate the whole buffer and re-run PSS → CFO → SSS.
+
+Measured on hardware (emitter keyed at 2515 MHz): probe 2516 → `wide est -1039500
+Hz` → SSS 15.1× → PCI 210; probe 2514 → `wide est +959500 Hz` → SSS 14.8× → PCI 210.
+Validated on the host against the real capture at ±1 MHz / −500 kHz / +250 kHz
+offsets (`/tmp/sim_wide.py` mirrors the firmware grids exactly).
+
 Result frame to the host, one per candidate searched:
 
 ```
@@ -445,9 +480,9 @@ Result frame to the host, one per candidate searched:
        bit3 plmn) | bw_rbs u8 | mcc i16 | mnc i16 | crc32 LE over the preceding bytes
 ```
 
-`0x09` with a MHz argument probes one frequency only (the detector correlates
-baseband, so the receiver must sit exactly on the carrier - a 2 MHz offset destroys
-the correlation), which is how the test burst at 2500 MHz is validated.
+`0x09` with a MHz argument probes one centre frequency (the detector correlates
+baseband; see the wide search above for off-centre carriers), which is how the
+test burst is validated at a few MHz away.
 
 ### Wi-Fi SSID scan (device → host)
 

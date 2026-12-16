@@ -206,6 +206,10 @@ same port — console logs are readable there, useful for `pss peak=… periodic
   ~167 B free it returns `ESP_FAIL` despite 24–30 APs found. Fix: keep `s_aps`/`recs` in
   PSRAM, allocated _lazily at scan start_ (a boot-time `MALLOC_CAP_SPIRAM` alloc hangs the
   board). Board B (no PSRAM) falls back to SRAM — net-neutral. See docs/TECHNICAL.md.
+* **The ZC PSS correlation is offset-invariant** — it locks even a MHz off-centre, so
+  `find_pss` succeeding does NOT mean the carrier is centred. The SSS (plain BPSK) is
+  what exposes a large carrier offset; the wide rescue triggers on SSS rejection, not on
+  PSS failure. Never gate an off-centre carrier search on PSS failure.
 
 ## Linux host state (recreated here)
 
@@ -223,6 +227,15 @@ same port — console logs are readable there, useful for `pss peak=… periodic
 1. **Step 3 hardware decode: DONE** — the on-device detector returns PCI 210 at
    2515 MHz (CFO estimate + de-rotation, SSS made non-conjugate; see above). The decode
    chain PSS → CFO → SSS → PCI is proven end-to-end on hardware.
+1b. **Wide frequency-offset search: DONE** — the receiver tunes in whole MHz but a real
+   cell sits anywhere on the 100 kHz raster. Because the Zadoff-Chu PSS correlation is
+   offset-invariant, `find_pss` locks even a MHz off-centre; it is the SSS that dies.
+   The scan now tries the narrow path first and, on SSS rejection, re-captures and runs
+   a wide search (lag-autocorrelation anchor 4–9 ms → full-tap derotated-PSS grid
+   ±1.25 MHz → periodicity verification → derotate whole buffer → re-run). Verified on
+   hardware: emitter at 2515 MHz decodes at probe 2516 (+1 MHz, est −1039.5 kHz) and
+   2514 (−1 MHz, est +959.5 kHz), both PCI 210. This removes the "centre-probe can't
+   find real cells" blocker for blind scanning. See docs/TECHNICAL.md.
 2. Then PBCH/MIB + SIB1 (PLMN, then operator name) — MIB/SIB1 decode stages still absent
    (the next decode milestones now that sync is solid).
 3. Clean re-measurements: TX release profile and image rejection (time-attributed).

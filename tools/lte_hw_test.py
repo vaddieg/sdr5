@@ -192,61 +192,67 @@ def key_burst(tx):
     return wait_ack(tx, TXIQ) is not None
 
 
-rx = Raw(RX_PORT)
-print(f"RX {RX_PORT} opened through a descriptor (no reset)")
-tx = Raw(TX_PORT)
-print(f"TX {TX_PORT} opened through a descriptor")
-results = []; invalid = False
-try:
-    if RESET_B:
-        print("explicit TX reset requested"); os.close(tx.fd)
-        reset_tx(TX_PORT); tx = Raw(TX_PORT)
-
-    if not key_burst(tx):
-        print("TX board did not answer -> resetting it and retrying")
-        os.close(tx.fd); reset_tx(TX_PORT); tx = Raw(TX_PORT)
-        print("TX keyed after reset:", key_burst(tx))
-    else:
-        print("LTE burst keyed")
-
-    rx.cmd(CELLULAR, bytes([1, MHZ & 0xFF, MHZ >> 8, GAIN]))
-    print("cellular probe sent to Board A (no reset involved)")
-    t0 = time.time(); keep = time.time()
-    while time.time() - t0 < 240 and not results:
-        rx.poll(0.4)
-        for ln in rx.take_text():
-            if "pss" in ln or "cell" in ln or "sss" in ln:
-                print("   log:", ln)
-        if rx.rebooted:
-            print("   !! Board A rebooted mid-run: the capture was cut, result is meaningless")
-            invalid = True
-            break
-        results += parse_cell(rx)
-        if time.time() - keep > 30:
-            if not key_burst(tx):
-                print("   TX stopped answering -> resetting Board B")
-                os.close(tx.fd); reset_tx(TX_PORT); tx = Raw(TX_PORT); key_burst(tx)
-            keep = time.time()
-finally:
-    for r in results:
-        print(f"S5CE: status={r['status']} freq={r['freq']} MHz pci={r['pci']} nid1={r['nid1']} "
-              f"nid2={r['nid2']} flags=0x{r['flags']:02x} (pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1})")
-    if not results:
-        print("no S5CE frame arrived")
-    print("expected: pci=210 nid1=70 nid2=0 flags=0x03", "| INVALID (A rebooted)" if invalid else "")
-    # The emitter must never outlive this script: stop it, confirm with an ACK, then
-    # hard-reset Board B regardless of how the run ended.
+def main():
+    global RESET_B
+    rx = Raw(RX_PORT)
+    print(f"RX {RX_PORT} opened through a descriptor (no reset)")
+    tx = Raw(TX_PORT)
+    print(f"TX {TX_PORT} opened through a descriptor")
+    results = []; invalid = False
     try:
-        tx.cmd(TXIQ, bytes([0]))
-        ack = wait_ack(tx, TXIQ)
-        print(f"TXIQ stop ack: {'ok' if ack is not None else 'NO ACK - relying on the reset'}")
-    except OSError:
-        print("TX port gone before the stop command - relying on the reset")
-    try: os.close(tx.fd)
-    except OSError: pass
-    reset_tx(TX_PORT)
-    peak = quiet_check(rx)
-    print(f"quiet check on Board A after reset: strongest bin {peak} dBFS "
-          f"({'silent, floor level' if peak is not None and peak < -65 else 'CHECK - energy still present' if peak is not None else 'no frames'})")
-    try: os.close(rx.fd)
-    except OSError: pass
+        if RESET_B:
+            print("explicit TX reset requested"); os.close(tx.fd)
+            reset_tx(TX_PORT); tx = Raw(TX_PORT)
+
+        if not key_burst(tx):
+            print("TX board did not answer -> resetting it and retrying")
+            os.close(tx.fd); reset_tx(TX_PORT); tx = Raw(TX_PORT)
+            print("TX keyed after reset:", key_burst(tx))
+        else:
+            print("LTE burst keyed")
+
+        rx.cmd(CELLULAR, bytes([1, MHZ & 0xFF, MHZ >> 8, GAIN]))
+        print("cellular probe sent to Board A (no reset involved)")
+        t0 = time.time(); keep = time.time()
+        while time.time() - t0 < 240 and not results:
+            rx.poll(0.4)
+            for ln in rx.take_text():
+                if "pss" in ln or "cell" in ln or "sss" in ln:
+                    print("   log:", ln)
+            if rx.rebooted:
+                print("   !! Board A rebooted mid-run: the capture was cut, result is meaningless")
+                invalid = True
+                break
+            results += parse_cell(rx)
+            if time.time() - keep > 30:
+                if not key_burst(tx):
+                    print("   TX stopped answering -> resetting Board B")
+                    os.close(tx.fd); reset_tx(TX_PORT); tx = Raw(TX_PORT); key_burst(tx)
+                keep = time.time()
+    finally:
+        for r in results:
+            print(f"S5CE: status={r['status']} freq={r['freq']} MHz pci={r['pci']} nid1={r['nid1']} "
+                  f"nid2={r['nid2']} flags=0x{r['flags']:02x} (pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1})")
+        if not results:
+            print("no S5CE frame arrived")
+        print("expected: pci=210 nid1=70 nid2=0 flags=0x03", "| INVALID (A rebooted)" if invalid else "")
+        # The emitter must never outlive this script: stop it, confirm with an ACK, then
+        # hard-reset Board B regardless of how the run ended.
+        try:
+            tx.cmd(TXIQ, bytes([0]))
+            ack = wait_ack(tx, TXIQ)
+            print(f"TXIQ stop ack: {'ok' if ack is not None else 'NO ACK - relying on the reset'}")
+        except OSError:
+            print("TX port gone before the stop command - relying on the reset")
+        try: os.close(tx.fd)
+        except OSError: pass
+        reset_tx(TX_PORT)
+        peak = quiet_check(rx)
+        print(f"quiet check on Board A after reset: strongest bin {peak} dBFS "
+              f"({'silent, floor level' if peak is not None and peak < -65 else 'CHECK - energy still present' if peak is not None else 'no frames'})")
+        try: os.close(rx.fd)
+        except OSError: pass
+
+
+if __name__ == "__main__":
+    main()
