@@ -36,7 +36,7 @@ idf.py -B build-mini -p <portB> flash
 * **After every code change**: `cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch`
   and verify it applies on a fresh no-checkout clone of `3ab3b65b…`:
   `git clone --no-checkout … && git checkout 3ab3b65b… && git apply --check ../patches/sdr5-c5.patch`.
-  Current patch: **14 020 lines**, verified clean.
+  Current patch: **21 811 lines**, verified clean.
 * Board B: delete `esp-sdr/build-mini/sdkconfig` whenever `sdkconfig.defaults.sdr5mini` changes.
 * Board sizes now: A `1 140 784` B, B `947 328` B. Board A's app partition is 4 MB
   (cellular flash tables live in rodata — the C5 BSS guard
@@ -236,8 +236,45 @@ same port — console logs are readable there, useful for `pss peak=… periodic
    hardware: emitter at 2515 MHz decodes at probe 2516 (+1 MHz, est −1039.5 kHz) and
    2514 (−1 MHz, est +959.5 kHz), both PCI 210. This removes the "centre-probe can't
    find real cells" blocker for blind scanning. See docs/TECHNICAL.md.
-2. Then PBCH/MIB + SIB1 (PLMN, then operator name) — MIB/SIB1 decode stages still absent
-   (the next decode milestones now that sync is solid).
+1c. **Step 4 hardware decode: PBCH/MIB — DONE.** The on-device decoder now recovers the
+   MIB from PBCH. On hardware: `S5CE status=0 freq=2515 pci=210 nid1=70 nid2=0
+   flags=0x07` with `bw=25` (the test cell's 25 PRB / SFN 17), console `mib ok (phase
+   N): 1 antenna port(s), 25 PRB, sfn 17`. Chain: PSS anchor → narrow CFO (grid +
+   two-occurrence phase refinement, ±1 kHz guard) → full-span de-rotation → SSS as the
+   quality gate → PBCH DFT (72 central subcarriers, generated Q6 tables) → per-frame
+   port-0 CRS channel estimate (slot0 l0 + slot1 l0) → linear interpolation → QPSK
+   demod → Gold de-scramble → rate-match combine (16×) → tail-biting Viterbi (64 states)
+   → CRC-16 with antenna-port masks. Two real bugs blocked this: (1) the rate-matched
+   1920-bit stream is split into four 480-bit segments and the capture start is
+   arbitrary, so the first detected PSS can sit anywhere in the segment cycle — the
+   decoder now collects up to 7 anchors and tries each of the four cycle phases, letting
+   the CRC pick the one whose first anchor carries segment 0 (phases 0–2 fail, the true
+   phase passes); (2) the CFO grid argmax jitters several kHz at weak SNR, so a
+   phase-based refinement (phase difference of two PSS occurrences over Δt) pins it,
+   gated to ±1 kHz so a spurious second peak can never override the grid. All integer
+   (no FPU on the C5). Host references: `tools/pbch_sim.py` (float reference, 7/7) and
+   `tools/pbch_ccheck.py` (bit-exact mirror of the C pipeline, 6/6).
+1d. **SIB1 UPER parser — DONE (host-validated).** `src/main/sdr5/sdr5_sib1.c` is a pure
+   integer UPER decoder for the SIB1 transport block (PLMN list with MCC inheritance,
+   2/3-digit MNC, TAC, 28-bit cell ID, barred/intra-freq, CSG, q-RxLevMin(+offset),
+   p-Max, band, scheduling window/period/SIB mapping, TDD, value tag). The exact UPER
+   conventions were pinned down against **asn1tools** (Wireshark's engine) and the
+   36.331 V11.3.0 ASN.1: (a) a SEQUENCE encodes presence bits for *all* its OPTIONAL
+   members first, in declaration order, then the present members; (b) `SEQUENCE OF
+   SIZE(min..max)` encodes `(count−min)` in `bit_length(max−min)` bits; (c) an
+   ENUMERATED **with an extension marker (`...`)** is 1 marker bit + `bit_length(n−1)`
+   (so SIB-Type is 5 bits, not 4); (d) MCC/MNC digits are 4-bit BCD. Ranges from the
+   ASN.1: Q-RxLevMin `−70..−22` (6 bits), p-Max `−30..33` (6 bits), band `1..64` (6),
+   tag `0..31` (5). Reference decoder `tools/sib1_uper_ref.py` (12/12 vs asn1tools)
+   and the C port validated by `tools/sib1_c_test.c` + generated `tools/sib1_vectors.h`
+   (12/12). `tools/gen_sib1_vectors.py` regenerates the vectors.
+   **Still to do:** the SIB1 *PHY* chain (PDCCH SI-RNTI search → PDSCH QPSK → turbo →
+   CRC → SIB1 RBs) feeding this parser. See next steps.
+2. Then SIB1 (PLMN / MCC+MNC, then operator name) — the next decode milestone now that
+   sync + MIB are solid. **The UPER layer is DONE (1d above): `sdr5_sib1.c` parses the
+   decoded SIB1 transport block.** Remaining: the PDCCH/PDSCH PHY chain that produces
+   the SIB1 transport block (search space 0, SI-RNTI, DCI-1A-style grant; PRB-level
+   DFT, PDCCH CCE/REG demapping, PDSCH rate-matched TB + turbo) — a larger stage than MIB.
 3. Clean re-measurements: TX release profile and image rejection (time-attributed).
 4. Step 4: modem-SRAM DMA replay (`0x600a900c`) for gapless 40/80 MS/s playback +
    host-uploaded waveforms.
@@ -258,15 +295,19 @@ same port — console logs are readable there, useful for `pss peak=… periodic
   `sdr5_tx_iq.c/.h`, `sdr5_tx_lte.h` (generated), `sdr5_cell.c/.h`, `sdr5_cell_tw.h`
   (generated), `sdr5_bands.h`, `sdr5_scan.c/.h`, `sdr5_stream.c/.h` (frames),
   `sdr5_control.c/.h`, `sdr5_board.h`, `sdr5_display.c/.h`, `sdr5_font.c/.h`,
-  `sdr5_encoder.c/.h`, `sdr5_battery.c/.h`, `sdr5_buzzer.c/.h`.
+  `sdr5_encoder.c/.h`, `sdr5_battery.c/.h`, `sdr5_buzzer.c/.h`, `sdr5_sib1.c/.h`
+  (SIB1 UPER parser, host-validated).
 * `tools/`: `gen_cell_tables.py`, `gen_lte_tx.py` (generators — run them, don't hand-edit
   the headers), `old_sdr5_cell_tw_broken.h` (evidence of the old broken tables, not built),
   `sdr5_tx.py` (CW/IQ keying), `sdr5_tx_diag.py` (level + Q-sign ladder, time-attributed),
   `lte_tx_check.py` (host-side proof of the LTE waveform vs firmware references),
   `lte_hw_test.py` (hardware decode test), `sdr5_scan.py`, `sdr5_iqdump.py`, `decode_lte.py`,
-  `sdr5_sniff.py`.
+  `sdr5_sniff.py`, `sib1_uper_ref.py` (SIB1 UPER reference decoder), `gen_sib1_vectors.py`
+  (generates `sib1_vectors.h`), `sib1_c_test.c` (host test for `sdr5_sib1.c`).
 * `docs/TECHNICAL.md` — protocol, TX steps 1–3 with numbers, the reference defect write-up,
   band ranges, board-B wiring quirks (encoder on IO7, battery IO6, `SCL/SDA` labels are SPI).
-* Python venv: `.venv` (pyserial + numpy + pillow). On Linux recreate it:
-  `python3 -m venv .venv && .venv/bin/pip install pyserial numpy pillow`.
+* Python venv: `.venv` (pyserial + numpy + pillow + **asn1tools** — the UPER gold reference).
+  On Linux recreate it:
+  `python3 -m venv .venv && .venv/bin/pip install pyserial numpy pillow asn1tools`.
+  The 36.331 V11.3.0 ASN.1 used for SIB1 is cached at `/tmp/sib1ref/lte-rrc.asn`
   (`tools/sdr5_iqdumP.py` was mis-named; it is now `tools/sdr5_iqdump.py`.)

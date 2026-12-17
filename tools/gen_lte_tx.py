@@ -30,7 +30,7 @@ Why these numbers:
 
 Usage: gen_lte_tx.py [out.h] [peak_lsb]
 """
-import cmath, math, sys
+import cmath, math, os, sys
 
 AMP = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 OUT = sys.argv[1] if len(sys.argv) > 1 else "src/main/sdr5/sdr5_tx_lte.h"
@@ -41,6 +41,7 @@ CP_SHORT = 14             # other symbols
 SUBFRAME = RATE // 1000   # 1 ms = 3000 samples
 BLOCK = 5 * SUBFRAME      # 5 ms = 15000 samples, PSS/SSS repeat every 5 ms
 NID1, NID2 = 70, 0        # PCI 210
+NB_PRB, SFN = 25, 17      # test MIB: 25 PRB bandwidth, SFN 17
 U_OF_NID2 = {0: 34, 1: 29, 2: 25}
 PSS_ROOT = U_OF_NID2[NID2]
 KS = [k for k in range(-31, 32) if k != 0]
@@ -133,6 +134,57 @@ def clamp10(v):
     return max(-512, min(511, v))
 
 
+def qpsk(bits):
+    """LTE QPSK (36.211 6.4.1): bit pair (b0, b1) -> (1-2 b0 + j (1-2 b1)) / sqrt(2)."""
+    return [complex((1 - 2 * bits[2 * i]) / math.sqrt(2),
+                    (1 - 2 * bits[2 * i + 1]) / math.sqrt(2)) for i in range(len(bits) // 2)]
+
+
+def gold_bits(c_init, n):
+    """36.211 7.2 Gold sequence: advance N_C = 1600, then n output bits."""
+    x1, x2 = 1, c_init & 0x7FFFFFFF
+    for _ in range(1600):
+        f1 = (x1 ^ (x1 >> 3)) & 1; x1 = (x1 >> 1) ^ (f1 << 30)
+        f2 = (x2 ^ (x2 >> 1) ^ (x2 >> 2) ^ (x2 >> 3)) & 1; x2 = (x2 >> 1) ^ (f2 << 30)
+    out = []
+    for _ in range(n):
+        out.append((x1 ^ x2) & 1)
+        f1 = (x1 ^ (x1 >> 3)) & 1; x1 = (x1 >> 1) ^ (f1 << 30)
+        f2 = (x2 ^ (x2 >> 1) ^ (x2 >> 2) ^ (x2 >> 3)) & 1; x2 = (x2 >> 1) ^ (f2 << 30)
+    return out
+
+
+def crs_sym_m(ns, l, pci, m):
+    """Port-0 CRS symbol (a + jb)/sqrt(2) for pair m (c_init per 36.211 6.10.1)."""
+    c_init = (1024 * (7 * (ns + 1) + l + 1) * (2 * pci + 1) + 2 * pci + 1) & 0x7FFFFFFF
+    b = gold_bits(c_init, 2 * (m + 1))
+    return complex((1 - 2 * b[2 * m]) / math.sqrt(2), (1 - 2 * b[2 * m + 1]) / math.sqrt(2))
+
+
+def pbch_re_map(v_shift):
+    """240 PBCH REs (l, k), freq-first, holes at (k - v_shift) mod 3 == 0 for l = 0,1."""
+    out = []
+    for l in range(4):
+        for k in range(-36, 36):
+            if l < 2 and (k - v_shift) % 3 == 0:
+                continue
+            out.append((l, k))
+    return out
+
+
+def mib_frames(pci):
+    """The four 480-bit scrambled PBCH segments of one 40 ms period (fixed test
+    MIB). Real LTE rate-matches the 1920-bit sequence ONCE and sends a different
+    480-bit segment in each 10 ms frame; the test cell repeats that period."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('sim', os.path.join(os.path.dirname(__file__), 'pbch_sim.py'))
+    sim = importlib.util.module_from_spec(spec); spec.loader.exec_module(sim)
+    mib = sim.mib_pack(NB_PRB, 0, 2, SFN)
+    full = sim.rm_tx(sim.conv_encode(mib + sim.crc16_lte(mib)), 1920)
+    g = gold_bits(pci, 1920)
+    return [qpsk([full[480 * f + i] ^ g[480 * f + i] for i in range(480)]) for f in range(4)]
+
+
 def main():
     starts, cps = slot_layout()
     slot_len = starts[6] + cps[6] + FFT
@@ -143,13 +195,46 @@ def main():
     sss_sym = with_cp(scale(ofdm(values_by_k(sss_values(NID1, NID2))), AMP), cps[5])
     pss_sym = with_cp(scale(ofdm(values_by_k(pss_values())), AMP), cps[6])
 
+    # PBCH + port-0 CRS symbols. Each of the five subframes is a full "subframe 0"
+    # (sync + PBCH + CRS), so the receiver's PBCH decoder sees four consecutive
+    # 10 ms frames, each carrying the same 1920-bit sequence (as a real cell does
+    # across its 40 ms PBCH period). slot 0 l = 0 (ns = 0) and slot 1 l = 0
+    # (ns = 1) carry the CRS the decoder estimates the channel from; slot 1 l = 4
+    # (ns = 1, v = 3) is an extra port-0 symbol present in a real cell.
+    pci = 3 * NID1 + NID2
+    pbch_frames = mib_frames(pci)
+    re_map = pbch_re_map(pci % 3)
+    crs_v_shift = pci % 6
+
+    def build_subframe(frame_idx):
+        pbch_syms = pbch_frames[frame_idx % 4]
+        grid = [dict() for _ in range(14)]
+        for i, (l, k) in enumerate(re_map):
+            grid[7 + l][k] = pbch_syms[i]
+        for slot, l, v in ((0, 0, 0), (1, 0, 0), (1, 4, 3)):
+            o = (v + crs_v_shift) % 6
+            for m in range(104, 116):
+                k = 6 * m - 660 + o
+                if -36 <= k <= 35:
+                    grid[slot * 7 + l][k] = crs_sym_m(slot, l, pci, m)
+        # overlay the sync channel on symbols 5 (SSS) and 6 (PSS)
+        for k in KS:
+            grid[5][k] = sss_values(NID1, NID2)[KS.index(k)]
+        for k in KS:
+            grid[6][k] = pss_values()[KS.index(k)]
+        return grid
+
     block = [(0, 0)] * BLOCK
-    for i, v in enumerate(sss_sym):
-        block[sss_start + i] = v
-    for i, v in enumerate(pss_sym):
-        block[pss_start + i] = v
-    assert pss_start + len(pss_sym) == slot_len, "PSS must end on the slot boundary"
-    assert sss_start + len(sss_sym) <= pss_start, "SSS must sit right before PSS"
+    for sf in range(BLOCK // SUBFRAME):
+        grid = build_subframe(sf)
+        for s in range(14):
+            vals = grid[s]
+            if not vals:
+                continue
+            sym = with_cp(scale(ofdm(vals), AMP), cps[s % 7])
+            pos = sf * SUBFRAME + (s // 7) * slot_len + starts[s % 7]
+            for i, v in enumerate(sym):
+                block[pos + i] = v
 
     words = [(clamp10(i_) & 0x3FF) | ((clamp10(-q_) & 0x3FF) << 10) for (i_, q_) in block]
     peak = max(max(abs(i_), abs(q_)) for (i_, q_) in block)

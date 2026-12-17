@@ -24,7 +24,7 @@ import os, select, serial, sys, time, zlib
 
 RX_PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/cu.usbmodem1101"
 TX_PORT = sys.argv[2] if len(sys.argv) > 2 else "/dev/cu.usbmodem1201"
-GAIN = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 60
+GAIN = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 80
 RESET_B = "--reset-b" in sys.argv
 
 SET_FREQ, ACQUIRE, CELLULAR, TXIQ = 0x01, 0x06, 0x09, 0x0C
@@ -217,7 +217,7 @@ def main():
         while time.time() - t0 < 240 and not results:
             rx.poll(0.4)
             for ln in rx.take_text():
-                if "pss" in ln or "cell" in ln or "sss" in ln:
+                if "pss" in ln or "cell" in ln or "sss" in ln or "mib" in ln or "cfo" in ln or "wide" in ln or "anchor" in ln:
                     print("   log:", ln)
             if rx.rebooted:
                 print("   !! Board A rebooted mid-run: the capture was cut, result is meaningless")
@@ -232,10 +232,12 @@ def main():
     finally:
         for r in results:
             print(f"S5CE: status={r['status']} freq={r['freq']} MHz pci={r['pci']} nid1={r['nid1']} "
-                  f"nid2={r['nid2']} flags=0x{r['flags']:02x} (pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1})")
+                  f"nid2={r['nid2']} flags=0x{r['flags']:02x} "
+                  f"(pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1}, mib {(r['flags'] >> 2) & 1}) bw={r['bw']}")
         if not results:
             print("no S5CE frame arrived")
-        print("expected: pci=210 nid1=70 nid2=0 flags=0x03", "| INVALID (A rebooted)" if invalid else "")
+        print("expected: pci=210 nid1=70 nid2=0 flags=0x07 (pss+sss+mib) bw=25",
+              "| INVALID (A rebooted)" if invalid else "")
         # The emitter must never outlive this script: stop it, confirm with an ACK, then
         # hard-reset Board B regardless of how the run ended.
         try:

@@ -34,6 +34,7 @@ static int16_t *s_iq;      /* I,Q interleaved (PSRAM on Board A) */
 static int      s_n;       /* samples captured */
 static int      s_rate_mhz;
 static int      s_pss_peak;  /* best PSS sample position */
+static int      s_pss_clag;  /* measured repeat period in samples (0 = none) */
 static int      s_pss_root;  /* 0/1/2 (PCI mod 3) */
 
 const int16_t *sdr5_cell_iq(void) { return s_iq; }
@@ -162,7 +163,10 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
                 acc_im += (int32_t)x * im[k] + (int32_t)y * re[k];
             }
             int64_t pow = (int64_t)acc_re * acc_re + (int64_t)acc_im * acc_im;
-            sum += pow; cnt++;
+            /* Scale before accumulating: 450k samples x ~2e13 overflows int64
+             * (measured: mean came out NEGATIVE, which made the 16x gate pass
+             * trivially). pow >> 8 keeps the sum at ~1e16. */
+            sum += pow >> 8; cnt++;
             if (pow > maxpow) { maxpow = pow; maxpos = p; s_pss_root = r; }
         }
     }
@@ -202,7 +206,7 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
      * times) even though the sync waveform itself was perfect. Counting strong peaks
      * in a window is jitter-tolerant; a real cell puts exactly one cluster at 5 ms.
      * Stride 8 keeps the extra pass cheap (~7 M operations). */
-    int64_t mean = cnt ? sum / cnt : 0;
+    int64_t mean = cnt ? (sum / cnt) << 8 : 0;
     int clusters = 0;
     int cluster_pos = -1;
     int64_t cluster_pow = 0;   /* strongest repeated correlation peak */
@@ -227,6 +231,7 @@ bool sdr5_cell_find_pss(sdr5_cell_result_t *out) {
              cluster_pos >= 0 ? (unsigned)((cluster_pos - maxpos) / (unsigned)s_rate_mhz) : 0u,
              (long long)cluster_pow, (int)found);
     s_pss_peak = maxpos;
+    s_pss_clag = (cluster_pos >= 0) ? (cluster_pos - maxpos) : 0;
     if (out) {
         out->sync_ok = found;
         /* Roots are stored in the order {25, 29, 34}; those mean NID2 = {2, 1, 0}
@@ -307,7 +312,14 @@ static int sdr5_cell_cfo_estimate(int anchor) {
      * 6 GHz plus the wide stage's residual. */
     for (int hz = -120000; hz <= 120000; hz += 2000) {
         cfo_build_ref(hz, s_re, s_im);
-        for (int p = anchor - 96; p <= anchor + 96; p += 4) {
+        /* Position slide +-24 only. find_pss already refines the peak to +-1
+         * sample, and a wider slide is actively harmful: with +-96 the
+         * correlation surface has a spurious ridge at (pos+52, hz-34 kHz) that
+         * is ~20% STRONGER than the true peak (measured on a real capture), so
+         * the grid locked -31..-38 kHz on a signal whose true offset was ~0.
+         * The PSS correlation peak does not move with the carrier offset (the
+         * offset only attenuates it), so the slide buys nothing. */
+        for (int p = anchor - 24; p <= anchor + 24; p += 4) {
             if (p < 0 || p + s_sss_len > s_n) continue;
             int64_t pw = cfo_corr(p, s_re, s_im);
             if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
@@ -320,6 +332,50 @@ static int sdr5_cell_cfo_estimate(int anchor) {
             if (p < 0 || p + s_sss_len > s_n) continue;
             int64_t pw = cfo_corr(p, s_re, s_im);
             if (pw > best) { best = pw; best_hz = hz; best_pos = p; }
+        }
+    }
+    /* Phase refinement via the repeat-period autocorrelation. The grid
+     * argmax above is a NOISY measurement: the 63-tap PSS main lobe is
+     * +-15 kHz wide and at weak SNR different captures lock 1-7 kHz apart on
+     * the same link, which is fatal for PBCH. But for the periodic content
+     * z[n]*conj(z[n+lag]) = |z|^2 e^{-j2pi*cfo*lag/FS}, so the ANGLE of that
+     * sum at the measured PSS period (find_pss's cluster lag) is exactly
+     * -2pi*cfo*lag/FS - to within the 2pi ambiguity (FS/lag ~ 120-250 Hz at
+     * the 4-8 ms periods). The candidate is snapped to the grid's coarse
+     * value, so the result is always within half a period of the grid. */
+    if (s_pss_clag >= s_rate_mhz * 200 && s_pss_clag <= s_rate_mhz * 12000) {
+        int lag = s_pss_clag, taps = 400, pos = s_pss_peak;
+        if (pos + lag + taps > s_n) taps = s_n - pos - lag;
+        if (taps >= 100) {
+            int64_t ar = 0, ai = 0;
+            for (int k = 0; k < taps; k++) {
+                int x = s_iq[2 * (pos + k)], y = s_iq[2 * (pos + k) + 1];
+                int u = s_iq[2 * (pos + lag + k)], v = s_iq[2 * (pos + lag + k) + 1];
+                ar += (int64_t)x * u + (int64_t)y * v;
+                ai += (int64_t)y * u - (int64_t)x * v;
+            }
+            /* Coherence gate: the angle is only meaningful if the two
+             * segments really are the same waveform (|c| ~ sqrt(e1*e2)).
+             * Require coherence > 0.25 (c^2 * 16 > e1 * e2); otherwise the
+             * lag landed on noise or a different symbol and the grid stands. */
+            int64_t e1 = 0, e2 = 0;
+            for (int k = 0; k < taps; k++) {
+                int x = s_iq[2 * (pos + k)], y = s_iq[2 * (pos + k) + 1];
+                int u = s_iq[2 * (pos + lag + k)], v = s_iq[2 * (pos + lag + k) + 1];
+                e1 += (int64_t)x * x + (int64_t)y * y;
+                e2 += (int64_t)u * u + (int64_t)v * v;
+            }
+            int64_t c2 = ar * ar + ai * ai;
+            if (16 * c2 > e1 * e2) {
+                double fs = (double)s_rate_mhz * 1000000.0;
+                double f = -atan2((double)ai, (double)ar) * fs / (2.0 * M_PI * (double)lag);
+                double per = fs / (double)lag;
+                double c = f + per * floor(((double)best_hz - f) / per + 0.5);
+                sdr5_dbg("cfo lag-phase %d -> %d Hz (lag %uus taps %d)\n", best_hz,
+                         (int)lround(c), (unsigned)((unsigned)lag * 1000u / (unsigned)s_rate_mhz), taps);
+                return (int)lround(c);
+            }
+            sdr5_dbg("cfo lag-phase rejected (coherence weak), grid %d Hz stands\n", best_hz);
         }
     }
     return best_hz;
@@ -585,6 +641,337 @@ bool sdr5_cell_find_sss(sdr5_cell_result_t *out) {
     return ok;
 }
 
+/* ---- Stage 3: PBCH / MIB ---------------------------------------------
+ * Decodes the 240-RE PBCH (36.211 6.6, 36.212 9.1.1.2) from the four 10 ms
+ * frames of one 40 ms period: port-0 CRS channel estimate, hard QPSK demod,
+ * Gold unscramble, rate-match combine, tail-biting Viterbi, CRC-16 with the
+ * antenna-port masks. Mirrors tools/pbch_sim.py (validated 7/7 on the host),
+ * all integer (the C5 has no FPU).
+ *
+ * One deliberate difference from the host reference: the channel is estimated
+ * PER FRAME (2 CRS symbols each) and that frame's symbols are equalized with
+ * that frame's H. A residual carrier offset rotates the per-symbol phase
+ * common to all subcarriers, which the CRS estimate absorbs exactly, so no
+ * cross-frame averaging (which a residual offset would corrupt) is needed.
+ *
+ * Timing: the PSS peak marks the start of the 667-sample useful part of
+ * absolute symbol 6 (slot 0, l = 6). At 10 Msps: short CP = 14 @3 MS/s =
+ * 46.9 samples, long CP = 16 @3 MS/s = 53.3. Symbol 7 opens slot 1, so it
+ * carries the LONG prefix; symbol 0 (the channel-estimate CRS) likewise:
+ *   sym 7  (slot 1 l=0, PBCH + CRS v=0)  +720
+ *   sym 8  (slot 1 l=1, PBCH)           +1434
+ *   sym 9  (slot 1 l=2, PBCH)           +2148
+ *   sym 10 (slot 1 l=3, PBCH)           +2862
+ * Port-0 CRS for the channel estimate: slot 0 l=0 (-4290) and slot 1 l=0
+ * (+720) - l = 0 exists for every antenna-port count (l = 4, v = 3 only
+ * appears with 2 or more ports).
+ * Frames: the anchors below are found by PSS re-search, so the emitter's
+ * per-chunk pacing jitter and the receiver's ppm drift do not accumulate.
+ */
+
+#define PBCH_SC   72                    /* central subcarriers -36..+35 */
+#define PBCH_TAPS SDR5_CELL_TW_L        /* 667-sample DFT window */
+#define PBCH_NFR  4                     /* frames per 40 ms PBCH period */
+#define PBCH_NMAX 10                    /* anchors collected for phase/stride search */
+static const int pbch_off[4] = {720, 1434, 2148, 2862};    /* syms 7..10 */
+static const int pbch_crs_off[2] = {-4284, 720};           // slot0 l0, slot1 l0
+static const int pbch_crs_ns[2] = {0, 1};
+
+/* 36.211 7.2 Gold sequence, identical to the host reference. */
+static uint32_t s_gx1, s_gx2;
+static void gold_step(void) {
+    uint32_t f1 = (s_gx1 ^ (s_gx1 >> 3)) & 1;
+    s_gx1 = (s_gx1 >> 1) ^ (f1 << 30);
+    uint32_t f2 = (s_gx2 ^ (s_gx2 >> 1) ^ (s_gx2 >> 2) ^ (s_gx2 >> 3)) & 1;
+    s_gx2 = (s_gx2 >> 1) ^ (f2 << 30);
+}
+static void gold_init(uint32_t c_init) {
+    s_gx1 = 1;
+    s_gx2 = c_init & 0x7FFFFFFF;
+    for (int i = 0; i < 1600; i++) gold_step();   /* c(n) = x(n + 1600) */
+}
+static int gold_bit(void) { int b = (int)((s_gx1 ^ s_gx2) & 1); gold_step(); return b; }
+
+/* Port-0 CRS symbol for subcarrier pair m (36.211 6.10.1): (a + j b) / sqrt(2)
+ * with a, b in {+-1}. c_init = 1024 (7 (ns+1) + l + 1) (2 n_id + 1) + 2 n_id + 1,
+ * n_id = PCI (the test cell is 110 PRB, so m' = m). */
+static void crs_ab(int ns, int l, int pci, int m, int *a, int *b) {
+    uint32_t x1 = 1;
+    uint32_t x2 = ((1024u * (7u * (unsigned)(ns + 1) + (unsigned)(l + 1)) * (2u * (unsigned)pci + 1u))
+                   + 2u * (unsigned)pci + 1u) & 0x7FFFFFFF;
+    for (int i = 0; i < 1600 + 2 * m; i++) {
+        uint32_t f1 = (x1 ^ (x1 >> 3)) & 1;
+        x1 = (x1 >> 1) ^ (f1 << 30);
+        uint32_t f2 = (x2 ^ (x2 >> 1) ^ (x2 >> 2) ^ (x2 >> 3)) & 1;
+        x2 = (x2 >> 1) ^ (f2 << 30);
+    }
+    *a = (x1 ^ x2) & 1 ? -1 : 1;
+    {
+        uint32_t f1 = (x1 ^ (x1 >> 3)) & 1;
+        x1 = (x1 >> 1) ^ (f1 << 30);
+        uint32_t f2 = (x2 ^ (x2 >> 1) ^ (x2 >> 2) ^ (x2 >> 3)) & 1;
+        x2 = (x2 >> 1) ^ (f2 << 30);
+    }
+    *b = (x1 ^ x2) & 1 ? -1 : 1;
+}
+
+/* Per-subcarrier DFT of one 667-sample symbol window. The capture buffer is the
+ * CONJUGATE of the emitted baseband (same convention the PSS/SSS correlators
+ * rely on; see the Q handling in sdr5_cell_capture), and the emitter renders
+ * with the positive-exponent kernel, so extracting T[k] requires conjugating
+ * the samples first: T[k] = sum_t conj(z[t]) e^{-j2pi k t SC/FS}. */
+static void pbch_dft(int pos, int32_t *re, int32_t *im) {
+    if (pos < 0 || pos + PBCH_TAPS > s_n) {
+        for (int k = 0; k < PBCH_SC; k++) { re[k] = 0; im[k] = 0; }
+        return;
+    }
+    for (int k = 0; k < PBCH_SC; k++) {
+        const int16_t *wr = sdr5_pbch_dft_re + (size_t)k * PBCH_TAPS;
+        const int16_t *wi = sdr5_pbch_dft_im + (size_t)k * PBCH_TAPS;
+        int32_t ar = 0, ai = 0;
+        for (int t = 0; t < PBCH_TAPS; t++) {
+            int16_t x = s_iq[2 * (pos + t)], y = s_iq[2 * (pos + t) + 1];
+            ar += (int32_t)x * wr[t] - (int32_t)y * wi[t];
+            ai -= (int32_t)x * wi[t] + (int32_t)y * wr[t];
+        }
+        re[k] = ar >> 6;   /* Q6 */
+        im[k] = ai >> 6;
+    }
+}
+
+/* Find the NEXT PSS peak (at the detected root) in [prev + min_off, prev + max_off]:
+ * the FIRST position above the gate, locally refined - NOT the global max of the
+ * window. The emitter repeats its sync every subframe (1 ms), so a 0.8..13 ms
+ * window holds up to twelve equal PSS peaks and "global max" picks an arbitrary
+ * one; consecutive anchors must be the NEAREST peaks, otherwise the PBCH segment
+ * order (frame f carries segment f) is lost and every phase fails CRC.
+ * The window is clamped so the whole PBCH group (slot0 l=0 CRS at -4284 .. sym 10
+ * end at +2862+667) stays inside the buffer. */
+static int find_next_pss(int prev, int min_off, int max_off, int64_t gate) {
+    int n = s_n;
+    int lo = prev + min_off;
+    int hi = prev + max_off;
+    if (lo < 4300) lo = 4300;
+    if (hi > n - PBCH_TAPS - 2862) hi = n - PBCH_TAPS - 2862;
+    if (lo > hi) return -1;
+    int bp = -1;
+    for (int p = lo; p <= hi; p += 8) {
+        if (pss_pow_at(p, s_pss_root) > gate) { bp = p; break; }
+    }
+    if (bp < 0) return -1;
+    int f0 = bp - 24, f1 = bp + 24;
+    if (f0 < lo) f0 = lo;
+    if (f1 > hi) f1 = hi;
+    int64_t best = 0;
+    for (int p = f0; p <= f1; p++) {
+        int64_t pw = pss_pow_at(p, s_pss_root);
+        if (pw > best) { best = pw; bp = p; }
+    }
+    return bp;
+}
+
+/* Tail-biting rate-1/3 Viterbi (K = 7, 64 states), identical to the host
+ * reference: free start, best final state, bits read off the survivor path.
+ * llr positive = bit 0 more likely; hist = PSRAM (i + 1, 64) u8 predecessor. */
+static const int vbi_polys[3] = {0x6D, 0x4F, 0x57};   /* bit 0 = D^0 */
+static int viterbi_tbc(const int16_t *llr, uint8_t *hist, int *out_bits) {
+    const int N = 64;
+    int16_t met[N], nmet[N];
+    for (int s = 0; s < N; s++) met[s] = 0;           /* free start */
+    for (int i = 0; i < 40; i++) {
+        const int16_t b0 = llr[3 * i], b1 = llr[3 * i + 1], b2 = llr[3 * i + 2];
+        for (int s = 0; s < N; s++) nmet[s] = -32000;
+        for (int s = 0; s < N; s++) {
+            if (met[s] == -32000) continue;
+            for (int d = 0; d < 2; d++) {
+                int sr = (s << 1) | d;
+                int ns = sr & 0x3F;
+                int branch = met[s];
+                for (int p = 0; p < 3; p++) {
+                    int v = sr & vbi_polys[p], c = 0;
+                    while (v) { c ^= v & 1; v >>= 1; }
+                    int16_t ll = (p == 0) ? b0 : (p == 1) ? b1 : b2;
+                    branch += c ? -ll : ll;
+                }
+                if (branch > nmet[ns]) { nmet[ns] = branch; hist[i * 64 + ns] = (uint8_t)s; }
+            }
+        }
+        for (int s = 0; s < N; s++) met[s] = nmet[s];
+    }
+    int end = 0;
+    for (int s = 1; s < N; s++) if (met[s] > met[end]) end = s;
+    for (int i = 39; i >= 0; i--) {
+        out_bits[i] = end & 1;
+        end = hist[i * 64 + end];
+    }
+    return 0;
+}
+
+static uint16_t mib_crc16(const int *bits24) {
+    /* G(D) = D^16 + D^12 + D^5 + D^4 + D^3 + D + 1 (0x1063), MSB first. */
+    uint16_t reg = 0;
+    for (int i = 0; i < 24; i++) {
+        reg ^= (uint16_t)(bits24[i] << 15);
+        for (int b = 0; b < 16; b++)
+            reg = (reg & 0x8000) ? (uint16_t)((reg << 1) ^ 0x1063) : (uint16_t)(reg << 1);
+    }
+    return reg;
+}
+
+static const int pbch_bw[7] = {6, 15, 25, 50, 75, 100, 200};
+
+/* Stage 3 entry: requires a clean buffer derotated over its full span and a
+ * confirmed PCI (PSS + SSS done). Returns the decoded MIB bandwidth. */
+bool sdr5_cell_decode_mib(sdr5_cell_result_t *out) {
+    int pci = out->pci;
+    if (pci < 0) return false;
+
+    /* Scratch in PSRAM (the C5 internal-RAM BSS is guarded): per-subcarrier
+     * DFT result (2 x 72 x int32), per-frame channel (2 x 72 x int32), and the
+     * Viterbi predecessor history (40 x 64 u8). */
+    static const size_t SCR = 2 * PBCH_SC * 2 * sizeof(int32_t) + 2 * PBCH_SC * 2 * sizeof(int32_t) + 40 * 64;
+    int32_t *scratch = heap_caps_malloc(SCR, MALLOC_CAP_SPIRAM);
+    if (!scratch) { sdr5_dbg("mib scratch alloc FAIL\n"); return false; }
+    int32_t *r_re = scratch;
+    int32_t *r_im = scratch + PBCH_SC;
+    int32_t *h_re = scratch + 2 * PBCH_SC;
+    int32_t *h_im = h_re + PBCH_SC;
+    uint8_t *hist = (uint8_t *)(scratch + 4 * PBCH_SC);
+    static int16_t llr[120];
+
+    /* The four frame anchors: the detected PSS plus the next three PSS peaks
+     * (each 0.8..13 ms later, so both a real 5 ms half-frame repeat and the
+     * paced test emitter's ~1.6 ms subframe repeat work). */
+    /* The rate-matched 1920-bit stream is split into four 480-bit segments
+     * (one per subframe of the test emitter / one per 10 ms frame of a real
+     * cell), but the capture start is arbitrary, so the FIRST detected PSS
+     * may sit anywhere in the segment cycle. Collect up to four-plus-three
+     * anchors and try each of the four cycle phases; the CRC picks the one
+     * whose first anchor carries segment 0. */
+    int anchors[PBCH_NMAX];
+    int na = 0;
+    int64_t gate = 0;
+    {
+        int64_t sum = 0, cnt = 0;
+        for (int p = 0; p + PBCH_TAPS <= s_n; p += 32) {
+            int64_t pw = pss_pow_at(p, s_pss_root);
+            sum += pw >> 12; cnt++;   /* scaled: 37k x ~7e15 overflows int64 */
+        }
+        gate = 16 * ((cnt ? sum / cnt : 0) << 12);
+        if (gate < 1000) gate = 1000;
+    }
+    /* The first anchor must leave room for the slot0 l=0 CRS (-4284) and the
+     * last PBCH symbol (+2862 + 667). If the detected PSS is too close to an
+     * edge, skip it and let the chain find the next one. */
+    if (s_pss_peak >= 4300 && s_pss_peak + PBCH_TAPS + 2862 <= s_n)
+        anchors[na++] = s_pss_peak;
+    int prev = s_pss_peak;
+    while (na < PBCH_NMAX) {
+        int a = find_next_pss(prev, s_rate_mhz * 800, s_rate_mhz * 13000, gate);
+        if (a < 0) break;
+        anchors[na++] = a;
+        prev = a;
+    }
+    if (na < PBCH_NFR) { sdr5_dbg("mib no PSS anchor %d\n", na - 1); heap_caps_free(scratch); return false; }
+
+    int vshift = pci % 3;
+    /* Two anchor strides, because the PBCH frame structure differs:
+     *   stride 1 - the test emitter sends sync+PBCH in EVERY subframe (1 ms
+     *     spacing, segments cycling 0,1,2,3,0 over its 5-subframe block);
+     *   stride 2 - a real LTE cell sends PSS every 5 ms (subframes 0 and 5)
+     *     but PBCH only after the subframe-0 PSS, i.e. every 10 ms.
+     * Both are tried; the CRC-16 accepts only the right one. The segment
+     * cycle phase is arbitrary because the capture start is arbitrary: frame
+     * f of attempt `shift` is anchors[shift + f*stride] and must carry
+     * segment f, so the Gold sequence restarts per attempt. Up to 5 shifts
+     * (the emitter's 5-subframe block is a 5-anchor cycle, not 4). */
+    int ok = 0;
+    for (int stride = 1; stride <= 2 && !ok; stride++) {
+        int need = 1 + (PBCH_NFR - 1) * stride;
+        if (na < need) continue;
+        int tries = (na - need) / stride + 1;
+        if (tries > 5) tries = 5;
+        for (int shift = 0; shift < tries && !ok; shift++) {
+    gold_init((uint32_t)pci);
+    memset(llr, 0, sizeof(llr));
+    for (int f = 0; f < PBCH_NFR; f++) {
+        int anc = anchors[shift + f * stride];
+        /* Per-frame channel from port-0 CRS at slot 0 l = 0 and slot 1 l = 0
+         * (v = 0 both; 36.211 6.10.1.2) - the CRS symbols present for every
+         * antenna-port count. */
+        for (int k = 0; k < PBCH_SC; k++) h_re[k] = 0, h_im[k] = 0;
+        for (int c = 0; c < 2; c++) {
+            pbch_dft(anc + pbch_crs_off[c], r_re, r_im);
+            for (int m = 104; m < 116; m++) {
+                int o = (pci % 6) % 6;   /* v = 0 */
+                int k = 6 * m - 660 + o;
+                if (k < -36 || k > 35) continue;
+                int a, b;
+                crs_ab(pbch_crs_ns[c], 0, pci, m, &a, &b);
+                h_re[k + 36] += (int32_t)r_re[k + 36] * a + (int32_t)r_im[k + 36] * b;
+                h_im[k + 36] += (int32_t)r_im[k + 36] * a - (int32_t)r_re[k + 36] * b;
+            }
+        }
+        /* Linearly interpolate H between the ~12 CRS taps per symbol (flat
+         * beyond the outermost taps). */
+        for (int k = 0; k < PBCH_SC; k++) {
+            if (h_re[k] || h_im[k]) continue;
+            int prev = k, nxt = k;
+            while (prev >= 0 && !(h_re[prev] || h_im[prev])) prev--;
+            while (nxt < PBCH_SC && !(h_re[nxt] || h_im[nxt])) nxt++;
+            if (prev < 0 && nxt >= PBCH_SC) { h_re[k] = 1; continue; }
+            if (prev < 0) { h_re[k] = h_re[nxt]; h_im[k] = h_im[nxt]; continue; }
+            if (nxt >= PBCH_SC) { h_re[k] = h_re[prev]; h_im[k] = h_im[prev]; continue; }
+            int span = nxt - prev;
+            h_re[k] = (h_re[prev] * (nxt - k) + h_re[nxt] * (k - prev)) / span;
+            h_im[k] = (h_im[prev] * (nxt - k) + h_im[nxt] * (k - prev)) / span;
+        }
+        /* Demod the four PBCH symbols (240 REs, freq-first; the l = 0,1 rows
+         * leave holes where the assumed port-0..3 CRS live). */
+        int i = 0;
+        for (int l = 0; l < 4; l++) {
+            pbch_dft(anc + pbch_off[l], r_re, r_im);
+            for (int k = -36; k < 36; k++) {
+                if (l < 2 && (k - vshift) % 3 == 0) continue;
+                int32_t y_re = (int32_t)r_re[k + 36] * h_re[k + 36] + (int32_t)r_im[k + 36] * h_im[k + 36];
+                int32_t y_im = (int32_t)r_im[k + 36] * h_re[k + 36] - (int32_t)r_re[k + 36] * h_im[k + 36];
+                int bit0 = gold_bit() ^ (y_re >= 0 ? 0 : 1);
+                int bit1 = gold_bit() ^ (y_im >= 0 ? 0 : 1);
+                llr[sdr5_pbch_rm_map[sdr5_pbch_rm_idx[i % 120]]] += bit0 ? -1 : 1;
+                llr[sdr5_pbch_rm_map[sdr5_pbch_rm_idx[(i + 1) % 120]]] += bit1 ? -1 : 1;
+                i += 2;
+            }
+        }
+    }
+
+    int bits[40];
+    viterbi_tbc(llr, hist, bits);
+    int v = 0;
+    for (int i = 0; i < 24; i++) v = (v << 1) | bits[i];
+    int sfn = (v >> 10) & 0xFF;
+    uint16_t dec_crc = 0;
+    for (int i = 0; i < 16; i++) dec_crc = (uint16_t)((dec_crc << 1) | bits[24 + i]);
+    static const uint16_t masks[3] = {0x0000, 0xFFFF, 0x5555};
+    int ports[3] = {1, 2, 4};
+    int okp = -1;
+    for (int p = 0; p < 3 && okp < 0; p++)
+        if ((uint16_t)(mib_crc16(bits) ^ masks[p]) == dec_crc) okp = p;
+    if (okp >= 0) {
+        sdr5_dbg("mib ok (stride %d phase %d): %d antenna port(s), %d PRB, sfn %d\n",
+                 stride, shift, ports[okp], pbch_bw[(v >> 21) & 7], sfn);
+        out->mib_ok = true;
+        out->bw_rbs = pbch_bw[(v >> 21) & 7];
+        ok = 1;
+        break;
+    }
+    sdr5_dbg("mib crc fail stride %d phase %d (crc=%04x dec=%04x)\n",
+             stride, shift, mib_crc16(bits), dec_crc);
+        }
+    }
+    heap_caps_free(scratch);
+    return ok;
+}
+
 /* Full scan of one centre frequency. Stage 1 (PSS) + stage 2 (SSS) implemented;
  * later stages (MIB/SIB1) build on the same buffer. */
 bool sdr5_cell_scan(unsigned freq_mhz, unsigned gain, sdr5_cell_result_t *out) {
@@ -611,30 +998,77 @@ bool sdr5_cell_scan(unsigned freq_mhz, unsigned gain, sdr5_cell_result_t *out) {
         sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo);
         sdr5_cell_find_sss(out);
     }
-    if (out->sss_ok) return true;     /* decoded */
+    if (!out->sss_ok) {
+        /* Wide rescue: the SSS gate failed, so the carrier offset was beyond the
+         * narrow CFO window (whole-MHz tuning puts a real cell up to +-500 kHz off
+         * DC; the test emitter has been driven +-1 MHz). Re-capture a CLEAN buffer
+         * (the narrow pass already derotated a window of this one), then use the
+         * wide frequency-offset search to pull the burst onto DC and retry. */
+        sdr5_dbg("wide rescue: sss rejected, re-capturing\n");
+        n = sdr5_cell_capture(freq_mhz, 120, 3, 20, 8, (int)(gain ? gain : 40));
+        if (n > 0) {
+            int lag = 0;
+            int anc = sdr5_cell_anchor(&lag);
+            if (anc >= 0) {
+                int pos = 0;
+                int hz = sdr5_cell_offset_estimate(anc, lag, &pos);
+                if (hz != -2000000) {
+                    sdr5_dbg("wide est %d Hz pos %d anchor %d lag %d\n", hz, pos, anc, lag);
+                    sdr5_cell_derotate(0, s_n, hz);
+                    sdr5_cell_find_pss(out);
+                    if (out->sync_ok) {
+                        int cfo = sdr5_cell_cfo_estimate(s_pss_peak);
+                        sdr5_dbg("cfo est %d Hz (anchor %d root %d)\n", cfo, s_pss_peak, s_pss_root);
+                        sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo);
+                        sdr5_cell_find_sss(out);
+                    }
+                }
+            }
+        }
+    }
 
-    /* Wide rescue: the SSS gate failed, so the carrier offset was beyond the
-     * narrow CFO window (whole-MHz tuning puts a real cell up to +-500 kHz off
-     * DC; the test emitter has been driven +-1 MHz). Re-capture a CLEAN buffer
-     * (the narrow pass already derotated a window of this one), then use the
-     * wide frequency-offset search to pull the burst onto DC and retry. */
-    sdr5_dbg("wide rescue: sss rejected, re-capturing\n");
-    n = sdr5_cell_capture(freq_mhz, 120, 3, 20, 8, (int)(gain ? gain : 40));
-    if (n <= 0) return true;
-    int lag = 0;
-    int anc = sdr5_cell_anchor(&lag);
-    if (anc >= 0) {
-        int pos = 0;
-        int hz = sdr5_cell_offset_estimate(anc, lag, &pos);
-        if (hz != -2000000) {
-            sdr5_dbg("wide est %d Hz pos %d anchor %d lag %d\n", hz, pos, anc, lag);
-            sdr5_cell_derotate(0, s_n, hz);
+    if (out->sss_ok) {
+        /* Stage 3: PBCH / MIB. The passes above only derotated a small window
+         * (narrow) or a buffer that was never fully corrected, and MIB needs
+         * the FULL 40 ms span coherent, so re-capture a clean buffer, pull the
+         * carrier onto DC, and verify with the SSS filter (unlike the ZC PSS it
+         * is offset-sensitive, so it doubles as the quality gate). */
+        sdr5_dbg("mib: re-capturing for PBCH\n");
+        n = sdr5_cell_capture(freq_mhz, 120, 3, 20, 8, (int)(gain ? gain : 40));
+        if (n > 0) {
             sdr5_cell_find_pss(out);
             if (out->sync_ok) {
+                /* The main scan only reached SSS via the narrow CFO window (or
+                 * the wide rescue). Try the narrow estimate first: cheaper and,
+                 * measured on this signal, more reliable than the wide greedy
+                 * grid, which can lock a spurious hz that still passes the
+                 * periodicity gate. */
                 int cfo = sdr5_cell_cfo_estimate(s_pss_peak);
-                sdr5_dbg("cfo est %d Hz (anchor %d root %d)\n", cfo, s_pss_peak, s_pss_root);
-                sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo);
-                sdr5_cell_find_sss(out);
+                sdr5_dbg("mib cfo %d Hz (narrow)\n", cfo);
+                sdr5_cell_derotate(0, s_n, cfo);
+                sdr5_cell_find_pss(out);
+                if (out->sync_ok) sdr5_cell_find_sss(out);
+                if (!out->sss_ok) {
+                    /* Offset beyond the narrow window (the main scan passed via
+                     * the wide rescue): clean buffer + wide estimate. */
+                    sdr5_dbg("mib: narrow cfo failed, wide estimate\n");
+                    n = sdr5_cell_capture(freq_mhz, 120, 3, 20, 8, (int)(gain ? gain : 40));
+                    if (n > 0) {
+                        int lag = 0, anc = sdr5_cell_anchor(&lag), pos = 0;
+                        int hz = (anc >= 0) ? sdr5_cell_offset_estimate(anc, lag, &pos) : -2000000;
+                        if (hz != -2000000) {
+                            sdr5_dbg("mib wide est %d Hz\n", hz);
+                            sdr5_cell_derotate(0, s_n, hz);
+                            sdr5_cell_find_pss(out);
+                            if (out->sync_ok) {
+                                int cfo2 = sdr5_cell_cfo_estimate(s_pss_peak);
+                                sdr5_cell_derotate(s_pss_peak - 850, 1050, cfo2);
+                                sdr5_cell_find_sss(out);
+                            }
+                        }
+                    }
+                }
+                if (out->sss_ok) sdr5_cell_decode_mib(out);
             }
         }
     }
