@@ -94,7 +94,21 @@ idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
 
 if [ "$FLASH" = "1" ]; then
     echo "==> flash (board: $BOARD, port: $PORT)"
-    idf.py -B "$BUILD_DIR" -p "$PORT" flash monitor
+    case "$BOARD" in
+        mini) FSIZE=4MB ;;
+        *)    FSIZE=8MB ;;
+    esac
+    # Leave the board in the download bootloader (--after no-reset): esptool's own
+    # post-flash reset (hard-reset via the RTS pin) has been seen to leave Board A
+    # in a boot loop. We reboot it with the proven pyserial DTR/RTS pulse instead.
+    python -m esptool --chip esp32c5 -b 460800 -p "$PORT" \
+        --before default-reset --after no-reset \
+        write-flash -fm dio -fs "$FSIZE" -ff 80m \
+        0x2000 "$BUILD_DIR/bootloader/bootloader.bin" \
+        0x8000 "$BUILD_DIR/partition_table/partition-table.bin" \
+        0x10000 "$BUILD_DIR/esp_sdr.bin"
+    echo "==> reboot (DTR/RTS pulse) + verify boot"
+    ../.venv/bin/python ../tools/verify_boot.py "$PORT"
 fi
 
 echo "==> done: esp-sdr/$BUILD_DIR/esp_sdr.bin"
