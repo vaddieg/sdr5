@@ -123,6 +123,8 @@ void sdr5_tx_iq_stop(void) {
     sdr5_tx_chain_off(0);
     active = false;
     words = NULL;
+    /* Keep the SRAM staging buffer for the next burst (re-allocating 120 KB each
+     * time would fragment the heap). It is freed only when the app shuts down. */
 }
 
 bool sdr5_tx_iq_active(void) { return active; }

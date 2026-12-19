@@ -138,7 +138,9 @@ def parse_cell(raw):
                         pci=int.from_bytes(seg[9:11], "little", signed=True),
                         nid1=int.from_bytes(seg[11:13], "little", signed=True),
                         nid2=int.from_bytes(seg[13:15], "little", signed=True),
-                        flags=seg[15], bw=seg[16]))
+                        flags=seg[15], bw=seg[16],
+                        mcc=int.from_bytes(seg[17:19], "little", signed=True),
+                        mnc=int.from_bytes(seg[19:21], "little", signed=True)))
         raw.buf = raw.buf[i + 25:]; i = 0
 
 
@@ -217,7 +219,7 @@ def main():
         while time.time() - t0 < 240 and not results:
             rx.poll(0.4)
             for ln in rx.take_text():
-                if "pss" in ln or "cell" in ln or "sss" in ln or "mib" in ln or "cfo" in ln or "wide" in ln or "anchor" in ln:
+                if any(t in ln for t in ("pss", "cell", "sss", "mib", "sib1", "cfo", "wide", "anchor")):
                     print("   log:", ln)
             if rx.rebooted:
                 print("   !! Board A rebooted mid-run: the capture was cut, result is meaningless")
@@ -233,10 +235,11 @@ def main():
         for r in results:
             print(f"S5CE: status={r['status']} freq={r['freq']} MHz pci={r['pci']} nid1={r['nid1']} "
                   f"nid2={r['nid2']} flags=0x{r['flags']:02x} "
-                  f"(pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1}, mib {(r['flags'] >> 2) & 1}) bw={r['bw']}")
+                  f"(pss {r['flags'] & 1}, sss {(r['flags'] >> 1) & 1}, mib {(r['flags'] >> 2) & 1}, "
+                  f"plmn {(r['flags'] >> 3) & 1}) bw={r['bw']} mcc={r['mcc']:03d} mnc={r['mnc']}")
         if not results:
             print("no S5CE frame arrived")
-        print("expected: pci=210 nid1=70 nid2=0 flags=0x07 (pss+sss+mib) bw=25",
+        print("expected: pci=210 nid1=70 nid2=0 flags=0x0f (pss+sss+mib+plmn) bw=15 mcc=310 mnc=260",
               "| INVALID (A rebooted)" if invalid else "")
         # The emitter must never outlive this script: stop it, confirm with an ACK, then
         # hard-reset Board B regardless of how the run ended.

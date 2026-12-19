@@ -5,8 +5,11 @@
 CONFIG_IDF_TARGET="esp32c5"
 # CONFIG_ESPTOOLPY_FLASHSIZE_2MB is not set
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-# Single factory app image; no OTA needed.
-CONFIG_PARTITION_TABLE_SINGLE_APP=y
+# Single factory app image; no OTA needed. The stock 1 MB single-app partition
+# is too small now that the 40 ms LTE SIB1 test waveform (480 KB) is const in
+# flash: use the 3 MB factory partition (fits the mini's 4 MB flash).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-stream.csv"
 # No external PSRAM: the waterfall history falls back to internal RAM.
 # CONFIG_SPIRAM is not set
 # Board B pin/geometry selection (Kconfig "sdr5 board").

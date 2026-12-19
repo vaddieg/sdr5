@@ -1706,7 +1706,7 @@ static bool txiq_on(unsigned kind, unsigned khz, unsigned amp, int qval) {
     unsigned n, rate;
     if (kind == 3) {
         tab = sdr5_tx_lte_3ms;
-        n = SDR5_TX_LTE_N;
+        n = SDR5_TX_LTE_N; /* full 40 ms period (4 PBCH segments) */
         rate = SDR5_TX_LTE_RATE;
     } else {
         if (!app->iq_tab)

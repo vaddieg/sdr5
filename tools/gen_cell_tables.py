@@ -160,6 +160,16 @@ def main():
     emit_array(lines, "sdr5_pbch_dft_im", pbch_im)
     emit_array(lines, "sdr5_pbch_rm_idx", rm_idx, ctype="uint8_t", per_line=20)
     emit_array(lines, "sdr5_pbch_rm_map", rm_map, ctype="int16_t", per_line=20)
+    # On-the-fly per-subcarrier DFT phase LUT for the PDSCH: 2000 entries of
+    # Q8 cos/sin, index i = angle 2*pi*i/2000. 15 kHz at 10 Msps advances
+    # 3/2000 of a turn per sample, so for subcarrier k the per-tap index step is
+    # (3*k) mod 2000 - exact, for any k. A 2000-entry table is 8 KB of flash.
+    ph_n = 2000
+    ph_q = 256
+    ph_cos = [int(round(ph_q * math.cos(2 * math.pi * i / ph_n))) for i in range(ph_n)]
+    ph_sin = [int(round(ph_q * math.sin(2 * math.pi * i / ph_n))) for i in range(ph_n)]
+    emit_array(lines, "sdr5_dft_cos", ph_cos, ctype="int16_t", per_line=20)
+    emit_array(lines, "sdr5_dft_sin", ph_sin, ctype="int16_t", per_line=20)
     for u in ROOTS:
         re, im = render(pss_values(u))
         emit_array(lines, f"sdr5_pss_re_{u}", re)

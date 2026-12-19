@@ -54,6 +54,11 @@ bool sdr5_cell_find_sss(sdr5_cell_result_t *out);
  * clean, fully de-rotated capture; fills mib_ok + bw_rbs. */
 bool sdr5_cell_decode_mib(sdr5_cell_result_t *out);
 
+/* Stage 4: SIB1 PDSCH decode in subframe 5 (blind CFI x nprb x RV search,
+ * CRC-24A selects the grant). Needs a successful MIB decode on the same
+ * buffer; fills plmn_ok + mcc/mnc from the decoded SIB1. */
+bool sdr5_cell_decode_sib1(sdr5_cell_result_t *out);
+
 /* Run a full scan of one centre frequency (capture + decode). Slow. gain: PHY gain
  * code, 0 = the module default (40), 255 = AGC. */
 bool sdr5_cell_scan(unsigned freq_mhz, unsigned gain, sdr5_cell_result_t *out);
