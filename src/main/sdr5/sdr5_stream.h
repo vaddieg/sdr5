@@ -32,6 +32,13 @@ void sdr5_scan_frame(uint8_t status);
 int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
                    const int16_t *iq);
 
+/* Low-memory variant: begin a capture, stream raw receiver words in bounded
+ * chunks, then end it.  words uses the C5 32-bit I/-Q packing described in
+ * sdr5_rx.h.  The caller must not start another capture until end returns. */
+int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values);
+int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples);
+int sdr5_iq_stream_end(void);
+
 /* Write a message straight to the USB console (the native Serial/JTAG port).
  * Reliable: bypasses the log component entirely. For diagnostics. */
 void sdr5_dbg(const char *fmt, ...);

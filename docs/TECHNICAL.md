@@ -219,11 +219,15 @@ payloads; S5ID CRC covers length plus payload. The host utility uses raw USB
 descriptors, enters USB mode, validates frames, and restores normal UI mode:
 
 ```sh
-python3 tools/sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW] [--wire]
+python3 tools/sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW] [--rate 80|40|20|10] [--wire]
 ```
 
-The frequency must fit the u32 Hz wire field (400–4294 MHz). This is a development
-RX capture path, not an LTE network scanner.
+`N_MS` is 1–400 ms and the default/rate-limited slowest rate is 10 MS/s.  The
+firmware streams each receiver snapshot in small frames, so it does not need a
+whole-capture PSRAM allocation and can be used on the mini board.  These are
+bounded snapshots, not a gapless RF stream.  The frequency
+must fit the u32 Hz wire field (400–4294 MHz).  This is a development RX capture
+path, not an LTE network scanner.
 
 ### Wi-Fi SSID scan (device → host)
 

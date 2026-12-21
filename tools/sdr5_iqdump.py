@@ -2,7 +2,7 @@
 """Capture raw RX IQ from Board A without resetting the USB serial port.
 
 Usage: sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW]
-       [--timeout SECONDS] [--wire]
+       [--rate 80|40|20|10] [--timeout SECONDS] [--wire]
 
 The optional BW is a signed analog bandwidth in MHz.  Omitting it preserves the
 firmware's wide-BW default.  The S5IQ count is int16 I/Q values (two per complex
@@ -164,14 +164,16 @@ def main():
     ap.add_argument("lpf", nargs="?", default=8, type=_int)
     ap.add_argument("gain", nargs="?", default=40, type=_int)
     ap.add_argument("bw", nargs="?", default=None, type=_int)
+    ap.add_argument("--rate", type=_int, choices=(80, 40, 20, 10), default=10,
+                    help="receiver sample rate in MS/s (default: 10)")
     ap.add_argument("--timeout", type=float, default=180.0)
     ap.add_argument("--wire", action="store_true", help="save the raw USB wire log")
     args = ap.parse_args()
     out = args.out or "iq_%d.iq" % args.freq_mhz
     if not (400 <= args.freq_mhz <= 4294):
         ap.error("IQDUMP frequency must be 400..4294 MHz (u32 Hz wire field)")
-    if not (20 <= args.n_ms <= 400 and args.timeout > 0):
-        ap.error("N_MS must be 20..400 and timeout positive")
+    if not (1 <= args.n_ms <= 400 and args.timeout > 0):
+        ap.error("N_MS must be 1..400 and timeout positive")
     if args.lpf not in (-1, 0, 4, 8, 12):
         ap.error("LPF must be -1 (auto), 0, 4, 8, or 12")
     if not 0 <= args.gain <= 255:
@@ -196,11 +198,15 @@ def main():
         iq_args = (args.freq_mhz.to_bytes(4, "little") +
                    args.n_ms.to_bytes(2, "little") +
                    bytes([(args.lpf + 1) & 0xFF, args.gain]))
-        if args.bw is not None:
-            iq_args += bytes([args.bw & 0xFF])
-        print("IQDUMP %d MHz, %d ms, LPF %d, gain %d, BW %s" %
+        # Preserve the original optional-BW command layout.  When a non-default
+        # rate is requested, append the rate after BW (wide=0 if BW was omitted).
+        if args.bw is not None or args.rate != 10:
+            bw_arg = args.bw if args.bw is not None else 0
+            rate_code = {80: 0, 40: 1, 20: 2, 10: 3}[args.rate]
+            iq_args += bytes([bw_arg & 0xFF, rate_code])
+        print("IQDUMP %d MHz, %d ms, LPF %d, gain %d, BW %s, rate %d MS/s" %
               (args.freq_mhz, args.n_ms, args.lpf, args.gain,
-               "default" if args.bw is None else args.bw), flush=True)
+               "default" if args.bw is None else args.bw, args.rate), flush=True)
         _command(fd, 0x0A, iq_args)
         deadline = time.monotonic() + args.timeout
         while not parser.end and time.monotonic() < deadline:

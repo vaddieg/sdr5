@@ -127,8 +127,17 @@ void sdr5_scan_frame(uint8_t status) {
 
 /* ---- Raw IQ stream (development aid) ------------------------------------- */
 static bool iq_write_frame(const uint8_t *buf, size_t len) {
-    int w = usb_serial_jtag_write_bytes(buf, len, 500);
-    return w == (int)len && usb_serial_jtag_wait_tx_done(1000) == ESP_OK;
+    /* Keep each driver write small.  A large S5ID write can time out even
+     * while the host is reading; short writes also work on the mini board. */
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > 512) n = 512;
+        int w = usb_serial_jtag_write_bytes(buf + off, n, 500);
+        if (w <= 0 || (size_t)w > n) return false;
+        off += (size_t)w;
+    }
+    return usb_serial_jtag_wait_tx_done(1000) == ESP_OK;
 }
 
 static bool iq_send(uint8_t *buf, const char magic[4],
@@ -141,13 +150,95 @@ static bool iq_send(uint8_t *buf, const char magic[4],
     return iq_write_frame(buf, 8 + (size_t)len);
 }
 
+/* Low-memory raw-word streaming.  The caller captures one RF snapshot at a
+ * time; these functions convert and send small frames without allocating a
+ * whole-capture buffer.  This is important on the mini board without PSRAM. */
+#define SDR5_IQ_CHUNK_SAMPLES 256u
+#define SDR5_IQ_CHUNK_VALUES  (SDR5_IQ_CHUNK_SAMPLES * 2u)
+static uint8_t iq_raw_buf[6 + SDR5_IQ_CHUNK_VALUES * 2 + 4];
+static bool iq_raw_active;
+static uint32_t iq_raw_remaining;
+
+static int16_t iq_s10(int v) {
+    v &= 0x3ff;
+    return (int16_t)((v ^ 0x200) - 0x200);
+}
+
+static void iq_put16(uint8_t *p, int16_t v) {
+    uint16_t u = (uint16_t)v;
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+}
+
+int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values) {
+    if (iq_raw_active || n_values == 0 || (n_values & 1) ||
+        !usb_serial_jtag_is_connected())
+        return -1;
+
+    uint8_t h[12];
+    for (int i = 0; i < 4; i++) {
+        h[i] = (uint8_t)(freq_hz >> (8 * i));
+        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
+        h[8 + i] = (uint8_t)(n_values >> (8 * i));
+    }
+    iq_raw_active = true;
+    iq_raw_remaining = n_values;
+    if (!iq_send(iq_raw_buf, "S5IQ", h, sizeof(h))) {
+        iq_raw_active = false;
+        iq_raw_remaining = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples) {
+    if (!iq_raw_active || !words || n_samples == 0 ||
+        n_samples > iq_raw_remaining / 2)
+        return -1;
+
+    while (n_samples) {
+        unsigned chunk = n_samples > SDR5_IQ_CHUNK_SAMPLES
+                       ? SDR5_IQ_CHUNK_SAMPLES : n_samples;
+        uint32_t len = chunk * 2; /* int16 values */
+        uint32_t payload = len * 2;
+        memcpy(iq_raw_buf, "S5ID", 4);
+        iq_raw_buf[4] = (uint8_t)len;
+        iq_raw_buf[5] = (uint8_t)(len >> 8);
+        for (unsigned j = 0; j < chunk; j++) {
+            uint32_t w = words[j];
+            iq_put16(iq_raw_buf + 6 + 4 * j,
+                     iq_s10((int)(w & 0x3ff)));
+            /* The receiver field is -Q; restore captured I/Q convention. */
+            iq_put16(iq_raw_buf + 6 + 4 * j + 2,
+                     (int16_t)(-iq_s10((int)((w >> 10) & 0x3ff))));
+        }
+        uint32_t crc = esp_rom_crc32_le(0, iq_raw_buf + 4, 2 + payload);
+        for (int i = 0; i < 4; i++)
+            iq_raw_buf[6 + payload + i] = (uint8_t)(crc >> (8 * i));
+        if (!iq_write_frame(iq_raw_buf, 10 + payload)) return -1;
+        vTaskDelay(pdMS_TO_TICKS(5));
+        words += chunk;
+        n_samples -= chunk;
+        iq_raw_remaining -= len;
+    }
+    return 0;
+}
+
+int sdr5_iq_stream_end(void) {
+    if (!iq_raw_active) return -1;
+    bool ok = iq_send(iq_raw_buf, "S5IE", NULL, 0);
+    iq_raw_active = false;
+    iq_raw_remaining = 0;
+    return ok ? 0 : -1;
+}
+
 int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
                    const int16_t *iq) {
     if (!iq || n_values == 0 || (n_values & 1) ||
         !usb_serial_jtag_is_connected())
         return -1;
 
-    const uint32_t chunk = 4096; /* int16 values per S5ID frame */
+    const uint32_t chunk = SDR5_IQ_CHUNK_VALUES; /* int16 values per S5ID frame */
     uint8_t *buf = malloc(6 + (size_t)chunk * 2 + 4);
     if (!buf) return -1;
 
