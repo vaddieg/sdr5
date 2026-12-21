@@ -26,6 +26,12 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
  * sdr5_scan.c) and streams one record if a host is attached. */
 void sdr5_scan_frame(uint8_t status);
 
+/* Stream interleaved int16 I/Q as S5IQ/S5ID/S5IE records.  n_values counts
+ * int16 values (two per complex sample), not complex samples.  Returns 0 on
+ * success and -1 on an invalid argument or USB write/timeout failure. */
+int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
+                   const int16_t *iq);
+
 /* Write a message straight to the USB console (the native Serial/JTAG port).
  * Reliable: bypasses the log component entirely. For diagnostics. */
 void sdr5_dbg(const char *fmt, ...);

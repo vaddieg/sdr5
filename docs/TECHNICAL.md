@@ -186,6 +186,8 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
+  0x0A  u32 LE centre MHz, u16 LE duration ms, u8 LPF+1, u8 gain,
+        optional i8 analog BW MHz (omitted = wide)
   0x0B  u8 on/off, u8 attenuation (0.25 dB units; 0 = keep current)
         -> toggle the development CW carrier at the tuned centre
 ```
@@ -207,6 +209,21 @@ Host utility:
 ```sh
 python3 tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ] [BACKOFF]
 ```
+
+### Raw IQ dump (RX only)
+
+`IQDUMP` (0x0A) captures raw IQ through the normal receiver API and streams
+`S5IQ` (frequency Hz, rate Hz, int16-value count), `S5ID` data frames, and `S5IE`.
+The count is int16 I/Q values, two per complex sample. S5IQ/S5IE CRCs cover their
+payloads; S5ID CRC covers length plus payload. The host utility uses raw USB
+descriptors, enters USB mode, validates frames, and restores normal UI mode:
+
+```sh
+python3 tools/sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW] [--wire]
+```
+
+The frequency must fit the u32 Hz wire field (400–4294 MHz). This is a development
+RX capture path, not an LTE network scanner.
 
 ### Wi-Fi SSID scan (device → host)
 

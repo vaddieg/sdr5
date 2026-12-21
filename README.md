@@ -35,19 +35,18 @@ planned Mini ESP32-C5 (280×240, no PSRAM) variant are in
 Requires git and Python 3.10+; the script clones/installs the rest.
 
 ```sh
-./build.sh            # clone esp-sdr (pinned), set up ESP-IDF, build (XIAO board)
+./build.sh xiao       # build the XIAO-ESP32-C5 (the default if omitted)
 ./build.sh mini       # build the Mini ESP32-C5 variant (280x240, no PSRAM)
-./build.sh flash      # also flash + open the monitor
+./build.sh xiao flash /dev/cu.usbmodemXXX
 ./build.sh mini flash /dev/cu.usbmodemXXX
+
+# Flash uses --after no-reset, then verify_boot.py performs the proven DTR/RTS
+# reboot and checks the boot log plus a valid SET_FREQ ACK.
 ```
 
-Flash manually (any port the board shows):
-
-```sh
-cd esp-sdr
-source ~/esp/esp-idf/export.sh
-idf.py -B build -p /dev/cu.usbmodemXXX flash
-```
+Use the scripted flash commands above for a safe flash. They select the correct
+flash size, leave the board in the download bootloader with `--after no-reset`,
+and run `tools/verify_boot.py` for the DTR/RTS reboot and ACK check.
 
 ## Using it
 

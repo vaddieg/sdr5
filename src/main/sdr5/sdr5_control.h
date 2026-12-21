@@ -32,6 +32,9 @@
  *              | crc32 u32 LE        (crc over the bytes after the magic)
  *           status 0 = ok, 1 = error/failed. auth is a wifi_auth_mode_t value
  *           (0 open, 1 WEP, 2 WPA, 3 WPA2, 4 WPA/WPA2, 5 WPA2-ent, 6 WPA3).
+ *   IQDUMP     0x0A  arg = u32 freq MHz, u16 duration ms, u8 LPF+1,
+ *                    u8 gain, optional i8 analog BW MHz (omitted = wide)
+ *           Capture raw RX IQ and stream S5IQ/S5ID/S5IE frames.
  *   TXCW       0x0B  arg = u8 on/off, u8 attenuation (0.25 dB units; 0=keep)
  *           Toggle the development CW carrier at the currently tuned frequency.
  */
@@ -43,6 +46,7 @@
 #define SDR5_CMD_SET_USB    0x07
 #define SDR5_CMD_ACQUIRE    0x06
 #define SDR5_CMD_SCAN       0x08
+#define SDR5_CMD_IQDUMP     0x0A
 #define SDR5_CMD_TXCW       0x0B
 
 #define SDR5_ACK_OK         0
@@ -52,7 +56,7 @@
 typedef struct {
     uint8_t id;
     uint8_t len;      /* number of bytes in arg[] */
-    uint8_t arg[8];   /* argument bytes (little-endian) */
+    uint8_t arg[16];  /* argument bytes (little-endian); larger requests are rejected */
 } sdr5_cmd_t;
 
 void sdr5_control_start(void);        /* init the reader (call once at boot) */

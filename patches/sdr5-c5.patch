@@ -11,7 +11,7 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..4d7bfb1 100644
+index bb82010..34f8100 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
@@ -34,7 +34,7 @@ index bb82010..4d7bfb1 100644
 +    if(NOT IDF_TARGET STREQUAL "esp32c5")
 +        message(FATAL_ERROR "ESP_SDR_SDR5 requires ESP32-C5")
 +    endif()
-+    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_scan.c" "sdr5/sdr5_stream.c" "sdr5/sdr5_tx.c")
++    list(APPEND sources "sdr5/sdr5_app.c" "sdr5/sdr5_battery.c" "sdr5/sdr5_buzzer.c" "sdr5/sdr5_control.c" "sdr5/sdr5_display.c" "sdr5/sdr5_encoder.c" "sdr5/sdr5_font.c" "sdr5/sdr5_iq.c" "sdr5/sdr5_scan.c" "sdr5/sdr5_stream.c" "sdr5/sdr5_tx.c")
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -518,10 +518,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..d8acd47
+index 0000000..4aa1f0f
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2175 @@
+@@ -0,0 +1,2194 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -565,6 +565,7 @@ index 0000000..d8acd47
 +#include "sdr5_rx.h"
 +#include "sdr5_scan.h"
 +#include "sdr5_stream.h"
++#include "sdr5_iq.h"
 +#include "sdr5_tx.h"
 +
 +static const char *TAG = "sdr5";
@@ -2182,6 +2183,24 @@ index 0000000..d8acd47
 +        app->redraw_full = true;
 +        return SDR5_ACK_OK;
 +    }
++    case SDR5_CMD_IQDUMP: {
++        /* Raw RX-only IQ dump.  Required args are freq MHz (u32), duration
++         * ms (u16), LPF+1 and gain.  Optional byte 8 is signed analog BW. */
++        if (c->len < 6) return SDR5_ACK_ERR_PARAM;
++        unsigned mhz = hcmd_u32(c, 0);
++        unsigned n_ms = hcmd_u16(c, 4);
++        int lpf = c->len >= 7 ? (int)hcmd_u8(c, 6) - 1 : -2; /* -2=unchanged */
++        int gain = c->len >= 8 ? (int)hcmd_u8(c, 7) : 0;     /* 0=unchanged */
++        int bw = c->len >= 9 ? (int)(int8_t)hcmd_u8(c, 8) : 0; /* 0=wide */
++        if (mhz < 400u || mhz > 6000u || mhz > UINT32_MAX / 1000000u)
++            return SDR5_ACK_ERR_RANGE;
++        if (n_ms < 20u) n_ms = 20u;
++        if (n_ms > 400u) n_ms = 400u;
++        if (sdr5_iq_dump(mhz, n_ms, SDR_RATE_10M, bw, lpf, gain) != 0)
++            return SDR5_ACK_ERR_PARAM;
++        app->redraw_full = true;
++        return SDR5_ACK_OK;
++    }
 +    case SDR5_CMD_TXCW: {
 +        /* byte0: 1=on, 0=off; byte1: attenuation, 0=keep current. */
 +        if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
@@ -3064,10 +3083,10 @@ index 0000000..41d100b
 +void sdr5_buzzer_alert(void);           /* a short two-tone "detected" chirp */
 diff --git a/main/sdr5/sdr5_control.c b/main/sdr5/sdr5_control.c
 new file mode 100644
-index 0000000..3984f6d
+index 0000000..fdb9012
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.c
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,91 @@
 +/* Host -> device control (Phase 2). The desktop app sends small "S5C1"
 + * command frames; the firmware replies with "S5A1" acks.
 + *
@@ -3114,16 +3133,23 @@ index 0000000..3984f6d
 +    if (count < RING_CAP) { ring[head] = *c; head = (head + 1) % RING_CAP; count++; }
 +}
 +
-+static void parse_frame(const uint8_t *buf) {
++static bool parse_frame(const uint8_t *buf) {
 +    uint8_t alen = buf[5];
-+    sdr5_cmd_t c; c.id = buf[4]; c.len = alen;
-+    for (int i = 0; i < alen && i < 8; i++) c.arg[i] = buf[6 + i];
++    sdr5_cmd_t c = {0};
++    if (alen > sizeof(c.arg)) {
++        ESP_LOGW(CTL_TAG, "cmd 0x%02x too many args: %u", buf[4], alen);
++        sdr5_control_ack(buf[4], SDR5_ACK_ERR_PARAM);
++        return false;
++    }
++    c.id = buf[4]; c.len = alen;
++    for (int i = 0; i < alen; i++) c.arg[i] = buf[6 + i];
 +    push(&c);
 +    ESP_LOGI(CTL_TAG, "cmd 0x%02x len=%u", buf[4], alen);
++    return true;
 +}
 +
 +int sdr5_control_poll(void) {
-+    uint8_t buf[64];
++    uint8_t buf[6 + 255 + 4]; /* maximum S5C1 frame size */
 +    int len = 0;
 +    int r = usb_serial_jtag_read_bytes(buf, sizeof(buf), 5);
 +    if (r <= 0) return 0;
@@ -3133,7 +3159,7 @@ index 0000000..3984f6d
 +        int off = 0;
 +        while (off + 4 <= len && memcmp(buf + off, "S5C1", 4) != 0) off++;
 +        if (off > 0) { memmove(buf, buf + off, (size_t)(len - off)); len -= off; continue; }
-+        uint8_t id = buf[4], alen = buf[5];
++        uint8_t alen = buf[5];
 +        int total = 6 + (int)alen + 4;
 +        if (len < total) break;
 +        uint32_t crc = (uint32_t)buf[6 + alen] | ((uint32_t)buf[7 + alen] << 8) |
@@ -3142,8 +3168,7 @@ index 0000000..3984f6d
 +        if (esp_rom_crc32_le(0, buf + 4, (size_t)(2 + alen)) != crc) {
 +            memmove(buf, buf + 1, (size_t)(len - 1)); len--; continue;   /* resync */
 +        }
-+        parse_frame(buf);
-+        parsed++;
++        if (parse_frame(buf)) parsed++;
 +        len -= total;
 +        if (len > 0) memmove(buf, buf + total, (size_t)len);
 +    }
@@ -3155,10 +3180,10 @@ index 0000000..3984f6d
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..90b7fd2
+index 0000000..9646493
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +#ifndef SDR5_CONTROL_H
 +#define SDR5_CONTROL_H
 +
@@ -3193,6 +3218,9 @@ index 0000000..90b7fd2
 + *              | crc32 u32 LE        (crc over the bytes after the magic)
 + *           status 0 = ok, 1 = error/failed. auth is a wifi_auth_mode_t value
 + *           (0 open, 1 WEP, 2 WPA, 3 WPA2, 4 WPA/WPA2, 5 WPA2-ent, 6 WPA3).
++ *   IQDUMP     0x0A  arg = u32 freq MHz, u16 duration ms, u8 LPF+1,
++ *                    u8 gain, optional i8 analog BW MHz (omitted = wide)
++ *           Capture raw RX IQ and stream S5IQ/S5ID/S5IE frames.
 + *   TXCW       0x0B  arg = u8 on/off, u8 attenuation (0.25 dB units; 0=keep)
 + *           Toggle the development CW carrier at the currently tuned frequency.
 + */
@@ -3204,6 +3232,7 @@ index 0000000..90b7fd2
 +#define SDR5_CMD_SET_USB    0x07
 +#define SDR5_CMD_ACQUIRE    0x06
 +#define SDR5_CMD_SCAN       0x08
++#define SDR5_CMD_IQDUMP     0x0A
 +#define SDR5_CMD_TXCW       0x0B
 +
 +#define SDR5_ACK_OK         0
@@ -3213,7 +3242,7 @@ index 0000000..90b7fd2
 +typedef struct {
 +    uint8_t id;
 +    uint8_t len;      /* number of bytes in arg[] */
-+    uint8_t arg[8];   /* argument bytes (little-endian) */
++    uint8_t arg[16];  /* argument bytes (little-endian); larger requests are rejected */
 +} sdr5_cmd_t;
 +
 +void sdr5_control_start(void);        /* init the reader (call once at boot) */
@@ -3689,6 +3718,120 @@ index 0000000..e56db1b
 +
 +/* Row-major glyph, or NULL for blank (space / unknown). */
 +const char *font_glyph(char c);
+diff --git a/main/sdr5/sdr5_iq.c b/main/sdr5/sdr5_iq.c
+new file mode 100644
+index 0000000..9e76035
+--- /dev/null
++++ b/main/sdr5/sdr5_iq.c
+@@ -0,0 +1,90 @@
++/* Generic raw-IQ capture for the host development tool.
++ *
++ * This module deliberately has no cellular decoder dependencies.  The C5
++ * returns one 32-bit word per complex sample: signed 10-bit I in bits 0..9 and
++ * signed 10-bit -Q in bits 10..19.  Convert both fields explicitly; a shift
++ * alone does not sign-extend bit 9 on the C5.
++ */
++#include "sdr5_iq.h"
++
++#include <stdlib.h>
++#include "esp_heap_caps.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "sdr5_rx.h"
++#include "sdr5_stream.h"
++
++/* Keep the allocation within the Board A PSRAM budget.  The capture is split
++ * into the receiver's bounded snapshots; this is a dump, not a claim of a
++ * gapless RF stream. */
++#define SDR5_IQ_MAX_COMPLEX 1500000u
++
++static int rate_to_mhz(unsigned rate_code) {
++    switch (rate_code) {
++    case SDR_RATE_80M: return 80;
++    case SDR_RATE_40M: return 40;
++    case SDR_RATE_20M: return 20;
++    case SDR_RATE_10M: return 10;
++    default: return 0;
++    }
++}
++
++static int16_t s10(int v) {
++    v &= 0x3ff;
++    return (int16_t)((v ^ 0x200) - 0x200);
++}
++
++int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
++                 int bw, int lpf, int gain) {
++    int rate_mhz = rate_to_mhz(rate_code);
++    /* S5IQ has a u32 frequency field in Hz.  Do not silently overflow it. */
++    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 6000u || n_ms == 0 ||
++        freq_mhz > UINT32_MAX / 1000000u)
++        return -1;
++
++    uint64_t target64 = (uint64_t)n_ms * (unsigned)rate_mhz * 1000u;
++    if (target64 == 0) return -1;
++    unsigned target = target64 > SDR5_IQ_MAX_COMPLEX
++                    ? SDR5_IQ_MAX_COMPLEX : (unsigned)target64;
++    size_t bytes = (size_t)target * 2 * sizeof(int16_t);
++    int16_t *buf = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
++    if (!buf) buf = heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
++    if (!buf) return -1;
++
++    if (bw >= 0) sdr_bandwidth(bw);
++    if (lpf >= 0) sdr_lpf(lpf);
++    if (gain == 255) sdr_gain_set(false, 0);
++    else if (gain > 0) sdr_gain_set(true, (unsigned)gain);
++    if (!sdr_tune(freq_mhz)) {
++        heap_caps_free(buf);
++        return -1;
++    }
++    vTaskDelay(pdMS_TO_TICKS(60));
++
++    int captured = 0;
++    while (captured < (int)target) {
++        unsigned chunk = (unsigned)(target - captured);
++        if (chunk > SDR_MAX_SAMPLES) chunk = SDR_MAX_SAMPLES;
++        const uint32_t *samples = NULL;
++        uint32_t elapsed_us = 0;
++        sdr_status_t st = sdr_capture(chunk, rate_code, &samples, &elapsed_us);
++        if (st != SDR_OK || !samples) {
++            heap_caps_free(buf);
++            return -1;
++        }
++        for (unsigned i = 0; i < chunk; i++) {
++            uint32_t w = samples[i];
++            size_t pos = 2 * ((size_t)captured + i);
++            buf[pos] = s10((int)(w & 0x3ff));
++            /* The receiver field is -Q; restore the captured I/Q convention. */
++            buf[pos + 1] = (int16_t)(-s10((int)((w >> 10) & 0x3ff)));
++        }
++        captured += (int)chunk;
++    }
++
++    /* The wire count is int16 I/Q values, not complex samples. */
++    int rc = sdr5_iq_stream(freq_mhz * 1000000u, (unsigned)rate_mhz * 1000000u,
++                            (uint32_t)captured * 2u, buf);
++    heap_caps_free(buf);
++    return rc == 0 ? 0 : -1;
++}
+diff --git a/main/sdr5/sdr5_iq.h b/main/sdr5/sdr5_iq.h
+new file mode 100644
+index 0000000..206319b
+--- /dev/null
++++ b/main/sdr5/sdr5_iq.h
+@@ -0,0 +1,12 @@
++#pragma once
++/* Generic raw-IQ capture and USB dump (development aid, RX only). */
++#include <stdint.h>
++
++/* Capture n_ms at rate_code, apply the requested RX settings, and stream the
++ * interleaved int16 I/Q samples as S5IQ/S5ID/S5IE records.  bw/lpf/gain follow
++ * sdr5_rx.h: bw < 0 leaves BW unchanged, lpf == -1 selects PHY default,
++ * lpf < -1 leaves LPF unchanged, and gain 0 leaves gain unchanged (255=AGC).
++ * Returns 0 on success, -1 on
++ * capture, allocation, or USB streaming failure. */
++int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
++                 int bw, int lpf, int gain);
 diff --git a/main/sdr5/sdr5_rx.h b/main/sdr5/sdr5_rx.h
 new file mode 100644
 index 0000000..13b2176
@@ -4028,10 +4171,10 @@ index 0000000..b172d0d
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..a0f453a
+index 0000000..f977127
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,179 @@
 +#include "sdr5_stream.h"
 +
 +#include <stdarg.h>
@@ -4039,8 +4182,11 @@ index 0000000..a0f453a
 +#include <string.h>
 +#include <unistd.h>
 +#include "driver/usb_serial_jtag.h"
++#include "esp_err.h"
 +#include "esp_rom_crc.h"
 +#include "esp_rom_sys.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
 +#include "sdr5_scan.h"
 +
 +/* Reliable diagnostic print: goes straight to the USB console, no log component.
@@ -4155,12 +4301,65 @@ index 0000000..a0f453a
 +    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
 +    free(buf);
 +}
++
++/* ---- Raw IQ stream (development aid) ------------------------------------- */
++static bool iq_write_frame(const uint8_t *buf, size_t len) {
++    int w = usb_serial_jtag_write_bytes(buf, len, 500);
++    return w == (int)len && usb_serial_jtag_wait_tx_done(1000) == ESP_OK;
++}
++
++static bool iq_send(uint8_t *buf, const char magic[4],
++                    const uint8_t *payload, uint32_t len) {
++    if (len && !payload) return false;
++    memcpy(buf, magic, 4);
++    if (len) memcpy(buf + 4, payload, len);
++    uint32_t crc = esp_rom_crc32_le(0, buf + 4, len);
++    for (int i = 0; i < 4; i++) buf[4 + len + i] = (uint8_t)(crc >> (8 * i));
++    return iq_write_frame(buf, 8 + (size_t)len);
++}
++
++int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
++                   const int16_t *iq) {
++    if (!iq || n_values == 0 || (n_values & 1) ||
++        !usb_serial_jtag_is_connected())
++        return -1;
++
++    const uint32_t chunk = 4096; /* int16 values per S5ID frame */
++    uint8_t *buf = malloc(6 + (size_t)chunk * 2 + 4);
++    if (!buf) return -1;
++
++    uint8_t h[12];
++    for (int i = 0; i < 4; i++) {
++        h[i] = (uint8_t)(freq_hz >> (8 * i));
++        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
++        h[8 + i] = (uint8_t)(n_values >> (8 * i));
++    }
++    bool ok = iq_send(buf, "S5IQ", h, sizeof(h));
++
++    for (uint32_t off = 0; ok && off < n_values; off += chunk) {
++        uint32_t len = n_values - off < chunk ? n_values - off : chunk;
++        if (len & 1) len--; /* Keep complete I/Q pairs. */
++        if (len == 0) { ok = false; break; }
++        memcpy(buf, "S5ID", 4);
++        buf[4] = (uint8_t)len;
++        buf[5] = (uint8_t)(len >> 8);
++        memcpy(buf + 6, iq + off, (size_t)len * 2);
++        /* S5ID CRC covers length + payload, but not the magic. */
++        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
++        for (int i = 0; i < 4; i++) buf[6 + len * 2 + i] = (uint8_t)(crc >> (8 * i));
++        if (!iq_write_frame(buf, 10 + (size_t)len * 2)) { ok = false; break; }
++        vTaskDelay(pdMS_TO_TICKS(5));
++    }
++    if (ok) ok = iq_send(buf, "S5IE", NULL, 0);
++    free(buf);
++    return ok ? 0 : -1;
++}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..2f78dfc
+index 0000000..9f02b6d
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,37 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -4188,6 +4387,12 @@ index 0000000..2f78dfc
 + * list. status 0 = ok, 1 = error. Reads the current scan results (from
 + * sdr5_scan.c) and streams one record if a host is attached. */
 +void sdr5_scan_frame(uint8_t status);
++
++/* Stream interleaved int16 I/Q as S5IQ/S5ID/S5IE records.  n_values counts
++ * int16 values (two per complex sample), not complex samples.  Returns 0 on
++ * success and -1 on an invalid argument or USB write/timeout failure. */
++int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
++                   const int16_t *iq);
 +
 +/* Write a message straight to the USB console (the native Serial/JTAG port).
 + * Reliable: bypasses the log component entirely. For diagnostics. */

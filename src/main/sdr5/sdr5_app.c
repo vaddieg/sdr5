@@ -41,6 +41,7 @@
 #include "sdr5_rx.h"
 #include "sdr5_scan.h"
 #include "sdr5_stream.h"
+#include "sdr5_iq.h"
 #include "sdr5_tx.h"
 
 static const char *TAG = "sdr5";
@@ -1655,6 +1656,24 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->scan_have = false;
         app->scan_host = true;
         app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
+    case SDR5_CMD_IQDUMP: {
+        /* Raw RX-only IQ dump.  Required args are freq MHz (u32), duration
+         * ms (u16), LPF+1 and gain.  Optional byte 8 is signed analog BW. */
+        if (c->len < 6) return SDR5_ACK_ERR_PARAM;
+        unsigned mhz = hcmd_u32(c, 0);
+        unsigned n_ms = hcmd_u16(c, 4);
+        int lpf = c->len >= 7 ? (int)hcmd_u8(c, 6) - 1 : -2; /* -2=unchanged */
+        int gain = c->len >= 8 ? (int)hcmd_u8(c, 7) : 0;     /* 0=unchanged */
+        int bw = c->len >= 9 ? (int)(int8_t)hcmd_u8(c, 8) : 0; /* 0=wide */
+        if (mhz < 400u || mhz > 6000u || mhz > UINT32_MAX / 1000000u)
+            return SDR5_ACK_ERR_RANGE;
+        if (n_ms < 20u) n_ms = 20u;
+        if (n_ms > 400u) n_ms = 400u;
+        if (sdr5_iq_dump(mhz, n_ms, SDR_RATE_10M, bw, lpf, gain) != 0)
+            return SDR5_ACK_ERR_PARAM;
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }

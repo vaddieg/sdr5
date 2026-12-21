@@ -44,16 +44,23 @@ static void push(const sdr5_cmd_t *c) {
     if (count < RING_CAP) { ring[head] = *c; head = (head + 1) % RING_CAP; count++; }
 }
 
-static void parse_frame(const uint8_t *buf) {
+static bool parse_frame(const uint8_t *buf) {
     uint8_t alen = buf[5];
-    sdr5_cmd_t c; c.id = buf[4]; c.len = alen;
-    for (int i = 0; i < alen && i < 8; i++) c.arg[i] = buf[6 + i];
+    sdr5_cmd_t c = {0};
+    if (alen > sizeof(c.arg)) {
+        ESP_LOGW(CTL_TAG, "cmd 0x%02x too many args: %u", buf[4], alen);
+        sdr5_control_ack(buf[4], SDR5_ACK_ERR_PARAM);
+        return false;
+    }
+    c.id = buf[4]; c.len = alen;
+    for (int i = 0; i < alen; i++) c.arg[i] = buf[6 + i];
     push(&c);
     ESP_LOGI(CTL_TAG, "cmd 0x%02x len=%u", buf[4], alen);
+    return true;
 }
 
 int sdr5_control_poll(void) {
-    uint8_t buf[64];
+    uint8_t buf[6 + 255 + 4]; /* maximum S5C1 frame size */
     int len = 0;
     int r = usb_serial_jtag_read_bytes(buf, sizeof(buf), 5);
     if (r <= 0) return 0;
@@ -63,7 +70,7 @@ int sdr5_control_poll(void) {
         int off = 0;
         while (off + 4 <= len && memcmp(buf + off, "S5C1", 4) != 0) off++;
         if (off > 0) { memmove(buf, buf + off, (size_t)(len - off)); len -= off; continue; }
-        uint8_t id = buf[4], alen = buf[5];
+        uint8_t alen = buf[5];
         int total = 6 + (int)alen + 4;
         if (len < total) break;
         uint32_t crc = (uint32_t)buf[6 + alen] | ((uint32_t)buf[7 + alen] << 8) |
@@ -72,8 +79,7 @@ int sdr5_control_poll(void) {
         if (esp_rom_crc32_le(0, buf + 4, (size_t)(2 + alen)) != crc) {
             memmove(buf, buf + 1, (size_t)(len - 1)); len--; continue;   /* resync */
         }
-        parse_frame(buf);
-        parsed++;
+        if (parse_frame(buf)) parsed++;
         len -= total;
         if (len > 0) memmove(buf, buf + total, (size_t)len);
     }

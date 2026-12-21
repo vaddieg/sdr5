@@ -10,12 +10,12 @@
 #   mini  Mini ESP32-C5 devboard, 1.69" 280x240, 4 MB flash, no PSRAM
 #
 # Usage:
-#   ./build.sh                build the XIAO board
-#   ./build.sh mini           build the Mini board (build-mini/)
-#   ./build.sh [board] flash  build, then flash + monitor (port: 2nd non-board arg)
+#   ./build.sh [xiao|mini]    build (default: xiao)
+#   ./build.sh [xiao|mini] flash [port]
+#                           build, then flash and verify a clean reboot
 #
 # Result: esp-sdr/build/esp_sdr.bin (xiao) or esp-sdr/build-mini/esp_sdr.bin (mini)
-# Flash:  ./build.sh [board] flash [port]
+# Flash:  ./build.sh [xiao|mini] flash [port]
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -65,16 +65,18 @@ echo "==> sync sdr5 sources (src/main/sdr5 -> esp-sdr/main/sdr5)"
 mkdir -p esp-sdr/main/sdr5
 cp -f src/main/sdr5/*.c src/main/sdr5/*.h esp-sdr/main/sdr5/
 
-# Board selection: first arg may be "mini" (else XIAO); "flash" enables flashing;
-# any /dev/... arg is the serial port.
+# Board selection: accept explicit xiao/mini names (default remains xiao);
+# "flash" enables flashing and any /dev/... arg is the serial port.
 BOARD="xiao"
 FLASH=0
 PORT="/dev/cu.usbmodem0"
 for arg in "$@"; do
     case "$arg" in
+        xiao)  BOARD="xiao" ;;
         mini)  BOARD="mini" ;;
         flash) FLASH=1 ;;
         /dev/*) PORT="$arg" ;;
+        *) echo "unknown argument '$arg' (use xiao, mini, flash, or /dev/...)" >&2; exit 2 ;;
     esac
 done
 if [ "$BOARD" = "mini" ]; then
@@ -94,7 +96,21 @@ idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
 
 if [ "$FLASH" = "1" ]; then
     echo "==> flash (board: $BOARD, port: $PORT)"
-    idf.py -B "$BUILD_DIR" -p "$PORT" flash monitor
+    case "$BOARD" in
+        mini) FSIZE=4MB ;;
+        *)    FSIZE=8MB ;;
+    esac
+    # Leave the board in the download bootloader (--after no-reset): esptool's own
+    # post-flash reset (hard-reset via the RTS pin) has been seen to leave Board A
+    # in a boot loop. We reboot it with the proven pyserial DTR/RTS pulse instead.
+    python -m esptool --chip esp32c5 -b 460800 -p "$PORT" \
+        --before default-reset --after no-reset \
+        write-flash -fm dio -fs "$FSIZE" -ff 80m \
+        0x2000 "$BUILD_DIR/bootloader/bootloader.bin" \
+        0x8000 "$BUILD_DIR/partition_table/partition-table.bin" \
+        0x10000 "$BUILD_DIR/esp_sdr.bin"
+    echo "==> reboot (DTR/RTS pulse) + verify boot"
+    ../.venv/bin/python ../tools/verify_boot.py "$PORT"
 fi
 
 echo "==> done: esp-sdr/$BUILD_DIR/esp_sdr.bin"
