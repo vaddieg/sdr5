@@ -41,6 +41,7 @@
 #include "sdr5_rx.h"
 #include "sdr5_scan.h"
 #include "sdr5_stream.h"
+#include "sdr5_tx.h"
 
 static const char *TAG = "sdr5";
 
@@ -227,6 +228,7 @@ typedef enum {
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
+    ITEM_TX,   /* CW test carrier (TX path, both boards) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -262,6 +264,8 @@ typedef struct {
     bool scan_active;          /* a scan was started; waiting for it to land */
     bool scan_have;            /* a completed scan's results should be drawn */
     bool scan_host;            /* the scan was host-driven -> reply over USB */
+    /* TX owns the modem SRAM bank, so capture stays frozen while the CW runs. */
+    bool tx_cw;
     /* view */
     int ref_idx;
     int bright_idx;
@@ -940,8 +944,11 @@ static void menu_text(void) {
         text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
         text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
         char item[48];
-        for (int i = 0; i < ITEM_COUNT; i++) {
-            switch (i) {
+        /* The menu can exceed the visible rows; keep selection and drawing
+         * aligned while scrolling the complete item list. */
+        for (int i = 0; i < MENU_LINES && app->menu_top + i < ITEM_COUNT; i++) {
+            int it = app->menu_top + i;
+            switch (it) {
             case ITEM_PRESETS:
                 snprintf(item, sizeof(item), "PRESETS");
                 break;
@@ -1004,6 +1011,9 @@ static void menu_text(void) {
             case ITEM_SCAN:
                 snprintf(item, sizeof(item), "WI-FI SCAN");
                 break;
+            case ITEM_TX:
+                snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
+                break;
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1016,9 +1026,12 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "POWER OFF");
                 break;
             }
-            bool sel = i == app->menu_sel;
+            bool sel = it == app->menu_sel;
             text_add(MENU_X0 + 6, MENU_LIST_Y + i * MENU_LINE, 1, sel ? c_text : c_dim, item);
         }
+        if (app->menu_top > 0) text_add(MENU_X1 - 12, MENU_LIST_Y, 1, c_accent, "+");
+        if (app->menu_top + MENU_LINES < ITEM_COUNT)
+            text_add(MENU_X1 - 12, MENU_LIST_Y + (MENU_LINES - 1) * MENU_LINE, 1, c_accent, "+");
     }
 }
 
@@ -1067,8 +1080,10 @@ static void build_text(void) {
     else snprintf(b, sizeof(b), "LPF %d", lpf);
     text_add(156, 11, 1, c_text, b);
 
-    if (sdr_stream_enabled())
+    if (sdr_stream_enabled() && !app->tx_cw)
         text_add(208, 11, 1, c_chan, "STREAM");
+    else if (app->tx_cw)
+        text_add(208, 11, 1, c_warn, "TXCW");
     else if (app->paused)
         text_add(208, 11, 1, c_warn, "PAUSED");
     else if (app->peak_hold)
@@ -1643,6 +1658,15 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+    case SDR5_CMD_TXCW: {
+        /* byte0: 1=on, 0=off; byte1: attenuation, 0=keep current. */
+        if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
+        if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
+        app->tx_cw = sdr5_tx_cw_active();
+        app->menu_open = false;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
     default:
         return SDR5_ACK_ERR_PARAM;
     }
@@ -1815,6 +1839,18 @@ static void handle_menu(encoder_t *e) {
                     app->scan_have = false;
                     app->redraw_full = true;
                 }
+                break;
+            case ITEM_TX:
+                /* TX and RX share the modem SRAM bank; observe on the other board. */
+                if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
+                    show_message("TX TUNE FAILED");
+                    break;
+                }
+                app->tx_cw = sdr5_tx_cw_active();
+                app->menu_open = false;
+                app->redraw_full = true;
+                show_message(app->tx_cw ? "TX CW ON" : "TX CW OFF");
+                sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
                 break;
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
@@ -2077,7 +2113,7 @@ void sdr5_app_run(void) {
         /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
          * and would make menu navigation clanky. The last frame stays up (the
          * else branch keeps fill_h/peak_px consistent with it). */
-        if (!app->paused && !(rate_is_sweep() && app->menu_open)) {
+        if (!app->paused && !app->tx_cw && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
                 if (app->target_mhz != app->tuned_mhz) {

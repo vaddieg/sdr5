@@ -186,10 +186,27 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
         -> capture exactly n_frames spectra and stream them, then stop
   0x07  u8 USB mode (1=on: stop DSP & listen, 0=off: back to live)
   0x08  (none) -> start a Wi-Fi SSID scan; result arrives as an S5S1 frame
+  0x0B  u8 on/off, u8 attenuation (0.25 dB units; 0 = keep current)
+        -> toggle the development CW carrier at the tuned centre
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
 while idle, so it never has to receive while streaming.
+
+### CW test carrier (development only)
+
+The **TX CW TEST** menu item and `TXCW` command key the vendor tone generator at
+the currently tuned frequency. The default attenuation is **88** (0.25 dB units);
+the optional second argument changes it without reflashing. Use short keying and
+conducted coupling with a 30–60 dB attenuator, and observe the carrier on the
+other board. TX and RX share the modem resources, so the transmitting board's
+capture is frozen while the carrier is active.
+
+Host utility:
+
+```sh
+python3 tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ] [BACKOFF]
+```
 
 ### Wi-Fi SSID scan (device → host)
 
