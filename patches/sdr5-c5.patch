@@ -518,7 +518,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..7251b57
+index 0000000..23baa04
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,2190 @@
@@ -749,11 +749,11 @@ index 0000000..7251b57
 +    ITEM_DC,
 +    ITEM_PEAK,
 +    ITEM_REF,
-+    ITEM_BRIGHT,
 +    ITEM_GUARD, /* guard the current freq+span for a steady signal */
 +    ITEM_DETECT, /* which detection pattern guard mode uses */
 +    ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
 +    ITEM_TX,   /* CW test carrier (TX path, both boards) */
++    ITEM_BRIGHT,
 +    ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
 +    ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
 +    ITEM_SAVE, /* save current settings to a slot */

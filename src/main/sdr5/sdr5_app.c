@@ -225,11 +225,11 @@ typedef enum {
     ITEM_DC,
     ITEM_PEAK,
     ITEM_REF,
-    ITEM_BRIGHT,
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_TX,   /* CW test carrier (TX path, both boards) */
+    ITEM_BRIGHT,
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
