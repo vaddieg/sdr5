@@ -518,10 +518,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..23baa04
+index 0000000..2a5004d
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2190 @@
+@@ -0,0 +1,2205 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -1115,19 +1115,34 @@ index 0000000..23baa04
 +            d[2 * j] = tr; d[2 * j + 1] = ti;
 +        }
 +    }
++    int step = N;
 +    for (int len = 2; len <= N; len <<= 1) {
 +        int half = len >> 1;
-+        int step = N / len;
++        /* N and len are powers of two: shifting avoids a hardware divide. */
++        step >>= 1;
 +        for (int i = 0; i < N; i += len) {
-+            for (int j = 0; j < half; j++) {
-+                int a = i + j, b = a + half;
-+                int32_t ar = d[2 * a], ai = d[2 * a + 1];
-+                int32_t br = d[2 * b], bi = d[2 * b + 1];
++            int a = i, b = i + half;
++            int32_t ar = d[2 * a], ai = d[2 * a + 1];
++            int32_t br = d[2 * b], bi = d[2 * b + 1];
++            /* j=0 has twiddle 32767+0i.  Preserve the original multiply and
++             * arithmetic-shift rounding without doing the multiplies.  The
++             * windowed 10-bit input keeps these intermediate values bounded. */
++            int32_t tr = br - ((br + 32767) >> 15);
++            int32_t ti = bi - ((bi + 32767) >> 15);
++            d[2 * a] = ar + tr;
++            d[2 * a + 1] = ai + ti;
++            d[2 * b] = ar - tr;
++            d[2 * b + 1] = ai - ti;
++            for (int j = 1; j < half; j++) {
++                a = i + j;
++                b = a + half;
++                ar = d[2 * a]; ai = d[2 * a + 1];
++                br = d[2 * b]; bi = d[2 * b + 1];
 +                int32_t wre = re[j * step], wim = im[j * step];
 +                /* Q15 twiddle; int64 product so full-scale 10-bit input can't
 +                 * overflow (max bin ~ N*512, product ~ 32767*that). */
-+                int32_t tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
-+                int32_t ti = (int32_t)(((int64_t)wre * bi + (int64_t)wim * br) >> 15);
++                tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
++                ti = (int32_t)(((int64_t)wre * bi + (int64_t)wim * br) >> 15);
 +                d[2 * a] = ar + tr;
 +                d[2 * a + 1] = ai + ti;
 +                d[2 * b] = ar - tr;
