@@ -382,7 +382,7 @@ static void text_render_row(int y, uint16_t *row) {
 /* ---------- colours ---------- */
 
 static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim,
-    c_warn, c_accent, c_chan, c_menu, c_menu_sel, c_batt_hi, c_batt_mid, c_batt_lo;
+    c_warn, c_accent, c_chan, c_cellular, c_menu, c_menu_sel, c_batt_hi, c_batt_mid, c_batt_lo;
 
 static void colours_init(void) {
     c_bg = lcd_rgb(0, 0, 0);
@@ -399,6 +399,7 @@ static void colours_init(void) {
     c_warn = lcd_rgb(255, 90, 60);
     c_accent = lcd_rgb(120, 200, 255);
     c_chan = lcd_rgb(140, 140, 220);
+    c_cellular = lcd_rgb(80, 160, 255);
     c_menu = lcd_rgb(12, 16, 26);
     c_menu_sel = lcd_rgb(30, 60, 110);
     c_batt_hi = lcd_rgb(70, 205, 95);   /* >50 %  */
@@ -1140,6 +1141,22 @@ static void build_text(void) {
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
         }
+    }
+    /* Annotate every LTE/5G preset along the same top-of-spectrum row as the
+     * Wi-Fi channel numbers.  They are annotations only: tuning and detection
+     * are unchanged.  Use compact names on the widest sweep, where N77/N78 are
+     * only about 25 pixels apart. */
+    for (int i = 0; i < PRESET_COUNT; i++) {
+        const char *name = presets[i].name;
+        const char *short_label;
+        if (strncmp(name, "LTE ", 4) == 0) short_label = name + 4;
+        else if (strncmp(name, "5G ", 3) == 0) short_label = name + 3;
+        else continue;
+        int x = freq_to_x((float)presets[i].mhz);
+        if (x < 0) continue;
+        const char *label = span_mhz() > 960 ? short_label : name;
+        if (x + 2 + text_width(label, 1) >= W) continue;
+        text_add(x + 2, SPEC_Y + 2, 1, c_cellular, label);
     }
     /* Detected Wi-Fi networks (from a SCAN): SSID at the exact X of each
      * network's channel frequency, within the current span. Labels are placed
