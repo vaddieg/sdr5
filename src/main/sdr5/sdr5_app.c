@@ -1749,6 +1749,7 @@ static void handle_menu(encoder_t *e) {
         } else {
             show_message("EMPTY SLOT");
         }
+        app->menu_open = false;
         app->menu_user = false;
         app->menu_presets = false;
         app->redraw_full = true;
