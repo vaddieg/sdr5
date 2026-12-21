@@ -58,7 +58,7 @@ and run `tools/verify_boot.py` for the DTR/RTS reboot and ACK check.
 
 Menu: **Presets**, **Span**, **Gain** (AGC by default; fixed 10–80 steps),
 **Peak hold**, **Ref level**, **Brightness**, **Sound** (buzzer on/off),
-**Bandwidth/LPF/DC notch**, **USB MODE**, **Guard mode**, **Detect**
+**Bandwidth/LPF/DC notch**, **Guard mode**, **Detect**
 (WIDE / NARROW / INTERMITTENT / HUNT / RADAR), **User presets** 1–8,
 **Power off** (deep sleep; wake on button).
 

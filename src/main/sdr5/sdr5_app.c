@@ -219,19 +219,18 @@ typedef enum {
     ITEM_PRESETS,
     ITEM_SPAN,
     ITEM_GAIN, /* keep gain next to span in the menu */
+    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_BW,
     ITEM_LPF,
     ITEM_DC,
     ITEM_PEAK,
     ITEM_REF,
     ITEM_BRIGHT,
-    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_TX,   /* CW test carrier (TX path, both boards) */
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
-    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -999,9 +998,6 @@ static void menu_text(void) {
                 break;
             case ITEM_BRIGHT:
                 snprintf(item, sizeof(item), "BRIGHTNESS: %u", bright_steps[app->bright_idx]);
-                break;
-            case ITEM_USB:
-                snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
                 break;
             case ITEM_GUARD:
                 snprintf(item, sizeof(item), "GUARD MODE: %s", app->guard_mode ? "ON" : "OFF");
@@ -1836,10 +1832,6 @@ static void handle_menu(encoder_t *e) {
                 app->bright_idx = (app->bright_idx + 1) % BRIGHT_STEPS;
                 lcd_backlight_set(bright_steps[app->bright_idx]);
                 settings_save();
-                break;
-            case ITEM_USB:
-                set_usb_mode(!app->usb_mode);
-                app->menu_open = false;
                 break;
             case ITEM_GUARD:
                 app->menu_open = false;

@@ -306,8 +306,8 @@ The app drives the device in a **request/response** flow (no continuous
 streaming):
 
 1. On connect it sends `SET_USB` (0x07) to put the device in **USB mode** —
-   the live DSP stops and the device listens for commands. (You can do the same
-   from the device menu: **USB MODE**.)
+   the live DSP stops and the device listens for commands. Host tools manage
+   this mode automatically; a short button press returns to the live UI.
 2. **Capture** sends `ACQUIRE` (0x06) with the centre/span/gain and a frame
    count; the device retunes, captures that many spectrum frames and streams them
    back as `S5D1` records, then returns to its idle screen. An **auto** checkbox
