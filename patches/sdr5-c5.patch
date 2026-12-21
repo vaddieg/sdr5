@@ -518,7 +518,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..a297196
+index 0000000..4449dd9
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,2197 @@
@@ -742,10 +742,10 @@ index 0000000..a297196
 +typedef enum {
 +    ITEM_PRESETS,
 +    ITEM_SPAN,
++    ITEM_GAIN, /* keep gain next to span in the menu */
 +    ITEM_BW,
 +    ITEM_LPF,
 +    ITEM_DC,
-+    ITEM_GAIN,
 +    ITEM_PEAK,
 +    ITEM_REF,
 +    ITEM_BRIGHT,

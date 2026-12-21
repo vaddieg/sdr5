@@ -218,10 +218,10 @@ static const int lpf_values[] = {-1, 0, 4, 8, 12};
 typedef enum {
     ITEM_PRESETS,
     ITEM_SPAN,
+    ITEM_GAIN, /* keep gain next to span in the menu */
     ITEM_BW,
     ITEM_LPF,
     ITEM_DC,
-    ITEM_GAIN,
     ITEM_PEAK,
     ITEM_REF,
     ITEM_BRIGHT,
