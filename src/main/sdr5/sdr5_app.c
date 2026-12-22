@@ -87,9 +87,6 @@ static const char *TAG = "sdr5";
 #define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 #define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 
-/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
- * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
- * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 /* Spans are ordered ascending so the SPAN menu increases logically.
  * code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
  * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -179,7 +176,8 @@ static const preset_t presets[] = {
     {2332, 3, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
     {2492, 1, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
     {2405, 1, "QO-100 UP", "HAM SAT", DET_NARROW},
-    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
+    /* Sub-GHz presets are experimental; the grey indicator marks frequencies
+     * outside the characterised RX windows instead of claiming they work. */
     {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
     {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
     {915, 3, "LORA 915", "US 902-928", DET_INTERMITTENT},
@@ -514,15 +512,14 @@ static int first_tick_after(float lo, unsigned step) {
     return (q + 1) * s;
 }
 
-/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2e/2/3). */
-static const int WIFI5_MHZ[] = {
-    5180, 5200, 5220, 5240,                             /* 36-48 (UNII-1) */
-    5260, 5280, 5300, 5320,                             /* 52-64 (UNII-2e) */
-    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640,     /* 100-124 (UNII-2) */
-    5660, 5680, 5700,                                   /* 132-140 */
-    5745, 5765, 5785, 5805, 5825                        /* 149-165 (UNII-3) */
+/* 5 GHz Wi-Fi channel numbers; sdr5_channel_freq() supplies their centres. */
+static const uint8_t WIFI5_CHANNELS[] = {
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128,
+    132, 136, 140,
+    149, 153, 157, 161, 165
 };
-#define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
+#define WIFI5_COUNT (int)(sizeof(WIFI5_CHANNELS) / sizeof(WIFI5_CHANNELS[0]))
 
 static void build_markers(void) {
     memset(app->marker, 0, sizeof(app->marker));
@@ -534,13 +531,15 @@ static void build_markers(void) {
             if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11 || ch == 13) ? 2 : 1;
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
-        /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
+        /* Preserve the existing major/minor marker policy. */
         for (int i = 0; i < WIFI5_COUNT; i++) {
-            int f = WIFI5_MHZ[i];
+            int ch = WIFI5_CHANNELS[i];
+            int f = sdr5_channel_freq(ch);
             int x = freq_to_x((float)f);
-            if (x >= 0) app->marker[x] = (f == 5180 || f == 5200 || f == 5220 || f == 5240 ||
-                                          f == 5260 || f == 5500 || f == 5660 || f == 5745 ||
-                                          f == 5765 || f == 5785 || f == 5805) ? 2 : 1;
+            int major = (ch == 36 || ch == 40 || ch == 44 || ch == 48 ||
+                         ch == 52 || ch == 100 || ch == 132 || ch == 149 ||
+                         ch == 153 || ch == 157 || ch == 161);
+            if (x >= 0) app->marker[x] = major ? 2 : 1;
         }
     }
     app->marker[W / 2] = 3;
@@ -1089,10 +1088,9 @@ static void build_text(void) {
 #endif
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
-    /* Grey while outside the characterised windows. The device does tune and
-     * measure there (the receiver reaches 400..6000 MHz), but the front-end
-     * response outside 2140..2716 / 4734..5900 MHz is undocumented, so the reading
-     * is marked as experimental instead of being refused. */
+    /* Tuning is allowed across 400..6000 MHz, but only these windows are
+     * characterised for useful RX. Outside them, mark the reading experimental
+     * instead of claiming a validated response or refusing the tune. */
     uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
     snprintf(b, sizeof(b), "%u", app->target_mhz);
     text_add(fx, 3, 2, fcol, b);

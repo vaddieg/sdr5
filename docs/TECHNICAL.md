@@ -42,7 +42,7 @@ A smaller sibling build from the same codebase, selected at build time (Kconfig
 | Flash | 8 MB | 4 MB |
 | PSRAM | 8 MB | none |
 | Display | ST7789V 2.4", 320×240 | ST7789V 1.69", **280×240** |
-| Battery sense | on-board divider, gated by TPS22916 | 2:1 divider (2×100k) on GPIO2, no load switch |
+| Battery sense | on-board divider, gated by TPS22916 | 2:1 divider (2×100k) on GPIO6, no load switch |
 
 Build it with `./build.sh mini` (uses `sdkconfig.defaults.sdr5mini`, output in
 `esp-sdr/build-mini/`). Board A is the default (`./build.sh`).
@@ -59,7 +59,8 @@ Board data extracted from the schematic (`docs/c5mini.png`):
   deep-sleep wake is fine).
 - Same diplexer (LFD182G45) 2.4G/5G RF front end as the XIAO.
 - No PSRAM; **IO11/IO12 are not broken out** (encoder A/B must move).
-- Strapping pins on the C5: GPIO7/25/26/27/28 — avoid, so IO7 is unused.
+- Strapping pins on the C5: GPIO7/25/26/27/28. Board B uses IO7 only for the
+  validated encoder-B input; the other strapping pins remain unused by firmware.
 
 Board B pin map (as implemented in `src/main/sdr5/sdr5_board.h`). The 1.69"
 module's header is labelled `GND VCC SCL SDA RES DC CS BLK`; **`SCL` and `SDA`
@@ -80,8 +81,8 @@ larger panel — wire by function, not by name):
 | Buzzer | — | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
 | Battery sense | — | IO6 | ADC1_CH5 (same pin/channel as Board A, where it works); 2:1 divider (2×100k); no load switch. **IO2 (ADC1_CH1) was tried first and reads garbage (radio-dependent, far off a meter) — abandoned. Don't use IO2 for the sense.** |
 
-Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
-button), RXD/TXD (UART0).
+Unused/avoided by firmware: IO13/IO14 (USB), IO23 (LED), IO28 (boot button),
+RXD/TXD (UART0). IO7 is used for encoder B as documented above.
 
 ADC note: the C5's ADC1 lives on **GPIO1–GPIO6 only** (IO1=CH0 … IO6=CH5);
 GPIO0 is *not* an ADC pin on the C5 (unlike the C3).
@@ -162,7 +163,7 @@ offset  size  field
 0       4     magic "S5D1"
 4       4     centre frequency, kHz, little-endian u32
 8       4     span, kHz, little-endian u32
-12      2     number of bins (320), little-endian u16
+12      2     number of bins (W: 320 on XIAO, 280 on mini), little-endian u16
 14      2*n   bins, little-endian i16, dBFS (uncalibrated)
 ...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
 ```
@@ -245,7 +246,8 @@ result frame:
        [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32
 ```
 
-`status` 0 = ok, 1 = failed. `auth` is the driver's `wifi_auth_mode_t`.
+`status` 0 = ok, 1 = failed; a successful scan with no APs returns status 0
+with count 0. `auth` is the driver's `wifi_auth_mode_t`.
 The scan temporarily hands the radio to the Wi-Fi driver (STA mode), then
 restores the SDR burst path. On-screen, networks in span are labelled at their
 frequency (red = open, yellow = WPA3, orange = WPA2/other) with RSSI + type.
@@ -282,8 +284,8 @@ Representative 2.4 GHz channel sets (5 GHz ranges also differ by country):
 | CN   | China      | 1–13             |
 | JP   | MIC        | 1–14             |
 
-Pick the code for the region you operate in. Note the C5 default ("01") only
-exposes 2.4 GHz ch 1–11; a real country code widens that.
+Pick the code for the region you operate in. The supplied build defaults to
+`"DE"` (2.4 GHz ch 1–13). The world-safe `"01"` mode exposes only ch 1–11.
 
 Phase 1 test tool (prints live readout, optionally saves frames):
 

@@ -1,6 +1,5 @@
 #include "sdr5_stream.h"
 
-#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -10,22 +9,6 @@
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "sdr5_scan.h"
-
-/* Reliable diagnostic print: goes straight to the USB console, no log component.
- * (esp_log level handling is flaky here, so diagnostics use this instead.) */
-void sdr5_dbg(const char *fmt, ...) {
-    char buf[160];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-        buf[n] = 0;
-        ssize_t w = write(STDOUT_FILENO, buf, (size_t)n);
-        (void)w;
-    }
-}
 
 static bool enabled;
 
@@ -120,7 +103,6 @@ void sdr5_scan_frame(uint8_t status) {
         usb_serial_jtag_write_bytes(buf, o, 50);
         if (attempt < 2) esp_rom_delay_us(15000);
     }
-    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
     free(buf);
 }
 
@@ -230,41 +212,5 @@ int sdr5_iq_stream_end(void) {
     bool ok = iq_send(iq_raw_buf, "S5IE", NULL, 0);
     iq_raw_active = false;
     iq_raw_remaining = 0;
-    return ok ? 0 : -1;
-}
-
-int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
-                   const int16_t *iq) {
-    if (!iq || n_values == 0 || (n_values & 1) ||
-        !usb_serial_jtag_is_connected())
-        return -1;
-
-    const uint32_t chunk = SDR5_IQ_CHUNK_VALUES; /* int16 values per S5ID frame */
-    uint8_t *buf = malloc(6 + (size_t)chunk * 2 + 4);
-    if (!buf) return -1;
-
-    uint8_t h[12];
-    for (int i = 0; i < 4; i++) {
-        h[i] = (uint8_t)(freq_hz >> (8 * i));
-        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
-        h[8 + i] = (uint8_t)(n_values >> (8 * i));
-    }
-    bool ok = iq_send(buf, "S5IQ", h, sizeof(h));
-
-    for (uint32_t off = 0; ok && off < n_values; off += chunk) {
-        uint32_t len = n_values - off < chunk ? n_values - off : chunk;
-        if (len & 1) len--; /* Keep complete I/Q pairs. */
-        if (len == 0) { ok = false; break; }
-        memcpy(buf, "S5ID", 4);
-        buf[4] = (uint8_t)len;
-        buf[5] = (uint8_t)(len >> 8);
-        memcpy(buf + 6, iq + off, (size_t)len * 2);
-        /* S5ID CRC covers length + payload, but not the magic. */
-        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
-        for (int i = 0; i < 4; i++) buf[6 + len * 2 + i] = (uint8_t)(crc >> (8 * i));
-        if (!iq_write_frame(buf, 10 + (size_t)len * 2)) { ok = false; break; }
-    }
-    if (ok) ok = iq_send(buf, "S5IE", NULL, 0);
-    free(buf);
     return ok ? 0 : -1;
 }

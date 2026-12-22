@@ -11,13 +11,13 @@
  *   D0=GPIO1  D1=GPIO0  D2=GPIO25  D3=GPIO7  D4=GPIO23
  *   D5=GPIO24 D6=GPIO11 D7=GPIO12  D8=GPIO8  D9=GPIO9  D10=GPIO10
  *
- * D1 (GPIO0) is a boot-strap pin and is left unused. D6/D7 are the UART0
- * pins; the app streams over native USB instead, so they are free for the
- * encoder.
+ * D1 (GPIO0) is encoder SW/RTC wake; D6/D7 are encoder A/B. Native USB
+ * carries the stream, so UART0 is not needed for that purpose.
  *
- * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO6, IO8-IO10, IO15.
- * IO7/IO25-28 are strapping pins and stay unused; IO13/IO14 are USB;
- * IO23 is the user LED; IO11/IO12 are not broken out.
+ * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO10 and IO15;
+ * IO11/IO12 are not broken out. IO7 and IO25-28 are strapping pins: IO7 is
+ * used only for the validated encoder-B input; the others stay unused by
+ * firmware. IO13/IO14 are USB; IO23 is the user LED.
  */
 
 #ifdef CONFIG_SDR5_BOARD_MINI
@@ -33,7 +33,7 @@
 #define SDR5_BATT_ADC_CHAN 5
 /* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 #define SDR5_ENC_A       5  /* IO5 */
-#define SDR5_ENC_B       7  /* IO7 - strapping pin; B line stuck low on IO6 */
+#define SDR5_ENC_B       7  /* IO7 - validated input; IO6 measured stuck low */
 #define SDR5_ENC_SW      0  /* IO0 - RTC GPIO: can wake from deep sleep */
 /* Passive buzzer: one lead to GND, other through a 100 R current-limit to
  * this GPIO (LEDC PWM tone). IO1. */

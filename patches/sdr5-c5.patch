@@ -532,10 +532,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..008bca2
+index 0000000..b305144
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2310 @@
+@@ -0,0 +1,2308 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -625,9 +625,6 @@ index 0000000..008bca2
 +#define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 +#define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 +
-+/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
-+ * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
-+ * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 +/* Spans are ordered ascending so the SPAN menu increases logically.
 + * code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
 + * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -717,7 +714,8 @@ index 0000000..008bca2
 +    {2332, 3, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
 +    {2492, 1, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
 +    {2405, 1, "QO-100 UP", "HAM SAT", DET_NARROW},
-+    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
++    /* Sub-GHz presets are experimental; the grey indicator marks frequencies
++     * outside the characterised RX windows instead of claiming they work. */
 +    {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
 +    {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
 +    {915, 3, "LORA 915", "US 902-928", DET_INTERMITTENT},
@@ -1052,15 +1050,14 @@ index 0000000..008bca2
 +    return (q + 1) * s;
 +}
 +
-+/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2e/2/3). */
-+static const int WIFI5_MHZ[] = {
-+    5180, 5200, 5220, 5240,                             /* 36-48 (UNII-1) */
-+    5260, 5280, 5300, 5320,                             /* 52-64 (UNII-2e) */
-+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640,     /* 100-124 (UNII-2) */
-+    5660, 5680, 5700,                                   /* 132-140 */
-+    5745, 5765, 5785, 5805, 5825                        /* 149-165 (UNII-3) */
++/* 5 GHz Wi-Fi channel numbers; sdr5_channel_freq() supplies their centres. */
++static const uint8_t WIFI5_CHANNELS[] = {
++    36, 40, 44, 48, 52, 56, 60, 64,
++    100, 104, 108, 112, 116, 120, 124, 128,
++    132, 136, 140,
++    149, 153, 157, 161, 165
 +};
-+#define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
++#define WIFI5_COUNT (int)(sizeof(WIFI5_CHANNELS) / sizeof(WIFI5_CHANNELS[0]))
 +
 +static void build_markers(void) {
 +    memset(app->marker, 0, sizeof(app->marker));
@@ -1072,13 +1069,15 @@ index 0000000..008bca2
 +            if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11 || ch == 13) ? 2 : 1;
 +        }
 +    } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
-+        /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
++        /* Preserve the existing major/minor marker policy. */
 +        for (int i = 0; i < WIFI5_COUNT; i++) {
-+            int f = WIFI5_MHZ[i];
++            int ch = WIFI5_CHANNELS[i];
++            int f = sdr5_channel_freq(ch);
 +            int x = freq_to_x((float)f);
-+            if (x >= 0) app->marker[x] = (f == 5180 || f == 5200 || f == 5220 || f == 5240 ||
-+                                          f == 5260 || f == 5500 || f == 5660 || f == 5745 ||
-+                                          f == 5765 || f == 5785 || f == 5805) ? 2 : 1;
++            int major = (ch == 36 || ch == 40 || ch == 44 || ch == 48 ||
++                         ch == 52 || ch == 100 || ch == 132 || ch == 149 ||
++                         ch == 153 || ch == 157 || ch == 161);
++            if (x >= 0) app->marker[x] = major ? 2 : 1;
 +        }
 +    }
 +    app->marker[W / 2] = 3;
@@ -1627,10 +1626,9 @@ index 0000000..008bca2
 +#endif
 +    app->ntext = 0;
 +    bool tuning = app->target_mhz != app->tuned_mhz;
-+    /* Grey while outside the characterised windows. The device does tune and
-+     * measure there (the receiver reaches 400..6000 MHz), but the front-end
-+     * response outside 2140..2716 / 4734..5900 MHz is undocumented, so the reading
-+     * is marked as experimental instead of being refused. */
++    /* Tuning is allowed across 400..6000 MHz, but only these windows are
++     * characterised for useful RX. Outside them, mark the reading experimental
++     * instead of claiming a validated response or refusing the tune. */
 +    uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
 +    snprintf(b, sizeof(b), "%u", app->target_mhz);
 +    text_add(fx, 3, 2, fcol, b);
@@ -2848,24 +2846,19 @@ index 0000000..008bca2
 +}
 diff --git a/main/sdr5/sdr5_bands.h b/main/sdr5/sdr5_bands.h
 new file mode 100644
-index 0000000..887fddd
+index 0000000..9692f82
 --- /dev/null
 +++ b/main/sdr5/sdr5_bands.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,15 @@
 +#pragma once
-+/* Officially supported RF ranges of the ESP32-C5 front end - the same two windows
-+ * for receive and transmit: 2140..2716 MHz and 4734..5900 MHz.
++/* Characterised C5 RX windows used by the UI: 2140..2716 MHz and
++ * 4734..5900 MHz. Tuning is allowed across 400..6000 MHz, but lock,
++ * calibration, gain ladder and image rejection outside these windows are not
++ * qualified. The grey frequency counter marks those readings as experimental
++ * instead of blocking the tune or claiming a validated response.
 + *
-+ * Our own measurements agree with them for transmit: keying a carrier produced a
-+ * clear tone at 2140, 2200, 2300, 2450, 2500, 2600, 2700 and 5000 MHz, and nothing
-+ * at 1800, 1845, 2100, 2750, 2900, 3000, 3300 or 4734 MHz.
-+ *
-+ * Nothing is refused outside these windows. The receiver demonstrably tunes and
-+ * reports a spectrum across 400..6000 MHz (that reach is experimental: gain ladder,
-+ * image rejection, DC tables and calibration behaviour outside the supported windows
-+ * are undocumented), and keying outside them simply emits nothing. Rather than
-+ * blocking the tune, the UI draws the frequency counter in grey so the operator can
-+ * see that the current reading is outside the characterised range.
++ * Optional TX is a separate development path; see sdr5_tx.c/sdr5_tx.h for its
++ * measured behavior and safety constraints.
 + */
 +#include <stdbool.h>
 +
@@ -3034,16 +3027,16 @@ index 0000000..a55aab4
 +}
 diff --git a/main/sdr5/sdr5_battery.h b/main/sdr5/sdr5_battery.h
 new file mode 100644
-index 0000000..bc5653a
+index 0000000..d7ce9ca
 --- /dev/null
 +++ b/main/sdr5/sdr5_battery.h
 @@ -0,0 +1,21 @@
 +#pragma once
 +#include <stdbool.h>
 +
-+/* Battery level via the board's fixed 2:1 divider (XIAO: GPIO6/ADC1 ch5,
-+ * behind a TPS22916 load switch; mini: GPIO2/ADC1 ch1, direct). No extra
-+ * hardware needed — the divider is already on the board.
++/* Battery level via the board's fixed 2:1 divider (both boards: GPIO6/ADC1
++ * ch5; XIAO has a TPS22916 load switch, mini is direct). No extra hardware
++ * needed — the divider is already on the board.
 + *
 + * Call sdr5_battery_init() once at startup. Returns false if the ADC can't be
 + * brought up (in which case the battery APIs report "unknown"). */
@@ -3061,7 +3054,7 @@ index 0000000..bc5653a
 +int sdr5_battery_percent(void);
 diff --git a/main/sdr5/sdr5_board.h b/main/sdr5/sdr5_board.h
 new file mode 100644
-index 0000000..d7e5df7
+index 0000000..ae13a2b
 --- /dev/null
 +++ b/main/sdr5/sdr5_board.h
 @@ -0,0 +1,91 @@
@@ -3078,13 +3071,13 @@ index 0000000..d7e5df7
 + *   D0=GPIO1  D1=GPIO0  D2=GPIO25  D3=GPIO7  D4=GPIO23
 + *   D5=GPIO24 D6=GPIO11 D7=GPIO12  D8=GPIO8  D9=GPIO9  D10=GPIO10
 + *
-+ * D1 (GPIO0) is a boot-strap pin and is left unused. D6/D7 are the UART0
-+ * pins; the app streams over native USB instead, so they are free for the
-+ * encoder.
++ * D1 (GPIO0) is encoder SW/RTC wake; D6/D7 are encoder A/B. Native USB
++ * carries the stream, so UART0 is not needed for that purpose.
 + *
-+ * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO6, IO8-IO10, IO15.
-+ * IO7/IO25-28 are strapping pins and stay unused; IO13/IO14 are USB;
-+ * IO23 is the user LED; IO11/IO12 are not broken out.
++ * Mini-ESP32-C5 header pins (see docs/c5mini.png): IO0-IO10 and IO15;
++ * IO11/IO12 are not broken out. IO7 and IO25-28 are strapping pins: IO7 is
++ * used only for the validated encoder-B input; the others stay unused by
++ * firmware. IO13/IO14 are USB; IO23 is the user LED.
 + */
 +
 +#ifdef CONFIG_SDR5_BOARD_MINI
@@ -3100,7 +3093,7 @@ index 0000000..d7e5df7
 +#define SDR5_BATT_ADC_CHAN 5
 +/* EC11: A/B quadrature + SW push button. VCC to 3V3, GND to GND. */
 +#define SDR5_ENC_A       5  /* IO5 */
-+#define SDR5_ENC_B       7  /* IO7 - strapping pin; B line stuck low on IO6 */
++#define SDR5_ENC_B       7  /* IO7 - validated input; IO6 measured stuck low */
 +#define SDR5_ENC_SW      0  /* IO0 - RTC GPIO: can wake from deep sleep */
 +/* Passive buzzer: one lead to GND, other through a 100 R current-limit to
 + * this GPIO (LEDC PWM tone). IO1. */
@@ -3358,10 +3351,10 @@ index 0000000..fdb9012
 +}
 diff --git a/main/sdr5/sdr5_control.h b/main/sdr5/sdr5_control.h
 new file mode 100644
-index 0000000..dea86bb
+index 0000000..41f0260
 --- /dev/null
 +++ b/main/sdr5/sdr5_control.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +#ifndef SDR5_CONTROL_H
 +#define SDR5_CONTROL_H
 +
@@ -3402,7 +3395,8 @@ index 0000000..dea86bb
 + *                    omitted = 10).  The rate byte follows the BW byte.
 + *           Capture raw RX IQ and stream S5IQ/S5ID/S5IE frames.
 + *   TXCW       0x0B  arg = u8 on/off, u8 attenuation (0.25 dB units; 0=keep)
-+ *           Toggle the development CW carrier at the currently tuned frequency.
++ *           TX-enabled builds only: toggle the development CW carrier at the
++ *           currently tuned frequency.
 + */
 +
 +#define SDR5_CMD_SET_FREQ   0x01
@@ -4049,10 +4043,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..e3b6d61
+index 0000000..e765e92
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,228 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -4076,7 +4070,6 @@ index 0000000..e3b6d61
 +static sdr5_ap_t s_aps[SDR5_SCAN_MAX];
 +static int s_count = 0;
 +static bool s_init = false;
-+static bool s_host_reply = false; /* set by the app when a host asked for the scan */
 +
 +int sdr5_channel_freq(int ch) {
 +    if (ch >= 1 && ch <= 13) return 2407 + 5 * ch; /* 2412 .. 2472 */
@@ -4126,8 +4119,6 @@ index 0000000..e3b6d61
 +    }
 +}
 +
-+bool sdr5_scan_busy(void) { return s_state == SDR5_SCAN_RUNNING; }
-+
 +sdr5_scan_state_t sdr5_scan_state(void) { return s_state; }
 +
 +int sdr5_scan_count(void) {
@@ -4140,11 +4131,6 @@ index 0000000..e3b6d61
 +    *out = s_aps[i];
 +    return true;
 +}
-+
-+/* The app sets this before a host-driven scan so it can know whether to send
-+ * an S5S1 reply over USB when the scan lands. */
-+void sdr5_scan_set_host(bool host) { s_host_reply = host; }
-+bool sdr5_scan_host(void) { return s_host_reply; }
 +
 +/* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
 + * locked buffer and mark the scan done. No radio work here. */
@@ -4267,7 +4253,7 @@ index 0000000..e3b6d61
 +    wifi_scan_config_t cfg = {
 +        .show_hidden = true,
 +        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-+        .channel = 0, /* all channels (2.4 + 5 GHz) */
++        .channel = 0, /* all channels allowed by the configured country */
 +        .scan_time = {.active = {.min = 200, .max = 1000}},
 +    };
 +    esp_err_t e = esp_wifi_scan_start(&cfg, false);
@@ -4291,7 +4277,7 @@ index 0000000..e3b6d61
 +}
 diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
 new file mode 100644
-index 0000000..b172d0d
+index 0000000..14297c4
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.h
 @@ -0,0 +1,70 @@
@@ -4311,8 +4297,8 @@ index 0000000..b172d0d
 +#include <stdint.h>
 +
 +/* Most APs kept from one scan. Board A has PSRAM and headroom; Board B is
-+ * no-PSRAM, so it keeps a smaller buffer. The S5S1 frame carries up to 255
-+ * (count is a u8), so this is the only real limit. */
++ * no-PSRAM, so it keeps a smaller buffer. The S5S1 wire count is a u8 (255
++ * maximum), while these board buffers deliberately use smaller limits. */
 +#ifdef CONFIG_SDR5_BOARD_MINI
 +#define SDR5_SCAN_MAX 32
 +#else
@@ -4338,13 +4324,13 @@ index 0000000..b172d0d
 +/* Register the Wi-Fi scan-done handler. Call once, after esp_wifi_start(). */
 +void sdr5_scan_init(void);
 +
-+/* Start an asynchronous active scan of all channels. Returns false if a scan
-+ * is already running (or the Wi-Fi stack rejected the start). */
++/* Start an asynchronous active scan of all channels allowed by the configured
++ * regulatory domain. Returns false if a scan is already running (or the Wi-Fi
++ * stack rejected the start). */
 +bool sdr5_scan_start(void);
 +
 +/* Current state. */
 +sdr5_scan_state_t sdr5_scan_state(void);
-+bool sdr5_scan_busy(void); /* true while a scan is in flight */
 +
 +/* Valid once the state is SDR5_SCAN_DONE: how many APs were found, and per-AP
 + * accessors (ap() returns false for an out-of-range index). */
@@ -4367,13 +4353,12 @@ index 0000000..b172d0d
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..3edbd10
+index 0000000..88550fd
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,216 @@
 +#include "sdr5_stream.h"
 +
-+#include <stdarg.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
@@ -4383,22 +4368,6 @@ index 0000000..3edbd10
 +#include "esp_rom_sys.h"
 +#include "freertos/FreeRTOS.h"
 +#include "sdr5_scan.h"
-+
-+/* Reliable diagnostic print: goes straight to the USB console, no log component.
-+ * (esp_log level handling is flaky here, so diagnostics use this instead.) */
-+void sdr5_dbg(const char *fmt, ...) {
-+    char buf[160];
-+    va_list ap;
-+    va_start(ap, fmt);
-+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-+    va_end(ap);
-+    if (n > 0) {
-+        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-+        buf[n] = 0;
-+        ssize_t w = write(STDOUT_FILENO, buf, (size_t)n);
-+        (void)w;
-+    }
-+}
 +
 +static bool enabled;
 +
@@ -4493,7 +4462,6 @@ index 0000000..3edbd10
 +        usb_serial_jtag_write_bytes(buf, o, 50);
 +        if (attempt < 2) esp_rom_delay_us(15000);
 +    }
-+    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
 +    free(buf);
 +}
 +
@@ -4605,48 +4573,12 @@ index 0000000..3edbd10
 +    iq_raw_remaining = 0;
 +    return ok ? 0 : -1;
 +}
-+
-+int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
-+                   const int16_t *iq) {
-+    if (!iq || n_values == 0 || (n_values & 1) ||
-+        !usb_serial_jtag_is_connected())
-+        return -1;
-+
-+    const uint32_t chunk = SDR5_IQ_CHUNK_VALUES; /* int16 values per S5ID frame */
-+    uint8_t *buf = malloc(6 + (size_t)chunk * 2 + 4);
-+    if (!buf) return -1;
-+
-+    uint8_t h[12];
-+    for (int i = 0; i < 4; i++) {
-+        h[i] = (uint8_t)(freq_hz >> (8 * i));
-+        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
-+        h[8 + i] = (uint8_t)(n_values >> (8 * i));
-+    }
-+    bool ok = iq_send(buf, "S5IQ", h, sizeof(h));
-+
-+    for (uint32_t off = 0; ok && off < n_values; off += chunk) {
-+        uint32_t len = n_values - off < chunk ? n_values - off : chunk;
-+        if (len & 1) len--; /* Keep complete I/Q pairs. */
-+        if (len == 0) { ok = false; break; }
-+        memcpy(buf, "S5ID", 4);
-+        buf[4] = (uint8_t)len;
-+        buf[5] = (uint8_t)(len >> 8);
-+        memcpy(buf + 6, iq + off, (size_t)len * 2);
-+        /* S5ID CRC covers length + payload, but not the magic. */
-+        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
-+        for (int i = 0; i < 4; i++) buf[6 + len * 2 + i] = (uint8_t)(crc >> (8 * i));
-+        if (!iq_write_frame(buf, 10 + (size_t)len * 2)) { ok = false; break; }
-+    }
-+    if (ok) ok = iq_send(buf, "S5IE", NULL, 0);
-+    free(buf);
-+    return ok ? 0 : -1;
-+}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..65baff0
+index 0000000..cc468b0
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,35 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -4664,7 +4596,7 @@ index 0000000..65baff0
 + *   ...     4     CRC32 (esp_rom_crc32_le, init 0) over all preceding bytes
 + *
 + * The desktop app should resync on the magic after any garbage (boot log,
-+ * reconnection). No host->device traffic is defined in Phase 1.
++ * reconnection). Host-to-device commands are defined in sdr5_control.h.
 + */
 +void sdr_stream_enable(bool on);
 +bool sdr_stream_enabled(void);
@@ -4675,25 +4607,16 @@ index 0000000..65baff0
 + * sdr5_scan.c) and streams one record if a host is attached. */
 +void sdr5_scan_frame(uint8_t status);
 +
-+/* Stream interleaved int16 I/Q as S5IQ/S5ID/S5IE records.  n_values counts
-+ * int16 values (two per complex sample), not complex samples.  Returns 0 on
-+ * success and -1 on an invalid argument or USB write/timeout failure. */
-+int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
-+                   const int16_t *iq);
-+
-+/* Low-memory variant: begin a capture, stream raw receiver words in bounded
-+ * chunks, then end it.  words uses the C5 32-bit I/-Q packing described in
-+ * sdr5_rx.h.  The caller must not start another capture until end returns. */
++/* Low-memory raw-word streaming for IQDUMP: begin a capture, stream receiver
++ * words in bounded chunks, then end it.  words uses the C5 32-bit I/-Q packing
++ * described in sdr5_rx.h.  The caller must not start another capture until end
++ * returns. */
 +int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values);
 +int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples);
 +int sdr5_iq_stream_end(void);
-+
-+/* Write a message straight to the USB console (the native Serial/JTAG port).
-+ * Reliable: bypasses the log component entirely. For diagnostics. */
-+void sdr5_dbg(const char *fmt, ...);
 diff --git a/main/sdr5/sdr5_tx.c b/main/sdr5/sdr5_tx.c
 new file mode 100644
-index 0000000..45e805c
+index 0000000..15660be
 --- /dev/null
 +++ b/main/sdr5/sdr5_tx.c
 @@ -0,0 +1,163 @@
@@ -4842,7 +4765,7 @@ index 0000000..45e805c
 +bool sdr5_tx_cw(unsigned mhz, bool on) {
 +    if (!on) {
 +        esp_phy_wifi_tx_tone(0, cw_mhz, tx_backoff);
-+        esp_phy_test_start_stop(0); /* ends the TX/RX state - tone(0) alone leaks */
++        esp_phy_test_start_stop(0); /* tone(0) alone is not the full off sequence */
 +        cw_active = false;
 +        sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
 +        return true;
@@ -4862,28 +4785,24 @@ index 0000000..45e805c
 +unsigned sdr5_tx_cw_mhz(void) { return cw_mhz; }
 diff --git a/main/sdr5/sdr5_tx.h b/main/sdr5/sdr5_tx.h
 new file mode 100644
-index 0000000..d1adcca
+index 0000000..6a15666
 --- /dev/null
 +++ b/main/sdr5/sdr5_tx.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +/* Raw transmit path on the ESP32-C5 (development test signal).
 + *
-+ * Step 1 is the vendor tone generator: a CW carrier at the tuned centre, at a
-+ * deliberately low level. The following steps will add a tone comb, CPU-paced
-+ * IQ bursts and modem-SRAM replay once the CW path has been confirmed on air
-+ * with the second board.
++ * This is a development-only vendor tone-generator CW path at the tuned
++ * centre. It is excluded from default release builds; the optional TX build
++ * retains the implementation for conducted testing.
 + *
-+ * Safety: the carrier runs at roughly -3 dBm conducted (about 0.5 mW), half of
-+ * the level step 1 originally used, well under the 2.4 GHz home-Wi-Fi allowance
-+ * (ETSI EN 300 328 caps non-adaptive 2.4 GHz equipment at 20 dBm / 100 mW). Prefer conducted measurements: join the two
-+ * boards with coax through a 30-60 dB attenuator. Raw IQ emission is not a
-+ * compliant Wi-Fi waveform, so keep keying short. There is no software clamp on
-+ * the frequency: what the TX path really emits is measured rather than inherited
-+ * from datasheet tables, so keying works anywhere the receiver tunes (400..6000
-+ * MHz). Stay clear of cellular UPLINK bands (emission there interferes with real
-+ * base stations) and of 5.6-5.72 GHz, which is radar/DFS. A board that has run TX
-+ * code should be regarded as tainted for any certified use.
++ * Safety: the default backoff is 88, but absolute conducted power is not
++ * validated. Use short keying and conducted coupling through a 30-60 dB
++ * attenuator. Do not key cellular uplink bands or 5.6-5.72 GHz DFS spectrum.
++ * There is no software frequency clamp, but emission is not guaranteed across
++ * the receiver's 400..6000 MHz tuning range; see the measurements in
++ * sdr5_tx.c. A board that has run TX code should be regarded as tainted for
++ * certified use.
 + *
 + * CW and RX on one board are mutually exclusive: TX and RX share the modem SRAM
 + * bank and the LO chain, so the app freezes the spectrum capture while
@@ -4892,9 +4811,8 @@ index 0000000..d1adcca
 + * the cellular decode lives on Board A, so the usual layout is Board B
 + * transmitting and Board A receiving.
 + *
-+ * Measured with Board B transmitting and Board A receiving (both ~0 dBm nominal,
-+ * short antenna-to-antenna path, fixed RX gain):
-+ *   - The carrier lands exactly where it was keyed: keying 2450 MHz showed up at
++ * Historical Board B-to-Board A observations (not performance guarantees):
++ *   - The carrier was near the keyed frequency: keying 2450 MHz showed up at
 + *     -2.03 MHz from a 2452 MHz receiver, keying 2456 MHz at +3.97 MHz. Whole MHz
 + *     in the `chan` argument, not a Wi-Fi channel number.
 + *   - Keying takes effect within about a second (in the clean run: carrier at the
@@ -4913,7 +4831,7 @@ index 0000000..d1adcca
 +/* CW on/off at a whole-MHz frequency. Turning it off stops the tone and ends the
 + * PHY test state (esp_phy_test_start_stop(0)), then re-runs the RX prepare +
 + * calibration so the display keeps working. False only when the tune itself
-+ * failed; the frequency is not limited by software. */
++ * failed; emission range is not guaranteed merely because tuning succeeds. */
 +bool sdr5_tx_cw(unsigned mhz, bool on);
 +bool sdr5_tx_cw_active(void);
 +unsigned sdr5_tx_cw_mhz(void); /* the frequency the tone was started on */

@@ -20,25 +20,29 @@ class Band:
     note: str = ""
 
 
-# Practical band table for 400 MHz .. 6 GHz (the device's RX range).
+# Practical receive-oriented occupancy regions for 400 MHz .. 6 GHz.
+# FDD labels identify the relevant UL/DL regions; ranges follow 3GPP TS 36.101
+# and TS 38.101-1. These are interpretation hints, not RX qualification.
 BANDS: list[Band] = [
-    Band("850 MHz (B5/B20 cellular)", 824, 894, "cellular"),
-    Band("900 MHz (B8 cellular / GSM)", 880, 960, "cellular"),
-    Band("AWS-1 (B4 cellular)", 1710, 1755, "cellular"),
-    Band("1800/1900 MHz (B3/B2 cellular)", 1850, 1910, "cellular"),
-    Band("AWS-3 (B1 cellular)", 1930, 1990, "cellular"),
-    Band("2300 MHz (B40 4G LTE)", 2300, 2400, "cellular"),
-    Band("2500/2600 MHz (B7/B28 4G)", 2496, 2690, "cellular"),
-    Band("3500/3700 MHz (n78 5G)", 3300, 3800, "cellular"),
-    Band("3900 MHz (n79 5G)", 3800, 4200, "cellular"),
-    Band("4700 MHz (n258 5G mmWave-adjacent)", 4525, 4725, "cellular"),
+    Band("824-894 MHz (B5 cellular)", 824, 894, "cellular"),
+    Band("880-960 MHz (B8 cellular / GSM)", 880, 960, "cellular"),
+    Band("1710-1785 MHz (B3/B4 uplink)", 1710, 1785, "cellular"),
+    Band("1805-1910 MHz (B3 downlink / B2 uplink)", 1805, 1910, "cellular"),
+    Band("1920-1990 MHz (B1 uplink / B2 downlink)", 1920, 1990, "cellular"),
+    Band("2110-2170 MHz (B1/B4 downlink)", 2110, 2170, "cellular"),
+    Band("2300-2400 MHz (B40 4G LTE TDD)", 2300, 2400, "cellular"),
+    Band("2496-2690 MHz (B7/B41 4G)", 2496, 2690, "cellular"),
+    Band("3300-3800 MHz (n77/n78 5G)", 3300, 3800, "cellular"),
+    Band("3800-4200 MHz (n77 5G)", 3800, 4200, "cellular"),
+    Band("4400-5000 MHz (n79 5G)", 4400, 5000, "cellular"),
     Band("GPS L1", 1573.4, 1577.4, "gps", "satellite navigation"),
     Band("LoRa 868 (EU)", 863, 870, "lora", "LPWAN"),
     Band("LoRa 915 (US)", 902, 928, "lora", "LPWAN"),
     Band("LoRa 433 (EU)", 433, 434, "lora", "LPWAN"),
     Band("2.4 GHz ISM / Wi-Fi / BLE", 2400, 2483, "wifi"),
-    Band("5 GHz UNII-1 (Wi-Fi)", 5150, 5350, "wifi"),
-    Band("5 GHz UNII-2 (Wi-Fi)", 5470, 5730, "wifi"),
+    Band("5 GHz UNII-1 (Wi-Fi)", 5150, 5250, "wifi"),
+    Band("5 GHz UNII-2e (Wi-Fi/DFS)", 5250, 5350, "wifi"),
+    Band("5 GHz UNII-2 (Wi-Fi)", 5470, 5725, "wifi"),
     Band("5.8 GHz ISM (Wi-Fi/UNII-3)", 5725, 5850, "wifi"),
     Band("6 GHz Wi-Fi (UNII-4/5/6)", 5925, 7125, "wifi", "Wi-Fi 6E/7"),
 ]

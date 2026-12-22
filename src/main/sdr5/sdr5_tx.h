@@ -1,21 +1,17 @@
 #pragma once
 /* Raw transmit path on the ESP32-C5 (development test signal).
  *
- * Step 1 is the vendor tone generator: a CW carrier at the tuned centre, at a
- * deliberately low level. The following steps will add a tone comb, CPU-paced
- * IQ bursts and modem-SRAM replay once the CW path has been confirmed on air
- * with the second board.
+ * This is a development-only vendor tone-generator CW path at the tuned
+ * centre. It is excluded from default release builds; the optional TX build
+ * retains the implementation for conducted testing.
  *
- * Safety: the carrier runs at roughly -3 dBm conducted (about 0.5 mW), half of
- * the level step 1 originally used, well under the 2.4 GHz home-Wi-Fi allowance
- * (ETSI EN 300 328 caps non-adaptive 2.4 GHz equipment at 20 dBm / 100 mW). Prefer conducted measurements: join the two
- * boards with coax through a 30-60 dB attenuator. Raw IQ emission is not a
- * compliant Wi-Fi waveform, so keep keying short. There is no software clamp on
- * the frequency: what the TX path really emits is measured rather than inherited
- * from datasheet tables, so keying works anywhere the receiver tunes (400..6000
- * MHz). Stay clear of cellular UPLINK bands (emission there interferes with real
- * base stations) and of 5.6-5.72 GHz, which is radar/DFS. A board that has run TX
- * code should be regarded as tainted for any certified use.
+ * Safety: the default backoff is 88, but absolute conducted power is not
+ * validated. Use short keying and conducted coupling through a 30-60 dB
+ * attenuator. Do not key cellular uplink bands or 5.6-5.72 GHz DFS spectrum.
+ * There is no software frequency clamp, but emission is not guaranteed across
+ * the receiver's 400..6000 MHz tuning range; see the measurements in
+ * sdr5_tx.c. A board that has run TX code should be regarded as tainted for
+ * certified use.
  *
  * CW and RX on one board are mutually exclusive: TX and RX share the modem SRAM
  * bank and the LO chain, so the app freezes the spectrum capture while
@@ -24,9 +20,8 @@
  * the cellular decode lives on Board A, so the usual layout is Board B
  * transmitting and Board A receiving.
  *
- * Measured with Board B transmitting and Board A receiving (both ~0 dBm nominal,
- * short antenna-to-antenna path, fixed RX gain):
- *   - The carrier lands exactly where it was keyed: keying 2450 MHz showed up at
+ * Historical Board B-to-Board A observations (not performance guarantees):
+ *   - The carrier was near the keyed frequency: keying 2450 MHz showed up at
  *     -2.03 MHz from a 2452 MHz receiver, keying 2456 MHz at +3.97 MHz. Whole MHz
  *     in the `chan` argument, not a Wi-Fi channel number.
  *   - Keying takes effect within about a second (in the clean run: carrier at the
@@ -45,7 +40,7 @@
 /* CW on/off at a whole-MHz frequency. Turning it off stops the tone and ends the
  * PHY test state (esp_phy_test_start_stop(0)), then re-runs the RX prepare +
  * calibration so the display keeps working. False only when the tune itself
- * failed; the frequency is not limited by software. */
+ * failed; emission range is not guaranteed merely because tuning succeeds. */
 bool sdr5_tx_cw(unsigned mhz, bool on);
 bool sdr5_tx_cw_active(void);
 unsigned sdr5_tx_cw_mhz(void); /* the frequency the tone was started on */

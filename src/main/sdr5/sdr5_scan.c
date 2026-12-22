@@ -21,7 +21,6 @@ static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
 static sdr5_ap_t s_aps[SDR5_SCAN_MAX];
 static int s_count = 0;
 static bool s_init = false;
-static bool s_host_reply = false; /* set by the app when a host asked for the scan */
 
 int sdr5_channel_freq(int ch) {
     if (ch >= 1 && ch <= 13) return 2407 + 5 * ch; /* 2412 .. 2472 */
@@ -71,8 +70,6 @@ uint16_t sdr5_scan_auth_color(int auth) {
     }
 }
 
-bool sdr5_scan_busy(void) { return s_state == SDR5_SCAN_RUNNING; }
-
 sdr5_scan_state_t sdr5_scan_state(void) { return s_state; }
 
 int sdr5_scan_count(void) {
@@ -85,11 +82,6 @@ bool sdr5_scan_ap(int i, sdr5_ap_t *out) {
     *out = s_aps[i];
     return true;
 }
-
-/* The app sets this before a host-driven scan so it can know whether to send
- * an S5S1 reply over USB when the scan lands. */
-void sdr5_scan_set_host(bool host) { s_host_reply = host; }
-bool sdr5_scan_host(void) { return s_host_reply; }
 
 /* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
  * locked buffer and mark the scan done. No radio work here. */
@@ -212,7 +204,7 @@ bool sdr5_scan_start(void) {
     wifi_scan_config_t cfg = {
         .show_hidden = true,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .channel = 0, /* all channels (2.4 + 5 GHz) */
+        .channel = 0, /* all channels allowed by the configured country */
         .scan_time = {.active = {.min = 200, .max = 1000}},
     };
     esp_err_t e = esp_wifi_scan_start(&cfg, false);

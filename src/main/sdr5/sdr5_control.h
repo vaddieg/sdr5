@@ -38,7 +38,8 @@
  *                    omitted = 10).  The rate byte follows the BW byte.
  *           Capture raw RX IQ and stream S5IQ/S5ID/S5IE frames.
  *   TXCW       0x0B  arg = u8 on/off, u8 attenuation (0.25 dB units; 0=keep)
- *           Toggle the development CW carrier at the currently tuned frequency.
+ *           TX-enabled builds only: toggle the development CW carrier at the
+ *           currently tuned frequency.
  */
 
 #define SDR5_CMD_SET_FREQ   0x01

@@ -1,4 +1,4 @@
-# 2.4–5 GHz spectrum analyzer based on ESP32-C5
+# 400 MHz–6 GHz spectrum analyzer based on ESP32-C5
 
 Pocket spectrum analyzer + waterfall for the **Seeed Studio XIAO-ESP32-C5**,
 using the chip's own Wi‑Fi radio as the receiver (no extra RF hardware). Built
@@ -8,7 +8,8 @@ Features:
 
 - 2.4" ST7789V 240×320 display — live spectrum + scrolling waterfall
 - EC11 rotary encoder + push button
-- Tuning **400 MHz – 6 GHz**, spans 80/40/20/10/5/1 MHz
+- Tuning **400 MHz – 6 GHz**; spans 5/10/20/40/80 MHz and sweep spans
+  240/480/960/1920 MHz
 - Presets: Wi‑Fi (2.4 + 5 GHz incl. DFS ch 52/100), LoRa, satellite, cellular, FPV 1.3 GHz
 - **Guard mode** — detect a *new* signal, with per‑band patterns (WIDE / NARROW /
   INTERMITTENT / HUNT / **RADAR**)

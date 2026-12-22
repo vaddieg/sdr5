@@ -143,7 +143,7 @@ void sdr5_tx_set_backoff(unsigned units) {
 bool sdr5_tx_cw(unsigned mhz, bool on) {
     if (!on) {
         esp_phy_wifi_tx_tone(0, cw_mhz, tx_backoff);
-        esp_phy_test_start_stop(0); /* ends the TX/RX state - tone(0) alone leaks */
+        esp_phy_test_start_stop(0); /* tone(0) alone is not the full off sequence */
         cw_active = false;
         sdr_tune(sdr_frequency()); /* re-runs prepare_rx + RX DC calibration */
         return true;
