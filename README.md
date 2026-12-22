@@ -7,14 +7,14 @@ on [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr).
 Features:
 
 - 2.4" ST7789V 240×320 display — live spectrum + scrolling waterfall
-- EC11 rotary encoder + push button
+- Easy rotary encoder controls
 - Tuning **400 MHz – 6 GHz**; spans 5/10/20/40/80 MHz and sweep spans
   240/480/960/1920 MHz
 - Presets: Wi‑Fi (2.4 + 5 GHz incl. DFS ch 52/100), LoRa, satellite, cellular, FPV 1.3 GHz
 - **Guard mode** — detect a *new* signal, with per‑band patterns (WIDE / NARROW /
   INTERMITTENT / HUNT / **RADAR**)
 - AGC or fixed gain (fixed gain uses an absolute dBFS scale)
-- Buzzer feedback (encoder ticks + detection chirp), Sound toggle
+- Buzzer feedback
 - Deep‑sleep power‑off, battery level, brightness + sound remembered (NVS)
 - Streams spectra over USB to a Phase‑2 desktop app
 
@@ -30,10 +30,11 @@ planned Mini ESP32-C5 (280×240, no PSRAM) variant are in
 | TFT SPI ST7789V 2.4" 240×320 (8‑pin) | DC/CS/SCK/MOSI/RST/BL |
 | Rotary encoder EC11 with push button | A/B/SW + VCC/GND |
 | Passive piezo buzzer + 100 Ω | encoder ticks + detection chirp (LEDC PWM) |
+| Battery | a single flat Li-ion cell |
 
 ## Build & flash
 
-Requires git and Python 3.10+; the script clones/installs the rest.
+Requires Git and Python 3.10+; the script clones/installs the rest.
 
 ```sh
 ./build.sh xiao       # build the XIAO-ESP32-C5 (the default if omitted)
@@ -44,10 +45,8 @@ Requires git and Python 3.10+; the script clones/installs the rest.
 # Flash uses --after no-reset, then verify_boot.py performs the proven DTR/RTS
 # reboot and checks the boot log plus a valid SET_FREQ ACK.
 ```
-
-Use the scripted flash commands above for a safe flash. They select the correct
-flash size, leave the board in the download bootloader with `--after no-reset`,
-and run `tools/verify_boot.py` for the DTR/RTS reboot and ACK check.
+XIAO-ESP32-C5 rev 1.0 has a known issue with entering a boot loop after
+flashing. To recover, unplug it from USB for a few seconds and plug it back in.
 
 ## Using it
 
@@ -57,25 +56,11 @@ and run `tools/verify_boot.py` for the DTR/RTS reboot and ACK check.
 | Press (short) | open menu / activate item |
 | Press (hold ≥ 0.8 s) | close menu, or pause/resume |
 
-Menu: **Presets**, **Span**, **Gain** (AGC by default; fixed 10–80 steps),
-**Peak hold**, **Ref level**, **Brightness**, **Sound** (buzzer on/off),
+Menu: **Presets**, **Span**, **Gain**,
+**Peak hold**, **Ref level**, **Brightness**, **Sound**,
 **Bandwidth/LPF/DC notch**, **Guard mode**, **Detect**
 (WIDE / NARROW / INTERMITTENT / HUNT / RADAR), **User presets** 1–8,
 **Power off** (deep sleep; wake on button).
-
-**Guard mode** learns a per‑bin baseline (so static spurs don't count), then
-flags anything that rises above *its own* baseline. The **Detect** pattern sets
-the level/width/steadiness thresholds; **RADAR** is the highest‑margin pattern
-and the default on the DFS presets (ch 52 / 100).
-
-Notes:
-
-- Levels are uncalibrated dBFS — compare signals, don't measure them.
-- Fixed gain shows an absolute dBFS scale (bottom −65, top 0, shifted by Ref);
-  AGC tracks the floor.
-- The C5 locks best around 2.4 GHz and 5 GHz.
-- Good first tests: Wi‑Fi channels (2.4 GHz ISM preset, or 5 GHz ch 36 / 52 /
-  100 / 149 / 161), a microwave on the 2.4 GHz ISM preset.
 
 ## Layout
 
