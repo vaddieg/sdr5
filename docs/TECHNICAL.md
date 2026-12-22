@@ -160,12 +160,15 @@ the port; the desktop app resyncs on the magic).
 offset  size  field
 ------  ----  ---------------------------------------------------------
 0       4     magic "S5D1"
-4       4     centre frequency, Hz, little-endian u32
-8       4     span, Hz, little-endian u32
+4       4     centre frequency, kHz, little-endian u32
+8       4     span, kHz, little-endian u32
 12      2     number of bins (320), little-endian u16
 14      2*n   bins, little-endian i16, dBFS (uncalibrated)
 ...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
 ```
+
+S5D1 frequency and span fields are kHz. The separate S5IQ/S5ID raw-IQ protocol
+uses Hz for its frequency and rate fields.
 
 ### Control (host → device)
 
@@ -196,6 +199,9 @@ The device is idle (streaming off) until an ACQUIRE; it only receives commands
 while idle, so it never has to receive while streaming.
 
 ### CW test carrier (development only)
+
+Transmitter support is excluded from default release builds; the menu item and
+TXCW command are present only in transmitter-enabled development builds.
 
 The **TX CW TEST** menu item and `TXCW` command key the vendor tone generator at
 the currently tuned frequency. The default attenuation is **88** (0.25 dB units);
@@ -316,8 +322,9 @@ streaming):
 Because the C5's USB‑Serial‑JTAG only delivers RX reliably when the device is
 not streaming, the device only ever *receives* while idle and *sends* only in
 the bounded ACQUIRE burst — so there's no full‑duplex contention. Commands are
-still sent with a few retries; if a capture comes back short, just Capture
-again. The device streams **power spectrum only** (dBFS), so the app
+still sent with retries where safe; ACQUIRE itself is sent only once because a
+lost ACK does not prove whether a capture started. If a capture comes back
+short, start a new Capture explicitly. The device streams **power spectrum only** (dBFS), so the app
 characterises what's present and how strong — it cannot decode SSIDs, cell
 IDs, modulation, or throughput.
 

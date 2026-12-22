@@ -8,8 +8,8 @@
  *   offset  size  field
  *   ------  ----  ---------------------------------------------------------
  *   0       4     magic "S5D1"
- *   4       4     centre frequency, Hz, little-endian u32
- *   8       4     span, Hz, little-endian u32
+ *   4       4     centre frequency, kHz, little-endian u32
+ *   8       4     span, kHz, little-endian u32
  *   12      2     number of bins, little-endian u16
  *   14      2*n   bins, little-endian i16, dBFS (uncalibrated)
  *   ...     4     CRC32 (esp_rom_crc32_le, init 0) over all preceding bytes

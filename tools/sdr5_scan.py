@@ -67,8 +67,11 @@ def wait_ack(ser: "serial.Serial", timeout: float = 3.0) -> int | None:
         if d:
             buf += d
         i = buf.find(b"S5A1")
-        if i != -1 and i + 6 <= len(buf):
-            return buf[i + 5]
+        if i != -1 and i + 10 <= len(buf):
+            seg = bytes(buf[i:i + 10])
+            if seg[4] == 0x08 and (zlib.crc32(seg[4:6]) & 0xFFFFFFFF) == int.from_bytes(seg[6:10], "little"):
+                return seg[5]
+            del buf[i:i + 4]
         time.sleep(0.01)
     return None
 

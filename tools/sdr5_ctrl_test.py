@@ -1,99 +1,184 @@
 #!/usr/bin/env python3
-"""sdr5 Phase 2 control test: exercise the S5C1 host->device protocol against
-the live board over USB, and verify each command by observing the S5D1 stream.
+"""Test the current S5C1/S5A1 and S5D1 protocols over raw USB.
 
-    python3 tools/sdr5_ctrl_test.py /dev/cu.usbmodem101
+Usage: python3 tools/sdr5_ctrl_test.py PORT [--timeout SECONDS]
+
+The test enters USB mode, checks SET_FREQ/SET_SPAN/SET_GAIN and an unknown
+command, then requests one ACQUIRE frame. S5D1 frequency and span fields are
+kHz; S5C1 commands use MHz and span indices. No TX command is sent. The test
+changes the device's tuning, span, and gain settings.
 """
-import sys, time, zlib
-import serial
+import argparse
+import os
+import select
+import sys
+import time
+import zlib
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/cu.usbmodem101"
+C_SET_FREQ = 0x01
+C_SET_SPAN = 0x02
+C_SET_GAIN = 0x03
+C_ACQUIRE = 0x06
+C_SET_USB = 0x07
 
-C_SET_FREQ, C_SET_SPAN, C_SET_GAIN, C_SET_RUN, C_SET_STREAM = 1, 2, 3, 4, 5
 
-def cmd(cid, arg: bytes = b"") -> bytes:
-    body = b"S5C1" + bytes([cid, len(arg)]) + arg
-    return body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
+def command_frame(cid, args=b""):
+    # CRC covers cmd + arglen + args, not the S5C1 magic.
+    body = bytes([cid, len(args)]) + args
+    return b"S5C1" + body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
+
 
 class Link:
-    def __init__(self, port):
-        self.s = serial.Serial(port, 115200, timeout=1)
-        self.buf = b""
-    def close(self): self.s.close()
-    def _read(self, ms=300):
-        d = self.s.read(4096); self.buf += d or b""; time.sleep(ms/1000)
-    def last_frame(self, ms=800):
-        """Return (freq_khz, span_khz, peak_dbfs) of the last clean frame."""
-        end = time.time() + ms/1000
-        last = None
-        while time.time() < end:
-            self._read(50)
-            while len(self.buf) >= 14:
-                if self.buf[:4] == b"S5D1":
-                    n = int.from_bytes(self.buf[12:14], "little"); total = 14 + 2*n + 4
-                    if len(self.buf) < total: break
-                    freq = int.from_bytes(self.buf[4:8], "little")
-                    span = int.from_bytes(self.buf[8:12], "little")
-                    crc = int.from_bytes(self.buf[total-4:total], "little")
-                    if zlib.crc32(self.buf[:total-4]) & 0xFFFFFFFF == crc:
-                        dbs = [int.from_bytes(self.buf[14+2*i:16+2*i], "little", signed=True) for i in range(n)]
-                        last = (freq, span, max(dbs))
-                    self.buf = self.buf[total:]
-                elif self.buf[:4] == b"S5A1":
-                    self.buf = self.buf[10:]  # consume ack (we match by send)
-                else:
-                    i = self.buf.find(b"S5D1", 1)
-                    self.buf = self.buf[i:] if i >= 0 else self.buf[1:]
-        return last
-    def send(self, cid, arg=b"", wait_ms=900):
-        self.buf = b""
-        self.s.write(cmd(cid, arg))
-        self.s.flush()
-        t0 = time.time()
-        ack = None
-        while time.time() - t0 < wait_ms/1000:
-            d = self.s.read(256)
-            if not d:
-                time.sleep(0.01); continue
-            self.buf += d
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        self.buf = bytearray()
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _write(self, data):
+        while data:
+            n = os.write(self.fd, data)
+            if n <= 0:
+                raise RuntimeError("USB write failed")
+            data = data[n:]
+
+    def _read(self, timeout=0.1):
+        ready, _, _ = select.select([self.fd], [], [], max(0, timeout))
+        if not ready:
+            return False
+        data = os.read(self.fd, 65536)
+        if not data:
+            raise RuntimeError("USB EOF")
+        self.buf.extend(data)
+        return True
+
+    def _pop_ack(self, cid):
+        while True:
             i = self.buf.find(b"S5A1")
-            if i >= 0 and i + 10 <= len(self.buf):
-                a = self.buf[i:i+10]
-                if zlib.crc32(a[:6]) & 0xFFFFFFFF == int.from_bytes(a[6:10], "little"):
-                    ack = (a[4], a[5]); self.buf = self.buf[i+10:]
-                    return ack
-        return ack
+            if i < 0 or len(self.buf) < i + 10:
+                return None
+            seg = bytes(self.buf[i:i + 10])
+            # Remove only the ACK, preserving any spectrum frames before it.
+            del self.buf[i:i + 10]
+            crc_ok = (zlib.crc32(seg[4:6]) & 0xFFFFFFFF) == int.from_bytes(seg[6:10], "little")
+            if seg[4] == cid and crc_ok:
+                return seg[5]
+
+    def _pop_spectrum(self):
+        while True:
+            i = self.buf.find(b"S5D1")
+            if i < 0:
+                # Keep a possible partial magic and bound garbage growth. Do
+                # not discard a partial S5A1 while waiting for its CRC bytes.
+                if len(self.buf) > 65536:
+                    del self.buf[:-3]
+                return None
+            if i:
+                del self.buf[:i]
+            if len(self.buf) < 14:
+                return None
+            n = int.from_bytes(self.buf[12:14], "little")
+            if n == 0 or n > 1024:
+                del self.buf[:4]
+                continue
+            total = 14 + 2 * n + 4
+            if len(self.buf) < total:
+                return None
+            frame = bytes(self.buf[:total])
+            crc_ok = (zlib.crc32(frame[:-4]) & 0xFFFFFFFF) == int.from_bytes(frame[-4:], "little")
+            if not crc_ok:
+                del self.buf[:4]
+                continue
+            del self.buf[:total]
+            freq_khz = int.from_bytes(frame[4:8], "little")
+            span_khz = int.from_bytes(frame[8:12], "little")
+            dbs = [int.from_bytes(frame[14 + 2 * j:16 + 2 * j], "little", signed=True)
+                   for j in range(n)]
+            return freq_khz, span_khz, dbs
+
+    def command(self, cid, args=b"", timeout=3.0):
+        self.buf.clear()
+        self._write(command_frame(cid, args))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self._pop_ack(cid)
+            if status is not None:
+                return status
+            self._read(min(0.1, deadline - time.monotonic()))
+        return None
+
+    def acquire(self, args, n_frames=1, timeout=5.0):
+        self.buf.clear()
+        self._write(command_frame(C_ACQUIRE, args))
+        deadline = time.monotonic() + timeout
+        ack = None
+        frames = []
+        while time.monotonic() < deadline:
+            if ack is None:
+                ack = self._pop_ack(C_ACQUIRE)
+            frame = self._pop_spectrum()
+            if frame is not None:
+                frames.append(frame)
+            if ack is not None and (ack != 0 or len(frames) >= n_frames):
+                return ack, frames
+            self._read(min(0.1, deadline - time.monotonic()))
+        return ack, frames
+
 
 def main():
-    lk = Link(PORT)
-    print(f"connected {PORT}")
-    cur = lk.last_frame(1200)
-    print(f"initial stream: {cur[0]/1000:.1f} MHz, span {cur[1]/1000:.0f} MHz, peak {cur[2]} dBFS" if cur else "no frames (is stream on?)")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("port")
+    ap.add_argument("--timeout", type=float, default=5.0)
+    args = ap.parse_args()
+    if args.timeout <= 0:
+        ap.error("--timeout must be positive")
 
-    # 1. SET_FREQ 2500 MHz
-    a = lk.send(C_SET_FREQ, (2500000).to_bytes(4, "little"))
-    f = lk.last_frame()
-    print(f"SET_FREQ 2500MHz -> ack={a}, stream now {f[0]/1000:.1f} MHz" if f else f"SET_FREQ -> ack={a}, no stream")
+    link = Link(args.port)
+    ok = True
 
-    # 2. SET_SPAN 20 MHz
-    a = lk.send(C_SET_SPAN, (20000).to_bytes(4, "little"))
-    f = lk.last_frame()
-    print(f"SET_SPAN 20MHz -> ack={a}, stream span {f[1]/1000:.0f} MHz" if f else f"SET_SPAN -> ack={a}, no stream")
+    def expect(label, status, wanted):
+        nonlocal ok
+        print(f"{label}: ACK {status} (expected {wanted})")
+        if status != wanted:
+            ok = False
 
-    # 3. SET_GAIN fixed 40
-    a = lk.send(C_SET_GAIN, bytes([0, 40]))
-    print(f"SET_GAIN fixed40 -> ack={a}")
+    try:
+        expect("SET_USB 1", link.command(C_SET_USB, b"\x01"), 0)
+        expect("SET_FREQ 2500 MHz", link.command(C_SET_FREQ, (2500).to_bytes(4, "little")), 0)
+        expect("SET_SPAN index 4 (80 MHz)", link.command(C_SET_SPAN, bytes([4])), 0)
+        expect("SET_GAIN 40", link.command(C_SET_GAIN, bytes([40])), 0)
+        expect("unknown command", link.command(0x7F), 1)
 
-    # 4. unknown command -> expect status 1
-    a = lk.send(0x7F)
-    print(f"unknown cmd 0x7F -> ack={a} (expect status 1)")
+        acquire_args = ((1).to_bytes(2, "little") + (2500).to_bytes(4, "little") +
+                        bytes([4, 40]))
+        ack, frames = link.acquire(acquire_args, n_frames=1, timeout=args.timeout)
+        print(f"ACQUIRE: ACK {ack}, frames={len(frames)}")
+        if ack != 0 or len(frames) != 1:
+            ok = False
+        else:
+            freq_khz, span_khz, dbs = frames[0]
+            print(f"frame: {freq_khz / 1000:.3f} MHz, span {span_khz / 1000:.1f} MHz, "
+                  f"bins={len(dbs)}, peak={max(dbs)} dBFS")
+            if freq_khz != 2500 * 1000 or span_khz != 80 * 1000:
+                ok = False
+    finally:
+        try:
+            expect("SET_USB 0", link.command(C_SET_USB, b"\x00"), 0)
+        except (OSError, RuntimeError) as exc:
+            print(f"SET_USB 0 failed: {exc}", file=sys.stderr)
+            ok = False
+        link.close()
 
-    # 5. restore a sane state: 2442 MHz, 80 MHz, AGC off
-    lk.send(C_SET_FREQ, (2442000).to_bytes(4, "little"))
-    lk.send(C_SET_SPAN, (80000).to_bytes(4, "little"))
-    f = lk.last_frame()
-    print(f"restore -> {f[0]/1000:.0f} MHz span {f[1]/1000:.0f} MHz" if f else "restore -> no stream")
-    lk.close()
+    if not ok:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

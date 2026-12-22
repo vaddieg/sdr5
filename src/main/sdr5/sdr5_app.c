@@ -42,7 +42,9 @@
 #include "sdr5_scan.h"
 #include "sdr5_stream.h"
 #include "sdr5_iq.h"
+#ifdef SDR5_ENABLE_TX
 #include "sdr5_tx.h"
+#endif
 #include "sdr5_bands.h"
 
 static const char *TAG = "sdr5";
@@ -229,7 +231,9 @@ typedef enum {
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
+#ifdef SDR5_ENABLE_TX
     ITEM_TX,   /* CW test carrier (TX path, both boards) */
+#endif
     ITEM_BRIGHT,
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
@@ -265,8 +269,10 @@ typedef struct {
     bool scan_active;          /* a scan was started; waiting for it to land */
     bool scan_have;            /* a completed scan's results should be drawn */
     bool scan_host;            /* the scan was host-driven -> reply over USB */
+#ifdef SDR5_ENABLE_TX
     /* TX owns the modem SRAM bank, so capture stays frozen while the CW runs. */
     bool tx_cw;
+#endif
     /* view */
     int ref_idx;
     int bright_idx;
@@ -329,6 +335,11 @@ typedef struct {
 } app_t;
 
 static app_t *app;
+#ifdef SDR5_ENABLE_TX
+static bool tx_active(void) { return app->tx_cw; }
+#else
+#define tx_active() false
+#endif
 static int32_t *iq16;    /* FFT work buffer, 2*NFFT int32 */
 static int16_t *win16;   /* Q15 Hann window */
 static int16_t *win16_s; /* NFFT_SWEEP Hann window (sweep) */
@@ -492,6 +503,17 @@ static int freq_to_x(float mhz) {
     return x < 0 || x >= W ? -1 : (int)x;
 }
 
+/* First integer tick strictly above lo, using mathematical floor division even
+ * when a wide sweep extends below 0 MHz. */
+static int first_tick_after(float lo, unsigned step) {
+    if (step == 0) return (int)floorf(lo) + 1;
+    int s = (int)step;
+    int v = (int)floorf(lo);
+    int q = v / s;
+    if (v < 0 && v % s != 0) q--;
+    return (q + 1) * s;
+}
+
 /* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2e/2/3). */
 static const int WIFI5_MHZ[] = {
     5180, 5200, 5220, 5240,                             /* 36-48 (UNII-1) */
@@ -527,9 +549,9 @@ static void build_markers(void) {
     if (step < 1) step = 1; /* keep step >= 1 (sub-4 MHz spans: no %0 / no spin) */
     unsigned minor = step / 2 ? step / 2 : 1;
     float lo = app->tuned_mhz - span / 2.0f;
-    for (unsigned f = ((unsigned)lo / minor + 1) * minor; f < lo + span; f += minor) {
-        int x = freq_to_x(f);
-        if (x >= 0) app->tick[x] = f % step == 0 ? 2 : 1;
+    for (int f = first_tick_after(lo, minor); f < lo + span; f += (int)minor) {
+        int x = freq_to_x((float)f);
+        if (x >= 0) app->tick[x] = f % (int)step == 0 ? 2 : 1;
     }
 }
 
@@ -727,7 +749,7 @@ static void stitch_capture(int cc, int center, unsigned span) {
     }
 }
 
-static void sweep_pass(void) {
+static bool sweep_pass(void) {
     unsigned span = rates[app->rate_idx].span;
     unsigned sr = rates[app->rate_idx].sr;
     int half = (int)sr / 2;
@@ -735,6 +757,7 @@ static void sweep_pass(void) {
     int lo = (int)app->tuned_mhz - (int)span / 2;
     for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
     uint32_t cap_sum = 0;
+    bool ok = true;
     int64_t t0 = esp_timer_get_time();
     /* No calibration hold: every step tunes to a new center, and prepare_rx()
      * recalibrates the DC tables on each frequency change, so the floor stays
@@ -744,7 +767,10 @@ static void sweep_pass(void) {
         int c = lo + half + (int)k * SWEEP_STEP;
         if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
         if (c > 6000 - half) c = 6000 - half;
-        if (!sdr_tune(c)) continue;
+        if (!sdr_tune(c)) {
+            ok = false;
+            continue;
+        }
         vTaskDelay(pdMS_TO_TICKS(SWEEP_SETTLE_MS));
         const uint32_t *s = NULL;
         uint32_t us = 0;
@@ -752,28 +778,31 @@ static void sweep_pass(void) {
          * full SAMPLES: shrinks the radio capture and the DC/gain sum loop. */
         unsigned ncap = SWEEP_SEGS * cur_nfft();
         int64_t tc0 = esp_timer_get_time();
-        if (sdr_capture(ncap, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+        sdr_status_t st = sdr_capture(ncap, rates[app->rate_idx].code, &s, &us);
+        if (st == SDR_OK && s) {
             cap_sum += (uint32_t)(esp_timer_get_time() - tc0);
             app->capture_us = us;
             spectrum_from_samples(s, ncap); /* -> cap_db */
             stitch_capture(c, (int)app->tuned_mhz, span);
+        } else {
+            ok = false;
         }
     }
     /* Profiling: cap = sdr_capture total; dsp = the rest (tune+settle+FFT+stitch). */
     app->t_capture_us = cap_sum;
     app->t_dsp_us = (uint32_t)((esp_timer_get_time() - t0) - cap_sum);
+    return ok;
 }
 
 /* One display frame at the current rate: narrow spans capture once; sweep
- * spans stitch a whole pass. False if the (single) capture failed. */
+ * spans stitch a whole pass. False if any required capture fails. */
 static bool capture_frame(void) {
     if (rate_is_sweep()) {
-        sweep_pass();
-        return true;
+        return sweep_pass();
     }
     const uint32_t *s = NULL;
     uint32_t us = 0;
-    if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK)
+    if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK || !s)
         return false;
     app->capture_us = us;
     spectrum_from_samples(s, SAMPLES);
@@ -1025,9 +1054,11 @@ static void menu_text(void) {
             case ITEM_SCAN:
                 snprintf(item, sizeof(item), "WI-FI SCAN");
                 break;
+#ifdef SDR5_ENABLE_TX
             case ITEM_TX:
                 snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
                 break;
+#endif
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1099,9 +1130,9 @@ static void build_text(void) {
     else snprintf(b, sizeof(b), "LPF %d", lpf);
     text_add(156, 11, 1, c_text, b);
 
-    if (sdr_stream_enabled() && !app->tx_cw)
+    if (sdr_stream_enabled() && !tx_active())
         text_add(208, 11, 1, c_chan, "STREAM");
-    else if (app->tx_cw)
+    else if (tx_active())
         text_add(208, 11, 1, c_warn, "TXCW");
     else if (app->paused)
         text_add(208, 11, 1, c_warn, "PAUSED");
@@ -1219,9 +1250,10 @@ static void build_text(void) {
     unsigned span = span_mhz(), step = span / 4;
     if (step < 1) step = 1; /* sub-4 MHz spans: step==0 would never advance (hang) */
     float lo = app->tuned_mhz - span / 2.0f;
-    for (unsigned f = ((unsigned)lo / step + 1) * step; f < lo + span; f += step) {
-        int x = freq_to_x(f);
-        snprintf(b, sizeof(b), "%u", f);
+    for (int f = first_tick_after(lo, step); f < lo + span; f += (int)step) {
+        if (f < 0) continue;
+        int x = freq_to_x((float)f);
+        snprintf(b, sizeof(b), "%d", f);
         int w = text_width(b, 1);
         if (x - w / 2 < 0 || x + w / 2 >= W) continue;
         text_add(x - w / 2, AXIS_Y + 3, 1, c_dim, b);
@@ -1328,24 +1360,44 @@ static void apply_gain(void) {
 
 /* ---------- user presets (8 slots, persisted in NVS) ---------- */
 
+static bool user_preset_valid(const user_preset_t *p) {
+    return p->mhz >= 400 && p->mhz <= 6000 &&
+           p->rate_idx >= 0 && p->rate_idx < (int)RATE_COUNT &&
+           p->bw_idx >= 0 && p->bw_idx < BW_COUNT &&
+           p->lpf_idx >= 0 && p->lpf_idx < LPF_COUNT &&
+           p->gain_idx <= GAIN_STEPS;
+}
+
 static void upres_load(void) {
     if (nvs_flash_init() != ESP_OK) return;
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
     size_t len = sizeof(app->up);
-    if (nvs_get_blob(h, "upresets", app->up, &len) != ESP_OK) memset(app->up, 0, sizeof(app->up));
+    esp_err_t e = nvs_get_blob(h, "upresets", app->up, &len);
+    if (e != ESP_OK || len != sizeof(app->up)) {
+        memset(app->up, 0, sizeof(app->up));
+    } else {
+        for (int i = 0; i < USER_SLOTS; i++) {
+            if (!user_preset_valid(&app->up[i])) memset(&app->up[i], 0, sizeof(app->up[i]));
+        }
+    }
     nvs_close(h);
 }
 
-static void upres_save(void) {
+static bool upres_save(void) {
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
         show_message("NVS ERR");
-        return;
+        return false;
     }
-    nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
-    nvs_commit(h);
+    esp_err_t e = nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
+    if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    if (e != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
+    return true;
 }
 
 /* ---------- persisted settings (brightness + sound), NVS namespace "sdr5" ---------- */
@@ -1360,21 +1412,30 @@ static void settings_load(void) {
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
     size_t len = sizeof(sdr5_settings_t);
-    sdr5_settings_t s;
-    if (nvs_get_blob(h, "settings", &s, &len) == ESP_OK && s.magic == 1) {
+    sdr5_settings_t s = {0};
+    esp_err_t e = nvs_get_blob(h, "settings", &s, &len);
+    if (e == ESP_OK && len == sizeof(s) && s.magic == 1) {
         if (s.bright_idx < BRIGHT_STEPS) app->bright_idx = s.bright_idx;
         app->sound_on = s.sound_on != 0;
     }
     nvs_close(h);
 }
 
-static void settings_save(void) {
+static bool settings_save(void) {
     nvs_handle_t h;
-    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
     sdr5_settings_t s = { 1, (uint8_t)app->bright_idx, app->sound_on ? 1 : 0, 0 };
-    nvs_set_blob(h, "settings", &s, sizeof(s));
-    nvs_commit(h);
+    esp_err_t e = nvs_set_blob(h, "settings", &s, sizeof(s));
+    if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    if (e != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
+    return true;
 }
 
 static void capture_current(user_preset_t *p) {
@@ -1390,9 +1451,11 @@ static void capture_current(user_preset_t *p) {
 }
 
 static void apply_user_preset(const user_preset_t *p) {
-    /* Clamp: slots saved with a since-removed span (e.g. the old 1 MHz option)
-     * must not index past rates[]. */
-    app->rate_idx = (p->rate_idx < (int)RATE_COUNT) ? p->rate_idx : (int)RATE_COUNT - 1;
+    if (!user_preset_valid(p)) {
+        show_message("PRESET ERR");
+        return;
+    }
+    app->rate_idx = p->rate_idx;
     app->bw_idx = p->bw_idx;
     app->lpf_idx = p->lpf_idx;
     app->dc_notch = p->dc_notch;
@@ -1401,8 +1464,11 @@ static void apply_user_preset(const user_preset_t *p) {
     sdr_bandwidth(bw_values[app->bw_idx]);
     sdr_lpf(lpf_values[app->lpf_idx]);
     apply_gain();
+    if (!sdr_tune(p->mhz)) {
+        show_message("OUT OF RANGE");
+        return;
+    }
     app->tuned_mhz = app->target_mhz = p->mhz;
-    if (!sdr_tune(p->mhz)) show_message("OUT OF RANGE");
     for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
     build_markers();
     wf_clear();
@@ -1634,6 +1700,7 @@ static void do_capture(void) {
         }
         vTaskDelay(pdMS_TO_TICKS(3)); /* let the USB TX ring drain between frames */
     }
+    sdr_stream_enable(false); /* ACQUIRE is a bounded, one-shot burst */
     app->redraw_full = true; /* back to live display */
 }
 
@@ -1714,6 +1781,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+#ifdef SDR5_ENABLE_TX
     case SDR5_CMD_TXCW: {
         /* byte0: 1=on, 0=off; byte1: attenuation, 0=keep current. */
         if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
@@ -1723,6 +1791,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+#endif
     default:
         return SDR5_ACK_ERR_PARAM;
     }
@@ -1779,8 +1848,7 @@ static void handle_menu(encoder_t *e) {
         int slot = app->menu_sel;
         if (app->user_save) {
             capture_current(&app->up[slot]);
-            upres_save();
-            show_message("SAVED");
+            if (upres_save()) show_message("SAVED");
         } else if (app->up[slot].used) {
             apply_user_preset(&app->up[slot]);
             show_message("RECALLED");
@@ -1893,6 +1961,7 @@ static void handle_menu(encoder_t *e) {
                     app->redraw_full = true;
                 }
                 break;
+#ifdef SDR5_ENABLE_TX
             case ITEM_TX:
                 /* TX and RX share the modem SRAM bank; observe on the other board. */
                 if (!sdr5_tx_cw(app->tuned_mhz, !app->tx_cw)) {
@@ -1905,6 +1974,7 @@ static void handle_menu(encoder_t *e) {
                 show_message(app->tx_cw ? "TX CW ON" : "TX CW OFF");
                 sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
                 break;
+#endif
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -2166,19 +2236,31 @@ void sdr5_app_run(void) {
         /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
          * and would make menu navigation clanky. The last frame stays up (the
          * else branch keeps fill_h/peak_px consistent with it). */
-        if (!app->paused && !app->tx_cw && !(rate_is_sweep() && app->menu_open)) {
+        if (!app->paused && !tx_active() && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
+                bool retune_ok = true;
                 if (app->target_mhz != app->tuned_mhz) {
-                    app->tuned_mhz = app->target_mhz;
-                    sdr_tune(app->tuned_mhz);
-                    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
-                    build_markers();
-                    vTaskDelay(pdMS_TO_TICKS(TUNE_SETTLE_MS));
+                    if (!sdr_tune(app->target_mhz)) {
+                        app->target_mhz = app->tuned_mhz;
+                        show_message("OUT OF RANGE");
+                        retune_ok = false;
+                    } else {
+                        app->tuned_mhz = app->target_mhz;
+                        for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+                        build_markers();
+                        vTaskDelay(pdMS_TO_TICKS(TUNE_SETTLE_MS));
+                    }
                 }
-                capture_frame();
-                update_scale();
-                wf_new = update_traces();
+                if (retune_ok) {
+                    if (capture_frame()) {
+                        update_scale();
+                        wf_new = update_traces();
+                    } else {
+                        app->capture_errors++;
+                        ESP_LOGW(TAG, "sweep capture failed");
+                    }
+                }
                 tp2 = esp_timer_get_time(); /* so t_draw_us measures draw only */
             } else {
                 const uint32_t *s = NULL;
