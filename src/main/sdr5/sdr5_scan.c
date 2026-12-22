@@ -108,21 +108,47 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
     uint16_t n = 0;
     esp_err_t en = esp_wifi_scan_get_ap_num(&n);
-    if (en != ESP_OK) n = 0;
+    if (en != ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_ERROR;
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    /* No APs is a successful scan, not a failed result retrieval.  In
+     * particular, do not call malloc(0) or treat a null result as an error. */
+    if (n == 0) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_DONE;
+        xSemaphoreGive(s_lock);
+        return;
+    }
     uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
 
     /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
      * get_ap_records() takes the max count in and returns the actual count,
      * and frees the driver's AP list, so it is called exactly once. */
     wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
+    if (!recs) {
+        /* The driver still owns its scan list when no destination was given. */
+        (void)esp_wifi_clear_ap_list();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_ERROR;
+        xSemaphoreGive(s_lock);
+        return;
+    }
     uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
-    esp_err_t er = (recs && want > 0) ? esp_wifi_scan_get_ap_records(&got, recs) : ESP_FAIL;
+    esp_err_t er = esp_wifi_scan_get_ap_records(&got, recs);
     if (er == ESP_OK) {
+        if (got > want) got = want; /* defensive: never read past the allocation */
         xSemaphoreTake(s_lock, portMAX_DELAY);
         for (uint16_t i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
             sdr5_ap_t *a = &s_aps[i];
-            int sl = (int)strlen((const char *)recs[i].ssid);
-            if (sl > 32) sl = 32;
+            /* wifi_ap_record_t.ssid is a fixed 32-byte field and need not be
+             * NUL-terminated.  Never strlen() beyond that field. */
+            int sl = (int)strnlen((const char *)recs[i].ssid, sizeof(recs[i].ssid));
             memcpy(a->ssid, (const char *)recs[i].ssid, (size_t)sl);
             a->ssid[sl] = 0;
             a->channel = recs[i].primary;
@@ -136,6 +162,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         xSemaphoreGive(s_lock);
     } else {
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
         s_state = SDR5_SCAN_ERROR;
         xSemaphoreGive(s_lock);
     }

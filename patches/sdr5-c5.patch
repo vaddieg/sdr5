@@ -4049,10 +4049,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..fb650f0
+index 0000000..e3b6d61
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,236 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -4163,21 +4163,47 @@ index 0000000..fb650f0
 +
 +    uint16_t n = 0;
 +    esp_err_t en = esp_wifi_scan_get_ap_num(&n);
-+    if (en != ESP_OK) n = 0;
++    if (en != ESP_OK) {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_count = 0;
++        s_state = SDR5_SCAN_ERROR;
++        xSemaphoreGive(s_lock);
++        return;
++    }
++    /* No APs is a successful scan, not a failed result retrieval.  In
++     * particular, do not call malloc(0) or treat a null result as an error. */
++    if (n == 0) {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_count = 0;
++        s_state = SDR5_SCAN_DONE;
++        xSemaphoreGive(s_lock);
++        return;
++    }
 +    uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
 +
 +    /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
 +     * get_ap_records() takes the max count in and returns the actual count,
 +     * and frees the driver's AP list, so it is called exactly once. */
 +    wifi_ap_record_t *recs = malloc((size_t)want * sizeof(wifi_ap_record_t));
++    if (!recs) {
++        /* The driver still owns its scan list when no destination was given. */
++        (void)esp_wifi_clear_ap_list();
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_count = 0;
++        s_state = SDR5_SCAN_ERROR;
++        xSemaphoreGive(s_lock);
++        return;
++    }
 +    uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
-+    esp_err_t er = (recs && want > 0) ? esp_wifi_scan_get_ap_records(&got, recs) : ESP_FAIL;
++    esp_err_t er = esp_wifi_scan_get_ap_records(&got, recs);
 +    if (er == ESP_OK) {
++        if (got > want) got = want; /* defensive: never read past the allocation */
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
 +        for (uint16_t i = 0; i < got && i < SDR5_SCAN_MAX; i++) {
 +            sdr5_ap_t *a = &s_aps[i];
-+            int sl = (int)strlen((const char *)recs[i].ssid);
-+            if (sl > 32) sl = 32;
++            /* wifi_ap_record_t.ssid is a fixed 32-byte field and need not be
++             * NUL-terminated.  Never strlen() beyond that field. */
++            int sl = (int)strnlen((const char *)recs[i].ssid, sizeof(recs[i].ssid));
 +            memcpy(a->ssid, (const char *)recs[i].ssid, (size_t)sl);
 +            a->ssid[sl] = 0;
 +            a->channel = recs[i].primary;
@@ -4191,6 +4217,7 @@ index 0000000..fb650f0
 +        xSemaphoreGive(s_lock);
 +    } else {
 +        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_count = 0;
 +        s_state = SDR5_SCAN_ERROR;
 +        xSemaphoreGive(s_lock);
 +    }
@@ -4340,7 +4367,7 @@ index 0000000..b172d0d
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..22da0bf
+index 0000000..3edbd10
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
 @@ -0,0 +1,270 @@
@@ -4355,7 +4382,6 @@ index 0000000..22da0bf
 +#include "esp_rom_crc.h"
 +#include "esp_rom_sys.h"
 +#include "freertos/FreeRTOS.h"
-+#include "freertos/task.h"
 +#include "sdr5_scan.h"
 +
 +/* Reliable diagnostic print: goes straight to the USB console, no log component.
@@ -4474,7 +4500,10 @@ index 0000000..22da0bf
 +/* ---- Raw IQ stream (development aid) ------------------------------------- */
 +static bool iq_write_frame(const uint8_t *buf, size_t len) {
 +    /* Keep each driver write small.  A large S5ID write can time out even
-+     * while the host is reading; short writes also work on the mini board. */
++     * while the host is reading; short writes also work on the mini board.
++     * The write/wait below provides backpressure, so callers must not add a
++     * fixed delay per chunk: that would dominate IQDUMP time without helping
++     * USB flow control. */
 +    size_t off = 0;
 +    while (off < len) {
 +        size_t n = len - off;
@@ -4562,7 +4591,6 @@ index 0000000..22da0bf
 +        for (int i = 0; i < 4; i++)
 +            iq_raw_buf[6 + payload + i] = (uint8_t)(crc >> (8 * i));
 +        if (!iq_write_frame(iq_raw_buf, 10 + payload)) return -1;
-+        vTaskDelay(pdMS_TO_TICKS(5));
 +        words += chunk;
 +        n_samples -= chunk;
 +        iq_raw_remaining -= len;
@@ -4608,7 +4636,6 @@ index 0000000..22da0bf
 +        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
 +        for (int i = 0; i < 4; i++) buf[6 + len * 2 + i] = (uint8_t)(crc >> (8 * i));
 +        if (!iq_write_frame(buf, 10 + (size_t)len * 2)) { ok = false; break; }
-+        vTaskDelay(pdMS_TO_TICKS(5));
 +    }
 +    if (ok) ok = iq_send(buf, "S5IE", NULL, 0);
 +    free(buf);

@@ -9,7 +9,6 @@
 #include "esp_rom_crc.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "sdr5_scan.h"
 
 /* Reliable diagnostic print: goes straight to the USB console, no log component.
@@ -128,7 +127,10 @@ void sdr5_scan_frame(uint8_t status) {
 /* ---- Raw IQ stream (development aid) ------------------------------------- */
 static bool iq_write_frame(const uint8_t *buf, size_t len) {
     /* Keep each driver write small.  A large S5ID write can time out even
-     * while the host is reading; short writes also work on the mini board. */
+     * while the host is reading; short writes also work on the mini board.
+     * The write/wait below provides backpressure, so callers must not add a
+     * fixed delay per chunk: that would dominate IQDUMP time without helping
+     * USB flow control. */
     size_t off = 0;
     while (off < len) {
         size_t n = len - off;
@@ -216,7 +218,6 @@ int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples) {
         for (int i = 0; i < 4; i++)
             iq_raw_buf[6 + payload + i] = (uint8_t)(crc >> (8 * i));
         if (!iq_write_frame(iq_raw_buf, 10 + payload)) return -1;
-        vTaskDelay(pdMS_TO_TICKS(5));
         words += chunk;
         n_samples -= chunk;
         iq_raw_remaining -= len;
@@ -262,7 +263,6 @@ int sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, uint32_t n_values,
         uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
         for (int i = 0; i < 4; i++) buf[6 + len * 2 + i] = (uint8_t)(crc >> (8 * i));
         if (!iq_write_frame(buf, 10 + (size_t)len * 2)) { ok = false; break; }
-        vTaskDelay(pdMS_TO_TICKS(5));
     }
     if (ok) ok = iq_send(buf, "S5IE", NULL, 0);
     free(buf);
