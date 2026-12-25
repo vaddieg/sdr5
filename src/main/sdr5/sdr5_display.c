@@ -153,6 +153,8 @@ void lcd_fill(uint16_t color) {
 }
 
 void lcd_backlight_init(void) {
+    /* Release the deep-sleep hold before restoring the LEDC output. */
+    ESP_ERROR_CHECK(gpio_hold_dis(SDR5_BL));
     ledc_timer_config_t t = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_8_BIT,
@@ -181,6 +183,14 @@ void lcd_backlight_set(uint8_t duty) {
  * but we re-init on the next boot anyway). */
 void lcd_sleep(void) {
     lcd_backlight_set(0);
+    /* Duty zero alone leaves the LEDC signal output enabled. Stop it at an
+     * idle-low level, then explicitly drive and hold the pad low so deep
+     * sleep cannot leave the backlight powered through the GPIO matrix. */
+    ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
+    ESP_ERROR_CHECK(gpio_set_direction(SDR5_BL, GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(SDR5_BL, 0));
+    ESP_ERROR_CHECK(gpio_set_pull_mode(SDR5_BL, GPIO_FLOATING));
+    ESP_ERROR_CHECK(gpio_hold_en(SDR5_BL));
     lcd_cmd(0x28, NULL, 0); /* DISPOFF */
     lcd_cmd(0x10, NULL, 0); /* SLEEPIN */
 }

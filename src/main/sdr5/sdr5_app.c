@@ -363,6 +363,14 @@ static int text_width(const char *s, int scale) {
     return (int)strlen(s) * FONT_ADVANCE * scale - scale;
 }
 
+/* Logical left margin for status text. The Mini's rounded corner needs an
+ * extra inset; the panel's CASET offset is applied separately by lcd_window(). */
+#ifdef CONFIG_SDR5_BOARD_MINI
+#define TEXT_X0 19
+#else
+#define TEXT_X0 4
+#endif
+
 /* Status-bar battery icon (defined after the colour table). */
 static void draw_batt_icon_row(int y, uint16_t *row);
 
@@ -1081,11 +1089,7 @@ static void menu_text(void) {
 
 static void build_text(void) {
     char b[24];
-#ifdef CONFIG_SDR5_BOARD_MINI
-    const int fx = 19; /* clear the rounded corner of the 1.69" panel */
-#else
-    const int fx = 4;
-#endif
+    const int fx = TEXT_X0;
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
     /* Tuning is allowed across 400..6000 MHz, but only these windows are
@@ -1603,11 +1607,12 @@ static void set_guard_mode(bool on) {
 
 static void guard_screen_text(void) {
     char b[40];
+    const int fx = TEXT_X0;
     app->ntext = 0;
     /* status line: the guarded settings */
     snprintf(b, sizeof(b), "%u", app->target_mhz);
-    text_add(4, 3, 2, c_text, b);
-    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+    text_add(fx, 3, 2, c_text, b);
+    text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
     char spb[8];
     snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
     text_add(104, 2, 1, c_text, b);
@@ -1622,7 +1627,11 @@ static void guard_screen_text(void) {
     text_add(202, 2, 1, c_text, b);
 
     if (app->guard_detected) {
-        text_add(16, 82, 3, c_peak, "SIGNAL DETECTED!");
+        const char *msg = "SIGNAL DETECTED!";
+        int scale = 3;
+        while (scale > 1 && text_width(msg, scale) > W - 2*TEXT_X0) scale--;
+        int msg_w = text_width(msg, scale);
+        text_add((W - msg_w) / 2, 82 + (3 - scale)*3, scale, c_peak, msg);
         text_add(16, 128, 1, c_text, "PRESS BUTTON TO EXIT GUARD");
     } else {
         text_add(16, 78, 3, c_accent, "GUARDING...");
