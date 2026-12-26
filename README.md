@@ -22,7 +22,7 @@ Wiring, project structure, the serial protocol, and the desktop app are in
 [docs/TECHNICAL.md](docs/TECHNICAL.md). The Mini ESP32-C5 variant is also
 available (280×240, no PSRAM).
 
-![Assembled Mini ESP32-C5 variant](docs/c5-mini-assembled.png)
+<img src="docs/c5-mini-assembled.png" alt="Assembled Mini ESP32-C5 variant" width="300">
 
 ## Hardware
 
