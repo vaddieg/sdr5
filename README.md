@@ -26,7 +26,7 @@ planned Mini ESP32-C5 (280×240, no PSRAM) variant are in
 
 | Part | Notes |
 | --- | --- |
-| XIAO-ESP32-C5 | [Seeed](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html), 8 MB flash |
+| XIAO-ESP32-C5 | [Seeed](https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C5-p-6609.html), 8 MB flash; onboard Li-ion charge controller |
 | TFT SPI ST7789V 2.4" 240×320 (8‑pin) | DC/CS/SCK/MOSI/RST/BL |
 | Rotary encoder EC11 with push button | A/B/SW + VCC/GND |
 | Passive piezo buzzer + 100 Ω | encoder ticks + detection chirp (LEDC PWM) |

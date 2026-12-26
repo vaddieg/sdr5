@@ -43,6 +43,7 @@ A smaller sibling build from the same codebase, selected at build time (Kconfig
 | PSRAM | 8 MB | none |
 | Display | ST7789V 2.4", 320×240 | ST7789V 1.69", **280×240** |
 | Battery sense | on-board divider, gated by TPS22916 | 2:1 divider (2×100k) on GPIO6, no load switch |
+| Charger / supply | Onboard Li-ion charge controller | TP4056 Li-ion charger module: 5 V input; feeds the C5 Mini 3V3 line through a Schottky diode |
 
 Build it with `./build.sh mini` (uses `sdkconfig.defaults.sdr5mini`, output in
 `esp-sdr/build-mini/`). Board A is the default (`./build.sh`).
