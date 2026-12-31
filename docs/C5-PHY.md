@@ -665,7 +665,8 @@ tuning there is carried by the coarse `0x68:2/3` bank (`0x31/0x7f` at 400 →
 `0x0d/0x78` at 868 → `0x25/0x7f` at 1000), with `0x63:27=0x85` from the
 exact init-cap formula but overridden by the low-frequency hardware search.
 Extrapolating any of the §14.3 fine-cap fits to `code=0` gives
-~94–100 MHz, not 868 MHz — so 868 belongs to a **separate low-frequency
+~2740–3145 MHz (the *maximum* frequency of that fine-cap bank), not
+868 MHz — so 868 belongs to a **separate low-frequency
 bank regime** (which also exhibits the 3 MHz PLL reference spurs of §12).
 
 **1600 MHz — YES, obeys the fine-cap LC model (second saturation gap):**
@@ -682,3 +683,25 @@ coarse-bank/frequency boundaries.
 segments (~1025–1250, 1675–2025, 2150–2475 MHz); 868 MHz is below its
 validity (coarse-bank regime, fine cap 0), while 1600 MHz is inside its
 predicted saturation region (~1275–1669 MHz, fine cap 0xff).
+
+### 14.8 UI reflection and the "~94 MHz" question
+
+Fine sweep 2124–2156 MHz at 50 Ω (`LO? 63 1 11`) shows the 2.1 GHz
+capacitance overrun ends at **2128 → 2130 MHz** (`0xff` through 2128, `0xe0`
+at 2130, tracking `0x63:27=0xe1`). Combined with the 1275–1675 MHz overrun,
+`sdr5_band_supported()` now marks only `1842..2037`, `2130..3000` and
+`4734..5900 MHz` as supported UI windows (tuning remains possible 400..6000,
+but overrun regions produce unreliable, saturated-capacitance spectra).
+OTA LTE B1 downlink can still desense 2130..2170 MHz.
+
+**Can we tune down to ~94 MHz while preserving the LC model? No.** The
+earlier "~94–100 MHz" figure was a unit/square-root slip: the fits give
+`f(code=0) = 1e6/√A`, i.e. the **maximum** frequency of each fine-cap bank:
+**3144 MHz (A), 2966 MHz (C), 2740 MHz (B)** — not 94 MHz. With
+`code=0` the fine cap is already at minimum (`C₀`), so the LC model cannot
+reach lower than `f(code=255)` in each bank (946 / 1670 / 2073 MHz). At
+L ≈ 1 nH, 94 MHz would require `C ≈ 2.87 nF`, roughly **100–1000× the entire
+on-chip fine-cap bank** (2.5–28 pF max including coarse banks). The
+400–1000 MHz operation therefore *abandons* the fine-cap LC model (`0x63:11`
+parked at `0x00`) and relies on a separate coarse-bank/PLL regime with strong
+3 MHz reference spurs (§12) — not a tunable low-frequency LC VCO.
