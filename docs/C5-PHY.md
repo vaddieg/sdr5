@@ -495,3 +495,91 @@ separated from real calibration convergence:
 init-cap hook, or boot-constant patch bridges 2038–2124 MHz without detuning
 the VCO. The gap remains excluded; Board A is left on default sdr5 with the
 VCO hook OFF.
+
+## 14. Capacitor register map and binary-weight model
+
+### 14.1 Register roles (Board A, 50 Ω, diagnostic `LO`/`LO?` probes)
+
+| Register | Access | Meaning |
+|---|---|---|
+| `0x63:27` | **host-writable** (8-bit) | `phy_get_vco_init_new()` initial VCO cap code written by `phy_set_freq_i2c_new()` before hardware cap search |
+| `0x63:11` | read-only | VCO fine capacitor code produced by the analog cap search; source of the `phy_wait_rfpll_cal_end_new()` convergence window |
+| `0x68:2`, `0x68:3` | **read-only from host** (`LO 68 0/1 2/3` writes never stick) | coarse VCO capacitor-bank / trim code set by the PHY state machine; three distinct bank families observed (see below) |
+| `0x63:03` | writable | PLL SDM word (`freq/4 mod 256` below 4000 MHz; `freq/9` above); detunes LO without recalibration |
+| `0x63:21` | masked | `phy_get_dcap_degen()` (0x9e in band 0) |
+| `0x6a:0[7:4]` | writable | reference/VCO divider (9 below 4000 MHz, 12 above) |
+
+### 14.2 Exact `phy_get_vco_init_new()` formula (`phy_i2c.o`)
+
+With boot intercept `phy_param[1056] = 0x004d` (77), `phy_param[1055] = 1`,
+integer division truncating toward zero, and final 8-bit `zext.b`:
+
+```
+freq <= 2999 :  cap = ((2484 - freq) / 3  + 107) & 0xff
+3000 <= freq <= 5499 : cap = ((5180 - freq) / 12 - 86) & 0xff
+freq >= 5500 :  cap = ((5500 - freq) / 12 + 110) & 0xff
+```
+
+Verified bit-exact against all measured `0x63:27` values: 400→0x21, 500→0x00,
+525→0xf8, 868→0x85, 1250→0x06, 1275→0xfe, 1842→0x41, 2037→0x00,
+2038→0xff, 2100→0xeb, 2124→0xe3, 2412→0x83, 2999→0xc0, 3001→0x5f,
+4000→0x0c, 5000→0xb9, 5499→0x90, 5500→0x6e, 5900→0x4d.
+
+The three **8-bit wrap discontinuities** occur where the untruncated result
+crosses 256/0: **500→525**, **1250→1275**, and **2037→2038 MHz**. At
+2037→2038 the init cap jumps `0x00 → 0xff` (all capacitors enabled), seeding
+the failing cap search.
+
+### 14.3 Is it one capacitor per bit? (Binary-weighted parallel array)
+
+Fine sweep 1025–2475 MHz (`/tmp/c5_lo_probe/cap_map.log`) gives the converged
+`0x63:11` code vs frequency. For an LC VCO, `1/f² ∝ C_total`, so:
+
+- `corr(1/f², numeric code)` = **0.997–0.999** within each coarse-bank segment.
+- `corr(1/f², popcount(code))` = **0.40–0.88** (much worse).
+
+Therefore **`0x63:11` is a binary-weighted switched capacitor code**:
+bit *i* switches in a capacitor ≈ `2^i · C_LSB` in parallel with the fixed
+tank capacitance; lighting all bits (`0xff`) connects every capacitor in
+parallel → maximum capacitance → minimum VCO frequency. It is **not** one
+equal-value capacitor per bit (that would make `1/f²` linear in popcount).
+
+Fits of `(1e6/f_MHz)² = A + B·code` (RMS residual <1% of A):
+
+| Coarse bank (`0x68:2/3`) | Segment | C₀/C_LSB | `C_LSB` (L=1 nH, VCO=RF) | `C₀` |
+|---|---|---|---|---|
+| ~`0x10/0x67..0x70` | 1050–1250 MHz | 25.4 | ~100.9 fF | ~2.56 pF |
+| ~`0x0a..0x13/0x68..0x71` | 1675–2025 MHz | 118.3 | ~24.3 fF | ~2.88 pF |
+| ~`0x06..0x0e/0x66..0x79` | 2150–2475 MHz | 341.1 | ~9.9 fF | ~3.37 pF |
+
+(Absolute fF/pF values scale inversely with assumed tank inductance; the
+~9.9 fF / 24 fF / 101 fF steps are consistent with coarse capacitor-bank
+switching and a ~1 nH on-chip tank. At 2150 MHz the model gives
+`C_total ≈ 3.37 + 214·0.0099 ≈ 5.5 pF`, which resonates at ~2.15 GHz with
+1 nH.)
+
+### 14.4 Why 2038–2124 MHz saturates (bank mismatch)
+
+At 2037 MHz the PHY uses coarse bank `0x13/0x70` (fit predicts code 132 for
+2038, 118 for 2100, 112 for 2124 — all well inside 8 bits). At 2038 MHz it
+switches to coarse bank `0x06/0x65`, whose larger tuning range needs code
+**276 at 2038** and **268 at 2050** — **beyond the 8-bit maximum 255**. The
+fine cap therefore saturates at `0xff` from 2038 through 2124 MHz; only at
+~2150 MHz does the required code fall back below 255 (214 observed).
+
+The second saturated region 1275–1650 MHz shows the same signature: coarse
+bank stuck at minimum `0x06/0x65` and `0x63:11=0xff`, whereas the adjacent
+1675–2025 MHz segment uses the finer `0x0a..0x13` bank with codes 247→131.
+
+**Implication:** the blind spot is an **8-bit fine-cap range limit caused by
+the coarse bank choice**, not merely the init-cap formula. A real repair would
+make `0x68:2/3` (or the PHY's bank-selection path) choose the finer bank for
+2038–2124 MHz — the `0x68:2/3` registers are read-only via host I2C writes,
+so a checksum-gated `libphy.a` patch to the bank-selection or I2C read-mask
+table (`phy_get_i2c_read_mask_`, 14×16-bit table at `phy_param`-relative
+`0x408125e8` in the diagnostic ELF; block `0x68` entry `0x0080`) is the next
+candidate experiment. The existing `tools/c5_phy_patch.py` / `SDR5_C5_PHY_WAIT_PATCH`
+patch (window `-125 → -255` in `phy_rfpll.o`) was tested and **rejected**:
+`0x63:11` stayed `0xff` and bracketed 50 Ω A/B noise was worse
+(5.16 vs 3.20 / 3.10, `/tmp/c5_lo_probe/ab_*.log`); the patcher is kept as
+a gated platform for further constant experiments.
