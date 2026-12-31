@@ -760,3 +760,21 @@ Fine 25 MHz sweeps 4001–5900 MHz plus 2 MHz edge sweeps at 4100–4160 and
 as supported, excluding 4150..5174 MHz. Conducted known-tone sensitivity
 and image rejection for the new 4001..4148 and 5175..6000 segments remain
 pending; the band-1 DC/IQ calibration ladder is band-specific (§4).
+
+### 16.1 Re-verification with confirmed 50 Ω load
+
+After a report that the previous band-1 sweep might have had the antenna
+attached, the full 4001–6001 MHz sweep was repeated with the 50 Ω terminator
+confirmed (`/tmp/c5_lo_probe/band1_50ohm.log`): results reproduce within a
+few std counts — 4001–4148 converged (std 2.9–7.6), **4150–4801 `0x63:11=0xff`
+with CAP std ~100–106**, gradual recovery 4826–5151, clean 5175–6001 (std
+2.3–6.6). Erasing `phy_init` (`0xf000, 0x1000`) for a fresh calibration did
+not change the lower band-1 edge: 4734→`ff`/100.4, 4800→`ff`/106.7,
+5000→`d1`/44.2, 5175→`af`/9.1, 5180→`ae`/8.8, 5190→`ac`/8.7.
+
+Thus the 4150–5174 MHz overrun is **intrinsic to this chip/ROM/libphy
+combination**, not external antenna overdrive. The published 4734–5900 MHz
+"lock range" (Zephyr) reflects a different PHY/calibration path or theoretical
+VCO range; on Board A with this firmware the usable 5 GHz band begins at
+**~5175 MHz** (aligning with Wi-Fi channel 36 = 5180 MHz) and extends to the
+6000 MHz API limit. The UI windows from §16 stand unchanged.
