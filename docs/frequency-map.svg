@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 320" width="1100" role="img" aria-label="ESP32-C5 RX frequency coverage map, 400 to 6000 MHz">
+<style>text{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;fill:#24292f} .title{font-size:16px;font-weight:700} .lbl{font-size:12px;font-weight:600} .tick{font-size:10px;fill:#57606a} .note{font-size:11px;fill:#57606a} .ok{fill:#2da44e} .ov{fill:#d1242f} .ex{fill:#d29922} .b0{fill:#0969da} .b1{fill:#8250df} .axis{fill:#8c959f}</style>
+  <rect width="1100" height="320" fill="#ffffff" stroke="#d0d7de" rx="6"/>
+  <text x="20" y="28" class="title">ESP32-C5 RX frequency map (400–6000 MHz, Board A, 50 Ω)</text>
+  <text x="20" y="59" class="lbl">UI supported</text>
+  <rect x="110.0" y="44" width="145.0" height="26" class="ex"/>
+  <rect x="327.4" y="44" width="28.5" height="26" class="ex"/>
+  <rect x="255.0" y="44" width="72.5" height="26" class="ov"/>
+  <rect x="389.3" y="44" width="15.5" height="26" class="ov"/>
+  <rect x="510.8" y="44" width="12.6" height="26" class="ov"/>
+  <rect x="749.5" y="44" width="174.6" height="26" class="ov"/>
+  <rect x="355.9" y="44" width="33.3" height="26" class="ok"/>
+  <rect x="405.0" y="44" width="101.5" height="26" class="ok"/>
+  <rect x="523.5" y="44" width="225.6" height="26" class="ok"/>
+  <rect x="924.3" y="44" width="140.7" height="26" class="ok"/>
+  <text x="20" y="109" class="lbl">PHY band</text>
+  <rect x="110.0" y="94" width="613.9" height="26" class="b0"/>
+  <rect x="723.9" y="94" width="341.1" height="26" class="b1"/>
+  <line x1="723.9" y1="40" x2="723.9" y2="126" stroke="#24292f" stroke-width="1.5" stroke-dasharray="3,3"/>
+  <text x="719.9" y="136" class="tick" text-anchor="end">4000/4001: band 0→1, ref ÷9→÷12</text>
+  <line x1="110.0" y1="148" x2="1065.0" y2="148" class="axis"/>
+  <line x1="110.0" y1="148" x2="110.0" y2="154" class="axis"/>
+  <text x="110.0" y="168" class="tick" text-anchor="middle">400</text>
+  <line x1="189.8" y1="148" x2="189.8" y2="154" class="axis"/>
+  <text x="189.8" y="184" class="tick" text-anchor="middle">868</text>
+  <line x1="255.0" y1="148" x2="255.0" y2="154" class="axis"/>
+  <text x="255.0" y="168" class="tick" text-anchor="middle">1250</text>
+  <line x1="327.4" y1="148" x2="327.4" y2="154" class="axis"/>
+  <text x="327.4" y="184" class="tick" text-anchor="middle">1675</text>
+  <line x1="389.2" y1="148" x2="389.2" y2="154" class="axis"/>
+  <text x="389.2" y="168" class="tick" text-anchor="middle">2037</text>
+  <line x1="404.9" y1="148" x2="404.9" y2="154" class="axis"/>
+  <text x="404.9" y="184" class="tick" text-anchor="middle">2129</text>
+  <line x1="506.5" y1="148" x2="506.5" y2="154" class="axis"/>
+  <text x="506.5" y="168" class="tick" text-anchor="middle">2725</text>
+  <line x1="523.5" y1="148" x2="523.5" y2="154" class="axis"/>
+  <text x="523.5" y="184" class="tick" text-anchor="middle">2825</text>
+  <line x1="723.9" y1="148" x2="723.9" y2="154" class="axis"/>
+  <text x="723.9" y="168" class="tick" text-anchor="middle">4000</text>
+  <line x1="749.2" y1="148" x2="749.2" y2="154" class="axis"/>
+  <text x="749.2" y="184" class="tick" text-anchor="middle">4148</text>
+  <line x1="849.1" y1="148" x2="849.1" y2="154" class="axis"/>
+  <text x="849.1" y="168" class="tick" text-anchor="middle">4734</text>
+  <line x1="924.3" y1="148" x2="924.3" y2="154" class="axis"/>
+  <text x="924.3" y="184" class="tick" text-anchor="middle">5175</text>
+  <line x1="1065.0" y1="148" x2="1065.0" y2="154" class="axis"/>
+  <text x="1065.0" y="168" class="tick" text-anchor="middle">6000</text>
+  <rect x="20" y="204" width="12" height="12" class="ok"/><text x="38" y="214" class="note">UI-supported (converged)</text>
+  <rect x="270" y="204" width="12" height="12" class="ov"/><text x="288" y="214" class="note">Cap overrun (0x63:11 saturated)</text>
+  <rect x="575" y="204" width="12" height="12" class="ex"/><text x="593" y="214" class="note">Excluded: non-LC / noisy</text>
+  <rect x="830" y="204" width="12" height="12" class="b0"/><text x="848" y="214" class="note">Band 0</text>
+  <rect x="925" y="204" width="12" height="12" class="b1"/><text x="943" y="214" class="note">Band 1</text>
+  <text x="20" y="244" class="note">Tuning is allowed 400–6000 MHz; colours are UI hints, not a hard tuning limit.</text>
+  <text x="20" y="264" class="note">Overruns: 1250–1675, 2038–2129, 4150–5174 (cap 0xff) and 2750–2824 (cap 0x00, coarse bank pinned).</text>
+  <text x="20" y="284" class="note">Sub-GHz (&lt;1250) is a coarse-bank regime with 3 MHz PLL spurs; real 869.618 MHz LoRa was not received.</text>
+  <text x="20" y="304" class="note">Full register evidence and LC fits: docs/C5-PHY.md (§12–§17).</text>
+</svg>

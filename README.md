@@ -22,6 +22,22 @@ Wiring, project structure, the serial protocol, and the desktop app are in
 [docs/TECHNICAL.md](docs/TECHNICAL.md). The Mini ESP32-C5 variant is also
 available (280×240, no PSRAM).
 
+## Supported frequency ranges
+
+<img src="docs/frequency-map.svg" alt="ESP32-C5 RX frequency coverage map" width="900">
+
+Tuning remains possible across **400–6000 MHz**, but the UI marks only windows
+where the C5 VCO capacitor calibration converges on Board A (50 Ω):
+**1842–2037**, **2130–2725**, **2825–4148**, and **5175–6000 MHz**. Coloured
+gaps are excluded because the 8-bit fine capacitor register (`0x63:11`)
+saturates — `0xff` (required capacitance exceeds 8 bits) in 1250–1675,
+2038–2129 and 4150–5174 MHz, or `0x00` with the coarse bank pinned in
+2750–2824 MHz. Below 1250 MHz the radio falls back to a coarse-bank regime
+with 3 MHz PLL reference spurs (a real 869.618 MHz LoRa signal was not
+received); 4000/4001 MHz is the hard band-0/band-1 edge (reference divider
+9→12, 5 GHz LO path activates). Gated `libphy.a` cap-constant patches could
+not remove these gaps. Full register evidence: [docs/C5-PHY.md](docs/C5-PHY.md).
+
 <img src="docs/c5-mini-assembled.png" alt="Assembled Mini ESP32-C5 variant" width="300">
 
 ## Hardware
