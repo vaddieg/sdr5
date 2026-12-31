@@ -731,3 +731,32 @@ and `DUMP` at the 4000/4001 boundary show:
 `2825..4000 MHz` (excluding the 2750..2824 overrun). This confirms band-0
 receives above 3 GHz to its 4000 MHz boundary; conducted known-tone
 sensitivity and image rejection for 3000–4000 MHz remain pending.
+
+## 16. Band-1 lower edge (4001–6000 MHz)
+
+Fine 25 MHz sweeps 4001–5900 MHz plus 2 MHz edge sweeps at 4100–4160 and
+5150–5185, and 5900–6000 check, at 50 Ω (`/tmp/c5_lo_probe/band1_lower.log`,
+`band1_upper.log`):
+
+- **Band-1 lower edge: 4001 MHz.** `phy_param[42]=1`, `0x6a:0=0xcf`
+  (ref divider 12), `0x65:0..2=30/08/10`, `0x63:03 ≈ (3·freq)/9 mod 256`,
+  gain ladder max index 83 (vs 77 in band 0).
+- **4001–4148 MHz is converged and usable:** `0x63:11` descends
+  `0x8b → 0x7f`, `0x63:27` `0x0c → 0x00`, CAP std 4.9–14, SPEC ~20.
+- **4150–5174 MHz is a hard capacitance overrun:** at 4148→4150 `0x63:27`
+  wraps `0x00 → 0xff` and `0x63:11` pins at `0xff` with CAP std **~103–110**
+  (int8 saturation / unusable IQ) from 4150 through 4800; `0x63:11` escapes
+  `0xff` at 4825 (`0xf9`) but noise only recovers gradually, reaching
+  CAP std ~3 at **5175 MHz**. This ~1 GHz overrun includes the previously
+  assumed Zephyr-derived 4734–5900 window's lower half (4734–5174).
+- **5175–6000 MHz is converged and quiet:** `0x63:11` descends `0xaf → 0x35`,
+  CAP std typically 2.5–15, SPEC ~18.5–22.2. Band-1 `0x65:2` steps down
+  `0x10→0x0e→0x08→0x06→0x04→0x02→0x00` at ~5250/5325/5575/5650/5775/5850
+  (calibration-index boundaries), and no degradation occurs up to the
+  6000 MHz tuning API limit.
+
+**UI update:** `sdr5_band_supported()` now marks `1842..2037`, `2130..2725`,
+`2825..4148` (crossing the clean 4000/4001 band edge) and `5175..6000 MHz`
+as supported, excluding 4150..5174 MHz. Conducted known-tone sensitivity
+and image rejection for the new 4001..4148 and 5175..6000 segments remain
+pending; the band-1 DC/IQ calibration ladder is band-specific (§4).
