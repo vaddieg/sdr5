@@ -705,3 +705,29 @@ on-chip fine-cap bank** (2.5–28 pF max including coarse banks). The
 400–1000 MHz operation therefore *abandons* the fine-cap LC model (`0x63:11`
 parked at `0x00`) and relies on a separate coarse-bank/PLL regime with strong
 3 MHz reference spurs (§12) — not a tunable low-frequency LC VCO.
+
+## 15. Band-0 upper bound (3000–4000 MHz)
+
+Fine 25 MHz sweep 2400–4000 MHz at 50 Ω (`/tmp/c5_lo_probe/band0_upper2.log`)
+and `DUMP` at the 4000/4001 boundary show:
+
+- **Hard band edge: 4000 → 4001 MHz.** At 4000: `phy_param[42]=0`,
+  `0x6a:0=0x9f` (ref divider 9), `0x65:0..4=0`. At 4001: `phy_param[42]=1`,
+  `0x6a:0=0xcf` (ref divider 12), `0x65:0..4=48 08 10 08 0d`, `0x63:11=0x8b`.
+- `0x63:03` tracks `freq/4 mod 256` continuously through 4000 MHz
+  (`0x58` at 2400 → `0xe8` at 4000), and `0x6a:0` remains `0x9f` throughout.
+- 2400–2725 MHz: fine cap decreases `0x66 → 0x02` with coarse bank climbing
+  `0x0c/0x76 → 0x31/0x7f` (bank-B LC regime, SPEC 19–28).
+- **2750–2800 MHz: fine-cap minimum overrun** — `0x63:11=0x00` with coarse
+  bank pinned at max `0x32/0x7f`, SPEC 22–23 and elevated IQ std (6.9–13.2).
+  At 2825 MHz the bank resets to `0x06/0x6c` and `0x63:11=0x9d`, std 2.84.
+- **2825–4000 MHz:** fine cap stays at `0x00` (coarse-bank regime, same
+  style as 400–1000 MHz) while `0x68:2/3` climbs monotonically
+  `0x06/0x6c → 0x39/0x7f`; no `0xff` saturation and SPEC stays flat at
+  ~21.5–24.5 (comparable to 2412 MHz), IQ std typically 4–10 with sporadic
+  higher frames. Fine-cap LC model does not apply here.
+
+**UI update:** `sdr5_band_supported()` now includes `2130..2725` and
+`2825..4000 MHz` (excluding the 2750..2824 overrun). This confirms band-0
+receives above 3 GHz to its 4000 MHz boundary; conducted known-tone
+sensitivity and image rejection for 3000–4000 MHz remain pending.
