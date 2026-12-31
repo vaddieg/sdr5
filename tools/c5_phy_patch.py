@@ -19,6 +19,9 @@ Payloads (--payload):
   mask68 : phy_i2c.o .rodata.CSWTCH.81+0x0e, block 0x68 read-mask
            0x0008 -> 0x0000, to test host writability of 0x68:3 (coarse
            capacitor bank step).
+  band1cap : phy_i2c.o .text.phy_get_vco_init_new+0x5e, band-1 (3000..5499)
+             init-cap offset -86 -> -110 (-24 cap codes); boot 2412 MHz uses
+             the freq<=2999 branch and is unchanged.
 """
 import argparse
 import hashlib
@@ -34,12 +37,15 @@ LIBPHY_SHA256 = "dbf33c418c8d408d4005c849d12a1432deea82e2e5e57de3c8ddf914d104fff
 PATCHED_SHA256 = {
     "wait": "fc916879d48164f5a5c2de1c03aa893dea501016cacdaaefb774e0a141510931",
     "mask68": "fe63ac182d574e0d4cb6c0fb430d28916f7fb8bb22f6c5b56a1420e172d06815",
+    "band1cap": "7e1c2e909504bd312576f6f83ad43304cf999fc517d40bf5022ea5f95bb3787d",
 }
 PAYLOADS = {
     "wait": ("phy_rfpll.o/", ".text.phy_wait_rfpll_cal_end_new", 0x54,
              bytes.fromhex("130535f8"), bytes.fromhex("130515f0")),
     "mask68": ("phy_i2c.o/", ".rodata.CSWTCH.81", 0x0e,
                bytes.fromhex("0800"), bytes.fromhex("0000")),
+    "band1cap": ("phy_i2c.o/", ".text.phy_get_vco_init_new", 0x5e,
+                 bytes.fromhex("1305a5fa"), bytes.fromhex("130525f9")),
 }
 
 

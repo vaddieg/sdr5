@@ -778,3 +778,34 @@ combination**, not external antenna overdrive. The published 4734–5900 MHz
 VCO range; on Board A with this firmware the usable 5 GHz band begins at
 **~5175 MHz** (aligning with Wi-Fi channel 36 = 5180 MHz) and extends to the
 6000 MHz API limit. The UI windows from §16 stand unchanged.
+
+## 17. Can cap-register hacking remove the 4734–5174 MHz band-1 gap? (No)
+
+Fitting `1/f²` to the converged band-1 segment 5175–6001 MHz
+(`/tmp/c5_lo_probe/band1_50ohm.log`) gives `A=23806.6`, `B=81.84`,
+`f(code=0)=6481 MHz`, **`f(code=255)=4731.1 MHz`** — essentially Zephyr's
+4734 MHz figure. The required fine cap at 4734 MHz is ~254 (0xfe), nominally
+inside 8 bits, while stock `phy_get_vco_init_new()` gives
+`((5180-f)/12 - 86) & 0xff` = `0xcf` there (wrapped negative).
+
+Two direct tests show the init-cap seed is **not** the cause:
+
+1. **All-value init-cap sweep** at 4734 MHz (`0x63:27` = 0xEA–0xFF, including
+   the LC-predicted 0xFE) and 4800 MHz (0xDB–0xFF), each with `RCAL`
+   (`/tmp/c5_lo_probe/band1_cap_repair.log`): `0x63:11` stayed `0xff` and CAP
+   std ~100 in every case. At 5000/5100/5175 init-cap changes had no effect
+   on the recovering cap code.
+2. **Checksum-gated `libphy.a` patch** (`--payload band1cap`, patched SHA256
+   `7e1c2e90…`, `phy_i2c.o .text.phy_get_vco_init_new+0x5e`:
+   `addi a0,a0,-86 → -110`, −24 cap codes in the 3000–5499 branch; boot
+   2412 MHz unchanged): rebuilding the diagnostic harness and sweeping
+   (`/tmp/c5_lo_probe/band1_patch_check.log`) showed 4001–4148 now also
+   saturated (`0xff`, std ~95), while 4734–4800 remained `0xff`/std ~95–100
+   and recovery still started near 5000–5175. **Rejected.**
+
+**Conclusion:** the 4734–5174 MHz gap is an intrinsic band-1 VCO
+capacitor-bank / calibration range limit (like 2038–2124 in band 0), not a
+wrong init-cap constant. The Zephyr 4734 MHz bound is the theoretical
+`code=0xff` resonance of that tank, but the deployed calibration path only
+settles cleanly from ~5175 MHz (Wi-Fi ch36). No firmware cap-register or
+init-cap-formula patch recovers the gap; the UI window `5175..6000 MHz` stands.

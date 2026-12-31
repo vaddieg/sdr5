@@ -25,6 +25,7 @@
 # Optional experimental checksum-gated libphy.a patches (§14):
 #   SDR5_C5_PHY_WAIT_PATCH=1 ./build.sh xiao   (cap-search window, rejected)
 #   SDR5_C5_PHY_MASK_PATCH=1 ./build.sh xiao   (unmask 0x68 read-mask bit 3)
+#   SDR5_C5_PHY_BAND1CAP_PATCH=1 ./build.sh xiao (band-1 init-cap offset)
 # Patch, build, then restore libphy.a from backup so ESP-IDF stays clean.
 #
 # Result: esp-sdr/build/esp_sdr.bin (xiao) or esp-sdr/build-mini/esp_sdr.bin (mini)
@@ -96,6 +97,8 @@ if [ "${SDR5_C5_PHY_WAIT_PATCH:-0}" = "1" ]; then
     PHY_PATCH_PAYLOAD="wait"
 elif [ "${SDR5_C5_PHY_MASK_PATCH:-0}" = "1" ]; then
     PHY_PATCH_PAYLOAD="mask68"
+elif [ "${SDR5_C5_PHY_BAND1CAP_PATCH:-0}" = "1" ]; then
+    PHY_PATCH_PAYLOAD="band1cap"
 fi
 if [ -n "$PHY_PATCH_PAYLOAD" ]; then
     echo "==> C5 checksum-gated libphy.a patch ($PHY_PATCH_PAYLOAD)"
