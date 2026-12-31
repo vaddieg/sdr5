@@ -809,3 +809,37 @@ wrong init-cap constant. The Zephyr 4734 MHz bound is the theoretical
 `code=0xff` resonance of that tank, but the deployed calibration path only
 settles cleanly from ~5175 MHz (Wi-Fi ch36). No firmware cap-register or
 init-cap-formula patch recovers the gap; the UI window `5175..6000 MHz` stands.
+
+## 18. Above 6 GHz (diagnostic-only probe)
+
+The production firmware/host clamps tuning to **400–6000 MHz**
+(`rx_tuning.h`, `sdr5_app.c`, `sdr5_iq.c`), but the diagnostic harness was
+temporarily extended to 12000 MHz (`/tmp/c5_lo_probe/esp-sdr`, not packaged)
+and swept 6000–12000 MHz at 50 Ω (`above6g.log`, `above7500.log`,
+`above8500.log`, `above10000.log`):
+
+| Segment | `0x63:11` (fine cap) | `0x63:27` (init) | CAP std | SPEC |
+|---|---|---|---|---|
+| 6000–6400 | `0x35 → 0x02` | `0x45 → 0x23` | 1.8–5.4 | 18.4–21.9 |
+| 6450–6800 | `0x00` (coarse-bank regime) | `0x1f → 0x02` | 1.8–4.7 | 18.4–19.6 |
+| 6850–8750 | `0xa1 → 0x07` (converged after wrap `0x02→0xfe`) | `0xfe → 0x64` | 1.8–6.8 | 19–23.4 |
+| 8800–9900 | `0x00` (coarse-bank regime) | `0x5b → 0x00` | 1.6–4.1 | 17.9–19.4 |
+| 10000–11500 | `0x9a → 0x26` (converged after wrap `0x00→0xf7`) | `0xf7 → 0x83` | 2.1–7.4 | 20.3–23.3 |
+| 11600–12000 | `0xff` (saturated) | `0x72 → 0x51` | 3.9–5.3 | 21.1–22.1 |
+
+`0x6a:0 = 0xcf` (ref divider 12) and `0x65:0..2 = 30/08/00` stay constant;
+`0x63:03` tracks `freq/9 mod 256` continuously through 12000 MHz.
+
+**Interpretation:** the C5 band-1 PLL/VCO path responds and produces quiet
+50 Ω noise far beyond the 6000 MHz API limit — including the entire **Wi-Fi 6E
+5925–7125 MHz band** (6000–7125: CAP std 1.8–6.8, SPEC 18–23, converged cap),
+with further clean segments to ~8800 and ~11500 MHz and another init-cap wrap
+at ~9900/10000 that converges cleanly (unlike the 2038–2129 and 4150–5174
+gaps). The VCO cap calibration finally saturates around 11600 MHz.
+
+**Caveat:** this is register convergence plus a quiet terminator noise floor,
+**not** validated RF sensitivity, PLL phase-noise/lock margin, or front-end
+matching. ESP32-C5 is designed for 2.4/5 GHz Wi-Fi; the LNA/filter/gain above
+6 GHz are uncharacterised, and band-1 calibration indices end at 5835 MHz
+(`phy_freq_to_index`). Extending the UI/API toward 6E (7125 MHz) would require
+known-tone/OTA validation (e.g. a 6 GHz Wi-Fi 6E AP) first.
