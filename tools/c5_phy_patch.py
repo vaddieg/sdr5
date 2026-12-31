@@ -12,7 +12,13 @@ early-exit path while giving the saturated 0xff state up to 10 settling polls.
 
 Gates: exact ESP-IDF commit and exact unpatched libphy.a SHA256. Backs up the
 original archive as libphy.a.sdr5-orig; --revert restores it. Never touches
-esp-sdr/. Status: experimental, OFF by default (see docs/C5-PHY.md §14).
+"esp-sdr/". Experimental, OFF by default (see docs/C5-PHY.md §14).
+
+Payloads (--payload):
+  wait   : phy_rfpll.o .text.phy_wait_rfpll_cal_end_new+0x54 (rejected)
+  mask68 : phy_i2c.o .rodata.CSWTCH.81+0x0e, block 0x68 read-mask
+           0x0008 -> 0x0000, to test host writability of 0x68:3 (coarse
+           capacitor bank step).
 """
 import argparse
 import hashlib
@@ -25,12 +31,16 @@ from pathlib import Path
 
 IDF_COMMIT = "25fe69f946311abdaf9ad56591f25fedbc20ac98"
 LIBPHY_SHA256 = "dbf33c418c8d408d4005c849d12a1432deea82e2e5e57de3c8ddf914d104fffb"
-PATCHED_SHA256 = "fc916879d48164f5a5c2de1c03aa893dea501016cacdaaefb774e0a141510931"
-MEMBER = "phy_rfpll.o/"
-SECTION = ".text.phy_wait_rfpll_cal_end_new"
-OFFSET = 0x54
-OLD = bytes.fromhex("130535f8")  # addi a0,a0,-125 (LE of 0xf8350513)
-NEW = bytes.fromhex("130515f0")  # addi a0,a0,-255 (LE of 0xf0150513)
+PATCHED_SHA256 = {
+    "wait": "fc916879d48164f5a5c2de1c03aa893dea501016cacdaaefb774e0a141510931",
+    "mask68": "fe63ac182d574e0d4cb6c0fb430d28916f7fb8bb22f6c5b56a1420e172d06815",
+}
+PAYLOADS = {
+    "wait": ("phy_rfpll.o/", ".text.phy_wait_rfpll_cal_end_new", 0x54,
+             bytes.fromhex("130535f8"), bytes.fromhex("130515f0")),
+    "mask68": ("phy_i2c.o/", ".rodata.CSWTCH.81", 0x0e,
+               bytes.fromhex("0800"), bytes.fromhex("0000")),
+}
 
 
 def sha256(data: bytes) -> str:
@@ -81,6 +91,7 @@ def main():
     ap.add_argument("--idf", default=os.environ.get("IDF_DIR", str(Path.home() / "esp/esp-idf")))
     ap.add_argument("--commit", default=IDF_COMMIT)
     ap.add_argument("--force", action="store_true", help="skip IDF commit check")
+    ap.add_argument("--payload", choices=PAYLOADS, default="mask68")
     ap.add_argument("--revert", action="store_true")
     args = ap.parse_args()
 
@@ -109,34 +120,35 @@ def main():
             sys.exit("error: stale/foreign backup exists; refusing to proceed")
         if not backup.is_file():
             shutil.copy2(lib, backup)
-    elif PATCHED_SHA256 and h == PATCHED_SHA256:
+    elif h == PATCHED_SHA256.get(args.payload):
         print("already patched; nothing to do")
         return
     else:
         sys.exit(f"error: libphy.a sha256 {h} != pinned {LIBPHY_SHA256}; refusing to patch")
 
+    member, section, offset, old, new = PAYLOADS[args.payload]
     members = parse_ar(data)
     hit = False
     for idx, (hdr, body) in enumerate(members):
-        if hdr[:16].decode("ascii").strip() != MEMBER:
+        if hdr[:16].decode("ascii").strip() != member:
             continue
-        off, size = section_offset(body, SECTION)
-        if OFFSET + len(OLD) > size:
+        off, size = section_offset(body, section)
+        if offset + len(old) > size:
             sys.exit("error: patch offset outside section")
-        cur = body[off + OFFSET:off + OFFSET + len(OLD)]
-        if cur != OLD:
-            sys.exit(f"error: bytes at {SECTION}+0x{OFFSET:x} are {cur.hex()}, expected {OLD.hex()}")
+        cur = body[off + offset:off + offset + len(old)]
+        if cur != old:
+            sys.exit(f"error: bytes at {section}+0x{offset:x} are {cur.hex()}, expected {old.hex()}")
         patched = bytearray(body)
-        patched[off + OFFSET:off + OFFSET + len(NEW)] = NEW
+        patched[off + offset:off + offset + len(new)] = new
         members[idx] = (hdr, bytes(patched))
         hit = True
         break
     if not hit:
-        sys.exit(f"error: archive member {MEMBER} not found")
+        sys.exit(f"error: archive member {member} not found")
 
     out = pack_ar(members)
     lib.write_bytes(out)
-    print(f"patched {lib} ({SECTION}+0x{OFFSET:x}: {OLD.hex()} -> {NEW.hex()})")
+    print(f"patched {lib} [{args.payload}] ({section}+0x{offset:x}: {old.hex()} -> {new.hex()})")
     print(f"sha256: {h} -> {sha256(out)}  (backup: {backup})")
 
 

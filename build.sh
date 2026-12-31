@@ -22,10 +22,10 @@
 # Gated on exact ESP-IDF commit and libphy.a SHA256; affects 2038..2124 MHz
 # only. No files in ESP-IDF or esp-sdr/ are modified.
 #
-# Optional experimental checksum-gated libphy.a cap-search patch (§14):
-#   SDR5_C5_PHY_WAIT_PATCH=1 ./build.sh xiao
-# Patches phy_rfpll.o phy_wait_rfpll_cal_end_new convergence window, builds,
-# then restores libphy.a from backup so ESP-IDF stays clean.
+# Optional experimental checksum-gated libphy.a patches (§14):
+#   SDR5_C5_PHY_WAIT_PATCH=1 ./build.sh xiao   (cap-search window, rejected)
+#   SDR5_C5_PHY_MASK_PATCH=1 ./build.sh xiao   (unmask 0x68 read-mask bit 3)
+# Patch, build, then restore libphy.a from backup so ESP-IDF stays clean.
 #
 # Result: esp-sdr/build/esp_sdr.bin (xiao) or esp-sdr/build-mini/esp_sdr.bin (mini)
 # Flash:  ./build.sh [xiao|mini] flash [port]
@@ -91,11 +91,15 @@ if [ "${SDR5_C5_VCO_HACK:-0}" = "1" ]; then
     "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_gate.py" --idf "$IDF_DIR"
     PHY_HACK=ON
 fi
-PHY_WAIT_PATCH=0
+PHY_PATCH_PAYLOAD=""
 if [ "${SDR5_C5_PHY_WAIT_PATCH:-0}" = "1" ]; then
-    echo "==> C5 checksum-gated libphy.a cap-search patch"
-    "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR"
-    PHY_WAIT_PATCH=1
+    PHY_PATCH_PAYLOAD="wait"
+elif [ "${SDR5_C5_PHY_MASK_PATCH:-0}" = "1" ]; then
+    PHY_PATCH_PAYLOAD="mask68"
+fi
+if [ -n "$PHY_PATCH_PAYLOAD" ]; then
+    echo "==> C5 checksum-gated libphy.a patch ($PHY_PATCH_PAYLOAD)"
+    "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR" --payload "$PHY_PATCH_PAYLOAD"
 fi
 
 echo "==> sync sdr5 sources (src/main/sdr5 -> esp-sdr/main/sdr5)"
@@ -136,7 +140,7 @@ idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
     -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" -DSDR5_C5_VCO_HACK="$PHY_HACK" \
     -DSDR5_C5_VCO_HACK_MODE="${SDR5_C5_VCO_HACK_MODE:-8}" build
 
-if [ "$PHY_WAIT_PATCH" = "1" ]; then
+if [ -n "$PHY_PATCH_PAYLOAD" ]; then
     "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR" --revert
 fi
 

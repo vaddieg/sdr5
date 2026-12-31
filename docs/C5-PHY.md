@@ -606,3 +606,31 @@ the PLL SDM word or LO divider.
 
 Absolute fF/pF and MHz numbers scale as `1/√L` with tank inductance; the
 required excess of ~21 fine-cap LSBs at 2038 MHz is inductance-independent.
+
+### 14.6 Search for a compensating capacitance bit (negative)
+
+To test the "light up a bit in another register" hypothesis at 2100 MHz
+(50 Ω, diagnostic harness, clean calibration, immediate restore and
+receiver-health check after every bit):
+
+- **Writability map** (`/tmp/c5_lo_probe/writemap.log`): 87 register MSBs are
+  host-writable across `0x61`, `0x63`, `0x66`, `0x67`, `0x68`, `0x69`;
+  **`0x68:2` and `0x68:3` (coarse capacitor bank) are hard read-only**.
+- **Single-bit capacitance hunt** (`bit_hunt_68.log`, `bit_hunt_69.log`,
+  `bit_hunt_66.log`, `bit_hunt_63.log`, `bit_hunt_61.log`): no single bit in
+  any writable analog register made `0x63:11` leave `0xff`. Many bits only
+  lowered broadband noise (bias/filter effects), and two single-bit writes
+  killed the receiver (`0x66:04 bit5`, `0x61:05`), wedging USB.
+- **Gated `mask68` binary patch** (`tools/c5_phy_patch.py --payload mask68`,
+  patched SHA256 `fe63ac18…`): zeroed block `0x68`'s entry in the 14×16-bit
+  read-mask table in `phy_i2c.o` `.rodata.CSWTCH.81+0x0e` (`0x0008 → 0x0000`).
+  Result: `0x68:2/3` read back `0xff` and host writes still did not stick —
+  **rejected**. The mask controls analog read behavior, not host write access
+  to the coarse bank.
+
+**Conclusion:** the missing ~0.20 pF (~21 fine-cap LSBs) at 2038–2124 MHz is
+in the **hardware-autonomous coarse bank (`0x68:2/3`)**, which firmware can
+read but cannot write. No firmware-writable bit compensates it; the gap
+requires hardware/ROM-level VCO bank changes. Both patch payloads (`wait`,
+`mask68`) are retained in `tools/c5_phy_patch.py` as a checksum/IDF-gated
+platform (OFF by default, both rejected experimentally).
