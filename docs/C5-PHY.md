@@ -634,3 +634,51 @@ read but cannot write. No firmware-writable bit compensates it; the gap
 requires hardware/ROM-level VCO bank changes. Both patch payloads (`wait`,
 `mask68`) are retained in `tools/c5_phy_patch.py` as a checksum/IDF-gated
 platform (OFF by default, both rejected experimentally).
+
+### 14.7 Tuning path trace: 868 MHz vs 1600 MHz
+
+Both frequencies use the same band-0 firmware path, with 50 Ω (`/tmp/c5_lo_probe/trace868_1600.log`):
+
+`sdr_tune()` → `phy_set_chanfreq()` (`phy_param[42]=0`) → `phy_band_change()` →
+`phy_set_channel_rfpll_freq_new()` → `phy_set_freq_i2c_new()` (writes
+`0x63:21=0x9e`, `0x6a:0=0x9f`, `0x63:7`, **`0x63:27=phy_get_vco_init_new(f)`**,
+`0x63:23=0xf2`, then `phy_rfpll_set_freq()` writes `0x63:3..6`) → `0x63:0`
+starts hardware cap search → `phy_wait_rfpll_cal_end_new()` polls `0x63:11`.
+The analog search sets the coarse bank `0x68:2/3` and fine cap `0x63:11`.
+
+| f | `0x63:03` | `0x63:27` (init) | `0x63:11` (fine) | `0x68:2/3` (coarse) |
+|---|---|---|---|---|
+| 400 | 0x64 | 0x21 | 0x00 | 0x31/0x7f |
+| **868** | 0xd9 | **0x85** | **0x00** | **0x0d/0x78** |
+| 915 | 0xe4 | 0x76 | 0x00 | 0x1a/0x7a |
+| 1000 | 0xfa | 0x59 | 0x00 | 0x25/0x7f |
+| 1025 | 0x00 | 0x51 | 0x53 | 0x16/0x79 |
+| 1275–1650 | … | … | **0xff** | **0x06/0x66** |
+| **1600** | 0x90 | **0x91** | **0xff** | **0x06/0x66** |
+| 1675 | 0xa2 | 0x78 | 0xf7 | 0x06/0x66 |
+| 2038–2124 | … | 0xff…0xe3 | **0xff** | **0x06/0x66** |
+| 2150 | 0x19 | 0xda | 0xd6 | 0x06/0x67 |
+
+**868 MHz — different regime, does NOT follow the fine-cap LC model:**
+`0x63:11=0x00` (minimum fine cap) across the entire 400–1000 MHz range;
+tuning there is carried by the coarse `0x68:2/3` bank (`0x31/0x7f` at 400 →
+`0x0d/0x78` at 868 → `0x25/0x7f` at 1000), with `0x63:27=0x85` from the
+exact init-cap formula but overridden by the low-frequency hardware search.
+Extrapolating any of the §14.3 fine-cap fits to `code=0` gives
+~94–100 MHz, not 868 MHz — so 868 belongs to a **separate low-frequency
+bank regime** (which also exhibits the 3 MHz PLL reference spurs of §12).
+
+**1600 MHz — YES, obeys the fine-cap LC model (second saturation gap):**
+Similarly to 2038–2124, the coarse bank is parked at minimum `0x06/0x66`
+and the fine cap saturates at `0xff`. Bank C's §14.3 fit
+(`1e6/f_MHz² = 113645.8 + 960.62·code`, `f_min=1669.9 MHz` at `0xff`)
+predicts code **288.3** for 1600 MHz — **33.3 LSB above the 8-bit max**,
+matching the observed `0x63:11=0xff` and the escape at 1675 MHz (247 observed,
+model ~253 at 1675). Thus 1600 MHz and 2038–2124 MHz are
+**two instances of the same 8-bit fine-capacitance overrun**, at different
+coarse-bank/frequency boundaries.
+
+**Summary:** the fine-cap LC model applies only in the converged fine-cap
+segments (~1025–1250, 1675–2025, 2150–2475 MHz); 868 MHz is below its
+validity (coarse-bank regime, fine cap 0), while 1600 MHz is inside its
+predicted saturation region (~1275–1669 MHz, fine cap 0xff).
