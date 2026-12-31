@@ -583,3 +583,26 @@ patch (window `-125 → -255` in `phy_rfpll.o`) was tested and **rejected**:
 `0x63:11` stayed `0xff` and bracketed 50 Ω A/B noise was worse
 (5.16 vs 3.20 / 3.10, `/tmp/c5_lo_probe/ab_*.log`); the patcher is kept as
 a gated platform for further constant experiments.
+
+### 14.5 Minimum tuneable frequency from maximum capacitance
+
+With `code_max = 0xff = 255`, `f_min = 1e6 / sqrt(A + 255·B)` (equivalently
+`f = 1/(2π√(L·C_max))` with `C_max = C₀ + 255·C_LSB`, assuming L ≈ 1 nH):
+
+| Coarse bank | C₀ + 255·C_LSB | Predicted `f_min` at `0xff` | Observed saturation edge |
+|---|---|---|---|
+| A (`0x10/0x67..0x70`, 1050–1250) | 28.28 pF | **946.4 MHz** | <1050 MHz uses a different lower bank |
+| C (`0x0a..0x13/0x68..0x71`, 1675–2025) | 9.08 pF | **1669.9 MHz** | 1675 MHz (cap 247 → escapes 255) |
+| B (`0x06/0x66`, 2150–2475) | 5.90 pF | **2073.0 MHz** | sub-bank `0x65` saturates through 2124; `0x66` allows 2150+ |
+
+The 1669.9 MHz prediction matches the observed 1675 MHz escape within 5 MHz,
+validating the LC/binary-weight model. For the bank-B family chosen above
+2038 MHz, reaching 2038 MHz requires code **275.6** — **20.6 LSB (~0.20 pF)
+more capacitance than 0xff**, i.e. ~2 coarse-bank steps (`0x68:3` 0x65→0x67,
+each step lowering `f_min` by ~50 MHz). Thus the blind spot is the gap
+between bank C's upper edge (~2025 MHz) and bank B's lower edge (~2073–2125
+MHz), caused by insufficient capacitance in the selected 8-bit bank, not by
+the PLL SDM word or LO divider.
+
+Absolute fF/pF and MHz numbers scale as `1/√L` with tank inductance; the
+required excess of ~21 fine-cap LSBs at 2038 MHz is inductance-independent.
