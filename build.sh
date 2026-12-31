@@ -17,6 +17,11 @@
 #   ./build.sh [xiao|mini] flash [port]
 #                           build, then flash and verify a clean reboot
 #
+# Optional experimental C5 VCO init-cap hook (docs/C5-PHY.md §11):
+#   SDR5_C5_VCO_HACK=1 ./build.sh xiao
+# Gated on exact ESP-IDF commit and libphy.a SHA256; affects 2038..2124 MHz
+# only. No files in ESP-IDF or esp-sdr/ are modified.
+#
 # Result: esp-sdr/build/esp_sdr.bin (xiao) or esp-sdr/build-mini/esp_sdr.bin (mini)
 # Flash:  ./build.sh [xiao|mini] flash [port]
 set -euo pipefail
@@ -74,6 +79,13 @@ git -C "$IDF_DIR" submodule update --init --recursive
 # shellcheck disable=SC1091
 . "$IDF_DIR/export.sh" >/dev/null
 
+PHY_HACK=OFF
+if [ "${SDR5_C5_VCO_HACK:-0}" = "1" ]; then
+    echo "==> C5 VCO hook gate (IDF commit + libphy.a checksum)"
+    "$PWD/.venv/bin/python" "$PWD/tools/c5_phy_gate.py" --idf "$IDF_DIR"
+    PHY_HACK=ON
+fi
+
 echo "==> sync sdr5 sources (src/main/sdr5 -> esp-sdr/main/sdr5)"
 # The project compiles from esp-sdr/main/sdr5, a copy of the source of truth in
 # src/main/sdr5. Keep them in sync so edits never go stale (this bit us once).
@@ -109,7 +121,8 @@ cd esp-sdr
 idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
     -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;../$SDR5_DEFAULTS" \
-    -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" build
+    -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" -DSDR5_C5_VCO_HACK="$PHY_HACK" \
+    -DSDR5_C5_VCO_HACK_MODE="${SDR5_C5_VCO_HACK_MODE:-8}" build
 
 if [ "$FLASH" = "1" ]; then
     echo "==> flash (board: $BOARD, port: $PORT)"

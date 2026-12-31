@@ -3,6 +3,9 @@
 Wiring, project structure, the serial protocol, and the desktop app.
 See [README.md](../README.md) for the overview and quick start.
 
+Receiver PLL/LO architecture, calibration, and RX-range expansion notes:
+[C5-PHY.md](C5-PHY.md).
+
 ## Component interconnection
 
 XIAO-C5 edge pins: `D0=GPIO1 D1=GPIO0 D2=GPIO25 D3=GPIO7 D4=GPIO23

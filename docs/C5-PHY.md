@@ -1,0 +1,497 @@
+# ESP32-C5 RX PHY findings (LO, PLL, calibration, and widening the RX range)
+
+This document records an investigation into the ESP32-C5 receiver front end,
+motivated by the question of whether the ESP32-C6 "unofficial RX ranges"
+project ([kbeckmann/esp32-multiband-sdr](https://github.com/kbeckmann/esp32-multiband-sdr))
+can be ported to widen our 400 MHz–6 GHz software RX range.
+
+**Short answer:** the C6 trick is not portable as-is. C5 has a different PLL/LO
+architecture (48 MHz crystal, two reference-divider/multiplier bands, no
+writable `0x62:16:3` LO-divider bit). The front end responds to tuning commands
+across essentially the whole 400–6000 MHz range, but PLL lock, calibration,
+gain ladder, image rejection, and sensitivity are only qualified in **2140–2716
+MHz** and **4734–5900 MHz**. Any wider range must be established by a new
+calibration and measurement campaign, not by copying C6 register writes.
+
+## Evidence classes
+
+- **Verified** — measured on Board A (Seeed XIAO-ESP32-C5, ESP32-C5HR8 rev1.0,
+  8 MB PSRAM, 48 MHz crystal) or proven by disassembly of the exact binaries
+  used by our build.
+- **Inferred** — consistent with the disassembly and register behaviour but not
+  directly observed on silicon.
+- **Unverified** — plausible hypothesis with no measured RF/sensitivity proof.
+
+Binaries inspected: ESP-IDF `v6.1-dev-6376-g25fe69f9463`
+(`components/esp_phy/lib/esp32c5/libphy.a`) and ROM ELF
+`esp32c5_rev0_rom.elf` from `esp-rom-elfs/20241011`. Board-A probing used a
+temporary diagnostic build of the pinned `esp-sdr` tree with an opt-in
+`LO_DIVIDER_PROBE` command set (`DUMP`, `LO`, `LO?`, `SETDIV`, `HOP`, `REG`),
+analog I2C reads/writes via the ROM `phy_chip_i2c_readReg` /
+`phy_i2c_writeReg` API, and `SPEC` captures. Board A was restored to normal
+sdr5 firmware afterwards (`verify_boot`: ROM cycles=1, app_main=1, crashes=0,
+ACK valid).
+
+## 1. Why the C6 trick does not apply
+
+The C6 project's key write is:
+
+```c
+r = rom_chip_i2c_readReg(0x62, 1, 16);
+rom_chip_i2c_writeReg(0x62, 1, 16, r | 8); /* LO ratio 6/6 -> 5/6 */
+```
+
+It relies on C6's LO clock ratio `4/6 + 2/6 = 6/6` becoming `4/6 + 1/6 = 5/6`,
+creating usable harmonic-mixing responses at `1/6` (433/446 MHz verified with
+a nearby PMR446 handheld) and `−11/6` (5190 MHz Wi-Fi verified with a nearby
+phone). C6's PLL locks ~2141–2931 MHz and its front-end calibration tolerates
+off-band PLL settings.
+
+On C5:
+
+| Observation | Evidence |
+|---|---|
+| `phy_chip_i2c_readReg(0x62, 1, 16)` and every register `0..20` in that bank return `0xff` | Verified on Board A |
+| C5 ROM `phy_chip_i2c_readReg_org` / `writeReg` remap literal block `0x62` to `0x65` in the I2C command word, but `phy_get_i2c_read_mask_` (table at `0x4004a958`: `0x62` mask `0x0008`, `0x65` mask `0x0400`) and `phy_get_i2c_hostid_` select different analog banks for `0x62` and `0x65` | Verified by ROM disassembly |
+| `phy_chip_i2c_readReg(0x65, 1, 16)` returns `0x00` in both 2.4 GHz and 5 GHz bands; writing `0x08` or `0xff` to `0x65:16` (any host argument) reads back `0x00` | Verified on Board A |
+| Writing the C6-equivalent `phy_i2c_writeReg(0x62, 1, 16, 0x08)` reads back `0xff` and produces no change in the 2412/2437/2462 MHz spectra; strong center signals remain at DC (a 6/6→5/6 switch would shift the LO by ~400 MHz) | Verified on Board A |
+| C5 `libphy` writes to `0x65:16` only mask bits `2:0` and `6:4` via `phy_i2c_writeReg_Mask`; bit 3 is never used | Verified by `libphy.a` disassembly |
+| Our `esp-sdr/main/common/rx_lo.h` qualifies the 6/5 alternate LO plan only for ESP32/S2/S3/C2/C3/C6; `CONFIG_IDF_TARGET_ESP32C5` hits `#error Unqualified alternate LO selector` | Verified in tree |
+
+**Conclusion:** there is no C5 equivalent of the C6 `0x62:16:3` divider. The
+`0x65` register block is instead the **5 GHz-band LO path** (see §3).
+
+## 2. C5 PLL / LO architecture (disassembly + register map)
+
+Key `libphy.a` and ROM entry points:
+
+- `phy_set_chanfreq(mhz, mode)` — sets `phy_param[42]` band flag at **3001 MHz**
+  (`0x1000-1095`) and calls `phy_chip_set_chan(mhz, mode)`.
+- `phy_chip_set_chan(mhz, mode)` — stores `phy_param[288]=mhz`, `phy_param[290]`,
+  `phy_param[291]`, calls `phy_band_change`, `phy_set_rf_freq_offset`,
+  `phy_wait_rfpll_cal_end_new`, and the digital channel setup.
+- `phy_set_channel_rfpll_freq_new` — derives a band flag from
+  `phy_chan_to_freq()` at **4001 MHz** (`0x1000-95`), writes `phy_param[288]`,
+  calls `phy_band_change`, `phy_set_rf_freq_offset`, `phy_wait_rfpll_cal_end_new`.
+- `phy_set_freq_i2c_new(freq)` — programs the analog PLL:
+  - `0x63:21[7:4]` = `phy_get_dcap_degen()`
+  - `0x6a:0[7:4]` = **9** if `freq < 4000 MHz`, **12** if `freq >= 4000 MHz`
+    (reference/VCO divider selection)
+  - `0x63:7[7:0]` = `phy_get_xtal_code(freq)`
+  - `0x63:27` = `phy_get_vco_init_new(freq)`
+  - `0x63:23[7:4]` = 15
+- `phy_rfpll_set_freq()` — computes a 64-bit fractional PLL code via `__divdi3`
+  with a different branch for `freq >= 4000 MHz` (3× scaled numerator).
+- `phy_wait_rfpll_cal_end_new()` — polls `phy_i2c_readReg(0x63, 1, 11)` for VCO
+  capacitor-search convergence (max 10 attempts).
+- `phy_band_change()` — calls `phy_band_i2c_set()` (`0x6a:1:1 = 0x7f`),
+  `phy_band_reg()` (digital band registers `0x600a0434`, `0x600a0888`,
+  `0x600a7848`), `phy_iq_swap_set()`, `phy_tatget_pwr_band()`.
+- `phy_freq_to_index()` ROM thresholds: 5240, 5320, 5560, 5640, 5720, 5805 MHz
+  (5 GHz calibration-table indices).
+- `phy_get_rx_freq()` ROM divides the frequency word by **48** for the 2.4 GHz
+  path (48 MHz crystal confirmed by esptool: `Crystal frequency: 48MHz`).
+
+### Live register relationship measured on Board A
+
+`DUMP` reads all non-`0x00`/`0xff` analog registers for blocks `0x61..0x70`,
+host `0` and `1` (both hosts return identical values; the host parameter does
+not select a register bank on C5 for these blocks). Key findings:
+
+| Frequency | `phy_param[42]` band | `0x63:03` (PLL word low byte) | `0x6a:0` | `0x65:00..04` |
+|---:|---:|---:|---:|---|
+| 400 | 0 | 0x64 | 0x9f | 00 00 00 00 00 |
+| 1000 | 0 | 0xfa | 0x9f | 00 00 00 00 00 |
+| 1842 | 0 | 0xcc | 0x9f | 00 00 00 00 00 |
+| 2140 | 0 | 0x17 | 0x9f | 00 00 00 00 00 |
+| 2400 | 0 | 0x58 | 0x9f | 00 00 00 00 00 |
+| 2716 | 0 | 0xa7 | 0x9f | 00 00 00 00 00 |
+| 3000 | 0 | 0xee | 0x9f | 00 00 00 00 00 |
+| 4000 | 0 | 0xe8 | 0x9f | 00 00 00 00 00 |
+| 4500 | 1 | 0xf4 | 0xcf | 30 08 10 08 0d |
+| 5000 | 1 | 0x2b | 0xcf | 30 08 10 08 0d |
+| 5200 | 1 | 0x41 | 0xcf | 30 08 10 08 0d |
+| 5900 | 1 | 0x8f | 0xcf | 30 08 10 08 0d |
+| 6000 | 1 | 0x9a | 0xcf | 30 08 10 08 0d |
+
+(inferred from measured slope, not proven as a physical multiplier):
+
+- Below 4000 MHz: `0x63:03 ≈ (freq_MHz / 4) mod 256`, `0x6a:0[7:4] = 9`.
+- Above 4000 MHz: `0x63:03 ≈ (freq_MHz / 9) mod 256`, `0x6a:0[7:4] = 12`,
+  and block `0x65:0..4` carries a fixed 5 GHz LO setup
+  (`30 08 10 08 0d`).
+- Frequency-dependent registers: `0x61:9,10`, `0x63:3,4,5,10,11,15,19,21,27`,
+  `0x66:4`, `0x68:2,3`, `0x6b:2`, plus `0x6a:0` on band change.
+
+Unlike C6's fixed `6/6 → 5/6` LO divider, C5 changes its reference divider
+(`9 → 12`) and activates a different LO path (`0x65`) at 4 GHz. That is a
+band switch, not a harmonic-ratio multiplier.
+
+### Calibration and gain ladder (from `src/main/sdr5`, `rx_recalibration.c`)
+
+- Band 0 (`phy_param[42] == 0`, ~2.4 GHz): stock
+  `phy_set_rx_gain_cal_dc` + `phy_adc_rate_cal_rxdc`; runtime gain ladder
+  `{64,100,93,94,107,119,124,125,127}`.
+- Band 1 (`phy_param[42] != 0`, >4 GHz): our custom `sdr5_rx_dc_cal_band1()`
+  replaces the vendor's 7× redundant calibration with one real-LO, 9-bin pass
+  using the band-1 ladder `{24,20,0,65,97,162,354,419,487}`; TX loopback IQ
+  calibration is skipped to avoid emitting a carrier.
+- Calibration tables are band- and frequency-index-specific (`phy_freq_to_index`
+  boundaries 5240/5320/5560/5640/5720/5805 MHz on 5 GHz; `phy_param+312/+348`,
+  `+384/+912` DC/IQ tables). Reusing a 2.4 GHz or 5 GHz calibration table in
+  the gap bands is **not** valid.
+
+## 3. Writability and direct PLL manipulation (Board A)
+
+`LO <block> <host> <reg> <val>` / `LO?` readback tests:
+
+| Register | Band | Writable? | Notes |
+|---|---|---|:---|
+| `0x67:6,7` analog LPF cap (I/Q) | both | yes | Used by `rx_analog_apply()`; sanity check |
+| `0x63:03` PLL word | both | yes | Writing `0x50` at 2437 MHz raised noise floor from 19.6 to 32.7 (detuned LO without VCO recalibration) |
+| `0x6a:0` ref/band control | both | yes | Writing `0xcf` at 2437 MHz (ref divider 12) did not restore lock by itself |
+| `0x65:0..4` 5 GHz LO setup | band 1 only | yes | Reads/writes ignored in band 0; verified at 5190 MHz (`0x30`, `0x08`, `0x0c` stick) |
+| `0x62:16` / `0x65:16` (C6 divider bit) | both | no | `0xff` / `0x00` readback respectively; no RF effect |
+| `0x61:09` | both | masked | Wrote `0x22`, read back `0x18` |
+
+Direct register writes bypass VCO capacitor search, DC/IQ calibration and gain
+table selection — they are a diagnostic handle only, not a usable tuning API.
+
+## 4. Coarse RX response sweep (Board A, unqualified regions)
+
+`FREQEX` + `DUMP` + 30 ms mean `SPEC` (1024-FFT, 80 MS/s, AGC) from 400 to
+6000 MHz:
+
+- **400–4000 MHz (band 0):** front end powers up, PLL registers follow the
+  requested frequency, mean spectrum power ~17–20 code (no gain collapse) at
+  every tested point, including 400–2100 and 2716–4000 MHz outside our
+  qualified 2140–2716 MHz window.
+- **4001–6000 MHz (band 1):** block `0x65` activates and mean spectrum rises
+  (23–38 code), including 4001–4734 MHz below our qualified 4734–5900 window.
+- **Important:** spectrum power in an uncalibrated band is **not** evidence of
+  PLL lock, sensitivity, image rejection, or valid receive gain. No controlled
+  conducted tone comparison was performed in this investigation, so no new
+  range is claimed as usable.
+
+Specific negative checks:
+
+- **C6-style crystal-harmonic reception:** Board A's 48 MHz crystal multiples
+  were tested at 2304–2736 MHz (48×48..57) and at midpoints; no reproducible
+  tone at DC correlated with `48*k`, unlike C6 where crystal harmonics were
+  13–24 dB below the main response. No external-signal harmonic-mixing response
+  was demonstrated.
+- **OTA Wi-Fi scan (2400–2500 MHz):** only clock/spur products at fixed
+  baseband offsets (±10, ±20, ±30, ±40 MHz) and one weak 2442 MHz cluster;
+  Board A has no reliable strong local transmitter coupled to its antenna.
+
+## 5. Paths to widen RX ranges (ranked, with validation gates)
+
+1. **Extend band-0 PLL/calibration to adjacent sub-bands** — e.g. 1842–2140
+   MHz (cellular) and 2716–3000/4000 MHz. `phy_set_freq_i2c_new` already
+   programs `0x6a:0[7:4]=9` and the PLL words in this whole span. Required:
+   - confirm VCO capacitor-search convergence (`0x63:11` via
+     `phy_wait_rfpll_cal_end_new`) at every new center;
+   - build band-specific DC/IQ calibration and gain table for each new segment
+     (modeled on `sdr5_rx_dc_cal_band1()`, never reuse 2.4/5 GHz tables);
+   - verify PLL phase noise, image rejection and gain vs a conducted known tone;
+   - update `sdr5_bands.h`, `rx_tuning.h` (both `RANGE` reply and `rx_frequency_valid`), UI/host/sweep clamps, and tests.
+2. **Explore the band-1 LO path (`0x65`) at intermediate RF** — block `0x65`
+   is only configured by the PHY above 4 GHz, but it is writable there. Whether
+   its 12× reference / LO multiplier can be combined with a lower VCO setting
+   to cover 2716–4734 MHz is **unverified**; would require full PLL/calibration
+   characterization before any claim.
+3. **Harmonic mixing (C6-style square-wave LO)** — theoretically possible in
+   any square-wave mixer, but on C5:
+   - no usable divider bit to create the strong 1/6 (433/446 MHz) or −11/6 (5190 MHz) responses;
+   - no observed crystal-harmonic leakage suitable as a calibration reference;
+   - antenna/LNA/SAW/match are designed for 2.4 and 5 GHz;
+   - C6's own verified low-band reception needed a nearby transmitter and was
+     13–24 dB down on the main response.
+   Practical low-band reception would need RF front-end hardware changes plus a
+   spur-rejection strategy, not just firmware.
+4. **Do not claim FM/airband/marine VHF or verified low-band reception.** Our
+   400 MHz lower software clamp exists because the C5 front end is inherently
+   insensitive below ~433 MHz.
+
+## 6. Validation protocol before enlarging `RX_FREQ_MIN` / `RX_FREQ_MAX` / `sdr5_band_supported`
+
+For each candidate sub-band, with a known tone source (conducted coupling,
+30–60 dB attenuator, short keying, explicit approval for any TX-related test):
+
+1. Measure VCO/PLL lock status (`0x63:11` cap search) and settle time across
+   the segment and temperature.
+2. Measure conducted sensitivity (dBm for required SNR), gain ladder vs
+   frequency, and DC/IQ calibration convergence at representative points.
+3. Measure image rejection and spurious responses from strong Wi-Fi/cellular
+   blockers at each candidate LO ratio.
+4. Verify the on-device capture path (`SDR_MAX_SAMPLES 16380`, `IQ_WORDS 16380`,
+   `IQ_BUFFER 0x40830000` with 4 sentinel words must not change).
+5. Update `src/main/sdr5/sdr5_bands.h`, `esp-sdr/main/common/rx_tuning.h`,
+   presets, host tools/tests (including `test_tuning.py`'s expected `RANGE`
+   string) and README/TECHNICAL docs only after 1–4 pass.
+6. Never copy C5/C2/C6 divider selectors or multipliers to C5, and never treat
+   ACKs, successful builds, frame counts or register reads as RF-performance
+   evidence.
+
+## 7. Reproducibility / artifacts
+
+- Diagnostic copy (outside the repo): `/tmp/c5_lo_probe/esp-sdr` with
+  `main/diagnostics/lo_probe.h` and `-DLO_DIVIDER_PROBE=ON`.
+- Logs: `/tmp/c5_lo_probe/dump_bands.log`, `sweep-coarse.log`, `divider_test.log`,
+  `pll_test.py`, `xtal.py`, `scan_ota.log`, `restore_board_a.log`.
+- Pinned `esp-sdr/` in this repo remains at `3ab3b65bb62f2d9427ee33c2c3b627427e729294`
+  with `patches/sdr5-c5.patch` regenerated only for the stage‑1 band‑0 UI change below.
+
+## 8. Band‑0 stage‑1 expansion: 1842–3000 MHz
+
+Board A with a **50 Ω termination** on the active RF port (no PCB antenna on
+XIAO‑C5; nearby Wi‑Fi sources leak weakly into the measurement) was swept from
+1800 to 4000 MHz in 100 MHz steps (`/tmp/c5_lo_probe/band0-coarse.log`) and
+probed with `CAP16` IQ captures (`/tmp/c5_lo_probe/iqcheck.log`):
+
+- `FREQEX` returned `OK` in ~50–55 ms at every step 1800–4000 MHz (no VCO
+  calibration retries or timeouts).
+- `GAIN?` reported the same maximum gain index (**77**) at every step, including
+  the formerly unqualified 1800–2140 and 2716–4000 MHz spans.
+- Analog PLL word `0x63:03` follows `freq/4` and VCO init cap `0x63:27` tracks
+  frequency monotonically (`0x4f` at 1800 MHz → `0x0c` at 4000 MHz).
+- Mean spectrum power stayed ~17.8–21.8 code across the span; captured IQ had
+  no clipping, std ≈ 2.2–2.7 (occasionally ~5.5–6.2 depending on AGC state),
+  and small DC offsets indistinguishable from the qualified 2140–2716 window.
+- Repeating a 2140 ↔ 1842 ↔ 1920 ↔ 2716 ↔ 2900 MHz retune cycle three times
+  produced repeatable IQ statistics with no calibration drift or collapse.
+- Band flag `phy_param[42]` stays 0 through 4000 MHz (band switch at 4001 MHz),
+  and `0x6a:0[7:4]` remains the band‑0 reference divider 9 throughout.
+
+### Antenna-coupled edge test (2030–2160 MHz, antenna connected)
+
+A fine 1–10 MHz sweep with the antenna connected (`/tmp/c5_lo_probe/antenna_edge.log`)
+confirmed the two edges observed on the device waterfall:
+
+- **2037 → 2038 MHz (intrinsic):** median spectrum power jumps **6 → 42** and
+  IQ std **3.4 → 23.2** in a single MHz, matching the `0x63:27` VCO-cap wrap
+  past `0xff` and the `0x68:2/3` clock-gen register step seen with the 50 Ω
+  load. Writing individual `0x63:27` cap values at 2100 MHz did not restore the
+  quiet baseline, so this is a calibration/VCO-bank transition, not a single
+  writable byte.
+- **2124 → 2125 MHz (external / blocker):** with the antenna, the median drops
+  back to 6 at 2125–2126 MHz and recognizable signal bars appear at
+  ~2128–2170 MHz (LTE B1 downlink). In 2038–2124 MHz the LO sits 6–90 MHz
+  below strong downlink carriers and the front end is desensed / flooded with
+  wideband noise. With the 50 Ω terminator there is **no register step** at
+  2124/2125 MHz, confirming an antenna-coupled blocker rather than a PHY limit.
+
+### Resulting stage‑1 UI window
+
+`src/main/sdr5/sdr5_bands.h` therefore marks two supported band‑0 segments:
+**1842–2037 MHz** and **2125–3000 MHz** (2038–2124 MHz excluded because of the
+VCO-init wrap). Band‑1 remains 4734–5900 MHz. Tuning remains allowed across
+400–6000 MHz; the blue frequency counter is only a UI hint. Repairing the
+2038–2124 MHz VCO calibration (manual capacitor step / cap-search restart) could
+close the gap and is the next investigation if full contiguous 1842–3000 MHz
+coverage is wanted.
+
+**Not yet proven:** conducted sensitivity (dBm), PLL phase noise/lock margin
+and image rejection in the newly added 1842–2037 and 2716–3000 segments.
+These are the gates before promoting stage‑1 from "calibration‑clean" to
+"sensitivity‑qualified" (§6). The upper band‑0 segment 3000–4000 MHz was
+also clean in these tests but is held back pending a separate conducted check.
+
+## 9. Attempted repair of the 2038–2124 MHz VCO gap (negative result)
+
+Disassembly of `phy_vco_init_cal()`, `phy_get_vco_init_new()`,
+`phy_restart_cal()` and `phy_wait_rfpll_cal_end_new()` shows:
+
+- `phy_vco_init_cal()` stores the boot VCO cap from `0x63:11` into
+  `phy_param[1056]` and sets `phy_param[1055]=1`; `phy_get_vco_init_new()`
+  extrapolates an **8-bit** (`zext.b`) init cap into `0x63:27`, wrapping
+  0x00 → 0xff at 2037/2038 MHz.
+- VCO capacitor search is restarted by toggling `0x63:0` bit 0
+  (`phy_restart_cal`), and `phy_wait_rfpll_cal_end_new()` polls read-only
+  `0x63:11` for the convergence window 125–130 (`0x7d–0x82`).
+- Board A (50 Ω): `0x63:11` is `0x7f` (converged) at 2037 MHz, then `0xff`
+  (no convergence) across 2038–2124 MHz; it only leaves `0xff` near 2130.
+
+Repair attempts (diagnostic commands `VCAL`, `RCAL`, `LO`, logs
+`/tmp/c5_lo_probe/vcal_test.log`, `vco_bit7.log`, `vco_init_repair.log`,
+`vco_init_cap_sweep.log`):
+
+- Calling `phy_vco_init_cal()` / `VCAL` at 2037–2120 MHz always reloads the
+  same boot intercept (`p1055=1`, `p1056=0x004d`), never a new one for the gap.
+- `0x63:11` is read-only: writes always read back `0xff` in the gap and `0x7f`
+  at 2037 MHz; no bit-7 / bank override is available through this register.
+- Sweeping `0x63:27` init cap (0x00..0xff) plus `RCAL` at 2100 MHz only
+  converges when forced far from the correct cap (e.g. `0x00 → 0x7f`), which
+  yields worse noise; values near the extrapolated 0xeb leave `0x63:11=0xff`
+  with no convergence.
+- Restoring the pre-2038 `0x68:2/3` values (0x16/0x5d) plus `RCAL` does not
+  restore convergence either.
+
+**Verdict:** with the pinned C5 PHY/ROM, 2038–2124 MHz is a real
+VCO-calibration gap (init-cap 8-bit wrap + failed cap search), compounded by
+the strong antenna-coupled LTE B1 downlink just above 2125 MHz. It cannot be
+repaired by a simple register override; a real fix would require patching the
+PHY's 9-bit VCO capacitor handling in the binary library, which is out of scope
+for the handheld firmware. The exclusion in `sdr5_bands.h` stands.
+
+## 10. Rough software-hack feasibility (negative)
+
+Two additional bounded hack attempts (`/tmp/c5_lo_probe/fband_test.log` and the
+`0x6a:0` reference-divider sweep at 2100 MHz) confirm that no simple hardcoded
+constant or register override recovers 2038–2124 MHz:
+
+- Forcing `phy_param[42]` band flag to 1 with the band‑1 `0x65` LO setup while
+  targeting 2038–2125 MHz left `0x63:11 = 0xff` (no cap convergence) and did
+  not reduce noise.
+- Overriding `0x6a:0[7:4]` reference divider through every value 6–15 at
+  2100 MHz + `RCAL` also left `0x63:11 = 0xff` in every case.
+- Together with §9 (all `0x63:27` init caps swept, `0x63:11` read-only,
+  `phy_vco_init_cal()` always reloading the same boot intercept), this shows
+  the failure is a VCO capacitor-bank/hardware calibration gap at these LO
+  frequencies, not a wrong constant in `phy_get_vco_init_new()`.
+
+A genuine fix would require patching the PHY's 9-bit VCO capacitor calibration
+in the binary `libphy.a`/ROM — outside the scope of the handheld firmware and
+not recommended. Keeping 2038–2124 MHz excluded from the UI-supported window
+is the honest outcome.
+
+## 11. Gated `libphy.a` binary-patch attempt (rejected: boot crash)
+
+A checksum/version-gated binary patch to ESP-IDF's C5 `libphy.a` was built and
+tested as an opt-in experiment, gated on exact IDF commit
+`25fe69f946311abdaf9ad56591f25fedbc20ac98` and unpatched `libphy.a` SHA256
+`dbf33c418c8d408d4005c849d12a1432deea82e2e5e57de3c8ddf914d104fffb`
+(patched SHA256 `1c962e0e41ca691d827d08c1845a06ebecb360bd1f4b0149b6d5fe1c108ded30`).
+It changed one instruction in `phy_i2c.o`’s `.text.phy_get_vco_init_new+0x30`:
+`addi a5,a5,-1612` (K=2484, cap wrap at 2037 MHz) → `addi a5,a5,-1720`
+(K=2376, wrap moved to ~1929 MHz).
+
+**Result: rejected.** The global constant change also alters the boot/2412 MHz
+VCO init cap, and the resulting firmware crashed immediately at boot with a
+Load access fault in PHY init (`verify_boot: ROM cycles=6 app_main=5 crashes=5`,
+`MEPC 0x4205ef2c`). The IDF library was restored from its backup and the
+unpatched firmware reflashed. The binary patcher and its `build.sh` hook were
+removed; no binary patch to `libphy.a` is shipped.
+
+### Safe gated linker hook (implemented, OFF by default)
+
+Instead of modifying `libphy.a`, `src/main/sdr5/sdr5_vco_hack.c` provides
+`__wrap_phy_get_vco_init_new()` linked via `-Wl,--wrap=phy_get_vco_init_new`
+only when `SDR5_C5_VCO_HACK=1`:
+
+- **Gate**: `build.sh` runs `tools/c5_phy_gate.py`, which verifies the exact
+  ESP-IDF commit `25fe69f946311abdaf9ad56591f25fedbc20ac98` and `libphy.a`
+  SHA256 `dbf33c418c8d408d4005c849d12a1432deea82e2e5e57de3c8ddf914d104fffb`
+  before enabling `-DSDR5_C5_VCO_HACK=ON`. No files in ESP-IDF are modified.
+- **Scope**: frequencies outside 2038–2124 MHz return `__real_phy_get_vco_init_new(freq)`
+  unchanged, so boot/2412 MHz and 5 GHz cannot be affected (boot verified:
+  `ROM cycles=1 app_main=1 crashes=0`, ACK valid).
+- **Modes** (`SDR5_C5_VCO_HACK_MODE`, default `8`): `8` evaluates the stock cap
+  formula at `freq + 108 MHz` (wrap moved to ~1929 MHz); `3` subtracts `0x80`
+  from the wrapped cap.
+- **Measured 50 Ω comparison** (fixed gain 40, 10 MS/s, 3× 80 ms IQDUMP per
+  frequency, mean IQ std): stock `2038=5.41, 2050=3.43, 2100=5.45,
+  2120=2.92, 2124=2.96` (avg 4.03); mode 8 `2.94, 5.13, 5.06, 3.04, 2.91`
+  (avg 3.82); mode 3 `5.26, 2.96, 4.25, 3.52, 5.07` (avg 4.21).
+- **Antenna A/B** (same 3× 80 ms method, wideband antenna attached;
+  `/tmp/c5_lo_probe/ant_stock.log` vs `ant_hook8.log`): stock gap mean
+  `2038=4.60, 2050=4.04, 2100=5.86, 2120=3.88, 2124=6.43` (avg 4.96);
+  mode 8 `5.13, 6.28, 5.88, 5.75, 5.32` (avg 5.67). The unmodified control
+  frequency 2412 MHz drifted `4.50 -> 7.87` between runs, indicating
+  environmental/AGC variance larger than the hook's effect; the A/B cannot
+  establish a reliable improvement.
+
+No mode is a consistent improvement, and hardware cap search (`0x63:11`) still
+does not converge. The 2038–2124 MHz exclusion in `sdr5_bands.h` remains in
+effect and the hook is OFF in default builds; at the user's request mode 8 is
+currently left flashed on Board A (`SDR5_C5_VCO_HACK=1` to reproduce).
+
+## 12. Stage-2 sub-GHz expansion (868..1250 MHz, experimental)
+
+With a 50 Ω terminator, a fine 25 MHz sweep of 400..1850 MHz plus register reads
+(`/tmp/c5_lo_probe/low_fine_50ohm.log`, `low_reg_sweep4.log`) shows:
+
+- `phy_freq_to_index()` (disassembled from `phy_rfpll.o`) uses thresholds
+  5240/5320/5560/5640/5755/5835 MHz and returns **index 0 for all frequencies
+  below 5240 MHz**. Band-0 DC/IQ calibration tables are shared across 400–5240
+  MHz; there is no separate calibration index required for 868 or 915 MHz.
+- `0x63:03` tracks `freq/4 mod 256` linearly through 400..1850 MHz,
+  `0x6a:0[7:4]` stays at 9 (band-0 reference divider), and `FREQEX` retune
+  time remains ~50–55 ms throughout.
+- The VCO init register `0x63:27` has **three 8-bit wrap regions** across
+  400..2124 MHz: `500→525` (`0x00→0xf8`), `1250→1275` (`0x06→0xfe`), and
+  `2037→2038` (`0x00→0xff`). The first wrap leaves `0x63:11 = 0x00` and
+  noise low; the second (`1275..1650 MHz`) shows elevated mean spectrum
+  (up to 22.8) and IQ std (up to 11.7); the third is the documented
+  2038..2124 gap. `1675..1750 MHz` is moderately elevated (IQ std ~9–10).
+- **868 MHz** sits in the quiet first segment: `0x63:11 = 00`, `0x63:27 = 0x85`,
+  mean spectrum 18.2, IQ std 3.4 (2.45–2.48 on repeat retunes, comparable to
+  2412 MHz's 2.48–3.45), and gain ladder max index remains 77.
+- IQDUMP through the normal protocol succeeds at 434/868/915/2412 MHz
+  (`/tmp/c5_lo_probe/iq_*.iq`). Median 1024-bin spectrum power at 868 MHz
+  (~13.2k) is slightly below 2412 MHz (~14.7k); the higher mean power at
+  868/915/434 comes from a static DC offset (~5.7 counts at 868, ~13.5 dB
+  above noise in bin 0) that the existing digital DC notch can cancel.
+
+**UI window stage-2:** `sdr5_band_supported()` now includes `868..1250 MHz`
+(LoRa ISM 868/915), while excluding `1275..1675` and `2038..2124 MHz`.
+No `libphy.a` patch is required for 868..1250 MHz.
+
+**Pending validation:** conducted known-tone sensitivity, LO accuracy, gain
+ladder and image rejection at 868/915 MHz (e.g. SX1262 CW/LoRa source through
+a 30–60 dB attenuator, with explicit TX approval). Noise-floor similarity is
+not proof of usable LoRa reception.
+
+### Stage-2 sub-GHz verdict: not usable on stock C5 PHY
+
+Although the 50 Ω noise floor at 868 MHz looks quiet, a real on-air test with a
+nearby Meshtastic EU-narrow repeater (**869.618 MHz, 62.5 kHz BW, ~2 m away**)
+showed that stock band-0 cannot receive it:
+
+- Two strong narrowband lines appear at **LO − ~0.75 MHz ± 3.0 MHz** (3 MHz =
+  48 MHz crystal ÷ 16, PLL reference spur). They track the receiver LO 1:1
+  across 433–950 MHz, are present with a 50 Ω terminator, and **persist with
+  the repeater switched OFF** (`/tmp/c5_lo_probe/repeater_off.log`, SNR 16–21).
+  Thus the "mirror stripes around 868" are receiver-generated, not the repeater.
+- Tuned to 869 MHz, a 300 s IQDUMP monitor (`/tmp/c5_lo_probe/eunarrow_sync.log`,
+  ~40 packets expected) showed **no packet energy at 869.618 MHz** (bins 57–70,
+  1.1–1.2× noise floor) at fixed gain 40, LPF 8; AGC + LPF 4 (`eunarrow_agc.log`)
+  only amplified the ±3 MHz spurs without revealing a LoRa signal.
+- The provisional `868..1250 MHz` UI window has therefore been **reverted**;
+  sub-GHz remains unqualified. The band-0 calibration tables (`phy_freq_to_index`
+  index 0 for <5240 MHz) and the 400–5240 MHz PLL/VCO setup are designed for
+  2.4 GHz operation and cannot be assumed valid at sub-GHz.
+
+A future attempt would need to suppress the 3 MHz PLL reference spur (e.g. by
+changing the sub-GHz reference divider / charge-pump or PLL mode via a gated
+`libphy.a` or register patch) before sub-GHz sensitivity can be evaluated.
+
+## 13. Careful 2.1 GHz follow-up (contamination control, negative)
+
+After the empirical register/constant attempts, two artefacts had to be
+separated from real calibration convergence:
+
+- **Contaminated state:** raw analog writes to `0x61` (especially `0x61:00`,
+  boot value `0x1f`) can kill the receiver (`CAP16` std `1.00`, `0x63:11=0x00`)
+  or latch the PHY into `0x63:11=0xf0` with high noise (~22) across subsequent
+  `FREQEX` calls; `0x61:03/04` writes do not stick (masked readback `0x4d`/`0xbf`).
+  Any sweep that writes analog registers without a full PHY re-init between
+  candidates produces false "hits" from this latched state.
+- **Clean recovery protocol:** flash default sdr5 (full PHY calibration) →
+  verify `ROM cycles=1 app_main=1 crashes=0` + ACK → flash diagnostic harness
+  with `--after hard-reset`; erase `phy_init` (`0xf000, 0x1000`) only if boot
+  calibration was itself corrupted. Clean baseline: `FREQEX 2037` gives
+  `0x63:11=7f`, `0x63:27=00`; `FREQEX 2100` gives `0x63:11=ff`.
+- **Calibration retries and `VCAL`:** 10× `RCAL` at 2100 left `0x63:11=0xff`
+  every time. `VCAL 2100` (stock `phy_set_chanfreq` → `phy_vco_init_cal` →
+  `phy_restart_cal` → `phy_wait_rfpll_cal_end_new`) sets `0x63:11=0x4d`,
+  `0x63:27=0x6b` (boot intercept `phy_param[1056]=0x004d`, always the same
+  regardless of frequency), stable under later `RCAL`s — **but `CAP16` std
+  rises to 46–80 vs 2.8–7.2 on normal `FREQEX`** across 2037–2125
+  (`/tmp/c5_lo_probe/vcal_eval.log`). The non-`0xff` status is therefore a
+  forced wrong cap, not VCO lock.
+
+**Conclusion (unchanged):** no clean register sequence, calibration retry,
+init-cap hook, or boot-constant patch bridges 2038–2124 MHz without detuning
+the VCO. The gap remains excluded; Board A is left on default sdr5 with the
+VCO hook OFF.

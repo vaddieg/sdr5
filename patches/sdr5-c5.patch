@@ -11,18 +11,20 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..0dd55bf 100644
+index bb82010..ba575b0 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
-@@ -9,6 +9,7 @@ if(NOT IDF_TARGET IN_LIST esp_sdr_supported_targets)
+@@ -9,6 +9,9 @@ if(NOT IDF_TARGET IN_LIST esp_sdr_supported_targets)
  endif()
  
  option(SAMPLE_RATE_PROBE "Build volatile hardware sample-rate diagnostics (never package)" OFF)
 +option(SDR5_ENABLE_TX "Build sdr5 CW transmitter support" OFF)
++option(SDR5_C5_VCO_HACK "Experimental gated C5 VCO init-cap hook (default OFF)" OFF)
++set(SDR5_C5_VCO_HACK_MODE "8" CACHE STRING "VCO hack mode: 8=shift wrap, 3=cap-0x80")
  
  set(target_dir "targets/${IDF_TARGET}")
  set(target_includes "${target_dir}")
-@@ -18,7 +19,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
+@@ -18,7 +21,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
  endif()
  set(receiver "${target_dir}/receiver.c")
  set(sources "common/burst_serial.c" "common/burst_gpio.c" "common/burst_version.c" "common/spectrum_stats.c" "common/rx_recalibration.c" "common/rx_calibration_state.c")
@@ -31,7 +33,7 @@ index bb82010..0dd55bf 100644
  option(RING_PROBE "Build bounded experimental ring diagnostics (never package)" OFF)
  if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32c6")
      list(APPEND sources "common/ring_capture.c")
-@@ -65,10 +66,31 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
+@@ -65,10 +68,38 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
      list(APPEND sources "common/burst_gain_table.c")
  endif()
  
@@ -46,6 +48,9 @@ index bb82010..0dd55bf 100644
 +    if(SDR5_ENABLE_TX)
 +        list(APPEND sources "sdr5/sdr5_tx.c")
 +    endif()
++    if(SDR5_C5_VCO_HACK)
++        list(APPEND sources "sdr5/sdr5_vco_hack.c")
++    endif()
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -58,6 +63,10 @@ index bb82010..0dd55bf 100644
 +    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_SDR_SDR5=1)
 +    if(SDR5_ENABLE_TX)
 +        target_compile_definitions(${COMPONENT_LIB} PRIVATE SDR5_ENABLE_TX=1)
++    endif()
++    if(SDR5_C5_VCO_HACK)
++        target_compile_definitions(${COMPONENT_LIB} PRIVATE SDR5_C5_VCO_HACK_MODE=${SDR5_C5_VCO_HACK_MODE})
++        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=phy_get_vco_init_new" "-Wl,-u,__wrap_phy_get_vco_init_new")
 +    endif()
 +endif()
  
@@ -2855,24 +2864,34 @@ index 0000000..882870b
 +}
 diff --git a/main/sdr5/sdr5_bands.h b/main/sdr5/sdr5_bands.h
 new file mode 100644
-index 0000000..9692f82
+index 0000000..eb2e18e
 --- /dev/null
 +++ b/main/sdr5/sdr5_bands.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,25 @@
 +#pragma once
-+/* Characterised C5 RX windows used by the UI: 2140..2716 MHz and
-+ * 4734..5900 MHz. Tuning is allowed across 400..6000 MHz, but lock,
-+ * calibration, gain ladder and image rejection outside these windows are not
-+ * qualified. The grey frequency counter marks those readings as experimental
-+ * instead of blocking the tune or claiming a validated response.
++/* C5 RX windows used by the UI to distinguish the characterised front end from
++ * experimental tuning. Stage-1 band-0 expansion covers 1842..2037 and
++ * 2125..3000 MHz; 2038..2124 MHz, 1275..1675 MHz and sub-GHz (<1250 MHz) are
++ * excluded because of VCO-init capacitor wrap regions and receiver-generated
++ * PLL reference spurs around 433..950 MHz (see docs/C5-PHY.md, §8 and §12).
++ * Board A measurements with 50 ohm and antenna show PLL/calibration/gain/capture
++ * behaviour comparable to the former 2140..2716 MHz window in the supported
++ * segments. Tuning remains allowed across 400..6000 MHz regardless of this UI
++ * colour hint.
 + *
-+ * Optional TX is a separate development path; see sdr5_tx.c/sdr5_tx.h for its
-+ * measured behavior and safety constraints.
++ * Band 1 (native 5 GHz) remains 4734..5900 MHz; TX remains a separate
++ * development path (sdr5_tx.c/sdr5_tx.h).
 + */
 +#include <stdbool.h>
 +
 +static inline bool sdr5_band_supported(unsigned mhz) {
-+    return (mhz >= 2140u && mhz <= 2716u) || (mhz >= 4734u && mhz <= 5900u);
++    /* 2038..2124 MHz and 1275..1675 MHz are excluded: C5 VCO init cap wraps
++     * past 0xff at 2037/2038 and near 1250/1275, producing elevated noise
++     * floors (see docs/C5-PHY.md, §8 and §12). Below 1250 MHz the receiver
++     * shows strong LO-relative +/-3 MHz PLL spurs and failed to receive a real
++     * 869.618 MHz LoRa signal at 2 m distance, so sub-GHz is not qualified. */
++    return (mhz >= 1842u && mhz <= 2037u) || (mhz >= 2125u && mhz <= 3000u) ||
++           (mhz >= 4734u && mhz <= 5900u);
 +}
 diff --git a/main/sdr5/sdr5_battery.c b/main/sdr5/sdr5_battery.c
 new file mode 100644
@@ -4860,3 +4879,41 @@ index 0000000..6a15666
 + * is running, and like all keying it settles in about 2 s. */
 +void sdr5_tx_set_backoff(unsigned units);
 +unsigned sdr5_tx_backoff(void);
+diff --git a/main/sdr5/sdr5_vco_hack.c b/main/sdr5/sdr5_vco_hack.c
+new file mode 100644
+index 0000000..b8c80ce
+--- /dev/null
++++ b/main/sdr5/sdr5_vco_hack.c
+@@ -0,0 +1,32 @@
++/* Experimental, compile-time gated C5 VCO init-cap workaround.
++ *
++ * Only built when SDR5_C5_VCO_HACK=ON and tools/c5_phy_gate.py has verified
++ * the exact ESP-IDF commit and esp32c5/libphy.a SHA256. It wraps
++ * phy_get_vco_init_new() and returns the stock value unchanged for every
++ * frequency outside 2038..2124 MHz (boot/2412 MHz and 5 GHz are untouched).
++ *
++ * Inside 2038..2124 MHz the stock 8-bit init cap wraps past 0xff at 2037/2038
++ * and the hardware VCO cap search never converges (0x63:11 stays 0xff).
++ * Two selectable deltas (SDR5_C5_VCO_HACK_MODE):
++ *   8: evaluate the stock formula at freq+108 MHz (moves the wrap to ~1929)
++ *   3: subtract 0x80 from the wrapped cap
++ * Neither is a validated sensitivity fix; see docs/C5-PHY.md §11.
++ */
++#include <stdint.h>
++
++extern unsigned __real_phy_get_vco_init_new(unsigned freq);
++
++#ifndef SDR5_C5_VCO_HACK_MODE
++#define SDR5_C5_VCO_HACK_MODE 8
++#endif
++
++unsigned __wrap_phy_get_vco_init_new(unsigned freq) {
++    if (freq < 2038u || freq > 2124u) return __real_phy_get_vco_init_new(freq);
++#if SDR5_C5_VCO_HACK_MODE == 8
++    return __real_phy_get_vco_init_new(freq + 108u); /* K=2484 -> 2376 */
++#elif SDR5_C5_VCO_HACK_MODE == 3
++    return (__real_phy_get_vco_init_new(freq) - 128u) & 255u;
++#else
++    return __real_phy_get_vco_init_new(freq);
++#endif
++}
