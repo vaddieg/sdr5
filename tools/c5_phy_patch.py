@@ -4,18 +4,20 @@
 Target: phy_rfpll.o, .text.phy_wait_rfpll_cal_end_new+0x54
     addi a0,a0,-125  (f8350513)  ->  addi a0,a0,-255  (f0150513 / LE 130515f0)
 
-The convergence test computes (0x63:11 - 125) & 0xff and accepts 0..5,
-i.e. VCO cap-search codes 0x7d..0x82. In the 2038..2124 MHz gap 0x63:11
-saturates at 0xff and the wait exits immediately. Widening the accepted window
-to 0xff..0x04 keeps normal boot/2412 MHz codes (e.g. 0x62) on their original
-early-exit path while giving the saturated 0xff state up to 10 settling polls.
+The convergence test computes (0x63:11 - 125) & 0xff and rejects 0..5,
+i.e. VCO cap-search codes 0x7d..0x82; every other code, including 0xff,
+is accepted. In the 2038..2124 MHz gap 0x63:11 saturates at 0xff and the wait
+exits immediately. Changing -125 to -255 makes the test reject 0x00..0x04
+and 0xff instead, forcing the saturated state through settling polls. It also
+changes behavior for low-cap codes, so it is experimental and was rejected.
 
 Gates: exact ESP-IDF commit and exact unpatched libphy.a SHA256. Backs up the
 original archive as libphy.a.sdr5-orig; --revert restores it. Never touches
 "esp-sdr/". Experimental, OFF by default (see docs/C5-PHY.md §14).
 
 Payloads (--payload):
-  wait   : phy_rfpll.o .text.phy_wait_rfpll_cal_end_new+0x54 (rejected)
+  wait   : phy_rfpll.o .text.phy_wait_rfpll_cal_end_new+0x54
+           (-125 -> -255; reject 0x00..0x04 and 0xff; rejected experimentally)
   mask68 : phy_i2c.o .rodata.CSWTCH.81+0x0e, block 0x68 read-mask
            0x0008 -> 0x0000, to test host writability of 0x68:3 (coarse
            capacitor bank step).

@@ -30,9 +30,9 @@ command 1, register 11). For measured behavior see [C5-PHY.md](C5-PHY.md).
 | `0x65:0..4` | band-1 / 5 GHz analog bank; `0x65:2` = `ROM_CAL_TABLE[phy_freq_to_index(freq)]` |
 | `0x66`, `0x67` | ADC / RF front-end bias and rate registers |
 | `0x68:2/3` | **latched coarse VCO capacitor bank** (band 0); hard read-only from host |
-| `0x6a:0[7:4]` | PLL reference divider: 9 (`0x9f`) below 4000 MHz, 12 (`0xcf`) at/above 4000 |
+| `0x6a:0[7:4]` | **VCO band/regulator code**: stock 9 (`0x9f`) below 4000 MHz, 12 (`0xcf`) at/above 4000; not a general reference divider |
 | `0x6a:1` | `phy_band_i2c_set()` constant `0x7f` |
-| `0x600a001c[6:0]` | calibration-memory channel index (band 0 clamped to 83; band 1 wraps mod 128) |
+| `0x600a001c[6:0]` | calibration-memory selector; `phy_freq_chan_en_sw()` clamps band 0 to 83, while the active RFPLL path writes the low 7 bits directly |
 | `0x600a0020`, `0x600a0024/28`, `0x600a0030`, `0x600a0040` | calibration-memory read/stride/mode/data window |
 | `0x600a0434`, `0x600a0888`, `0x600a7848` | analog band-select MMIO bits (`phy_band_reg`) |
 | `0x6080e10[0..6]` | ROM calibration byte table indexed by `phy_freq_to_index(freq)` |
@@ -43,9 +43,11 @@ command 1, register 11). For measured behavior see [C5-PHY.md](C5-PHY.md).
 
 Descriptive names are used below instead of raw RISC-V register aliases (`a0..a5`,
 `s0..s10`, `t0..t6`): `freq_mhz`, `init_cap`, `fine_cap`, `coarse_bank_cap`,
-`degen_cap`, `sdm_word`, `refdiv`, `cap_trim`, `cal_index`, `loop_gain`,
+`degen_cap`, `sdm_word`, `vco_band_code`, `cap_trim`, `cal_index`, `loop_gain`,
 `loop_snr`, `search_polarity`, `coarse_cap_flag`, `phy_param`. Where the exact original identifier is
-unknown, the name describes the decoded function.
+unknown, the name describes the decoded function. Earlier text that calls the
+`0x6a` field a reference divider is superseded by the VCO band/regulator-code
+identification; broad sweeps of that field are unsafe.
 
 ## 1. Analog I²C primitives
 
@@ -169,21 +171,23 @@ void phy_wait_rfpll_cal_end_new(uint32_t freq_mhz) {
         phy_restart_cal();
         ets_delay_us(20);
         uint8_t fine_cap_margin = phy_chip_i2c_readReg(0x63, 11) - 125;
-        if ((uint8_t)fine_cap_margin > 5)   /* i.e. 0x63:11 >= 131 (0x83) */
-            return;                         /* "success" — NO upper bound! */
+        if ((uint8_t)fine_cap_margin > 5)
+            return;                         /* accept every code except 125..130 */
         search_polarity = !search_polarity; /* toggle hw search polarity */
     }
     phy_printf("error: pll_cal fail!!!\n");
 }
 ```
 
-**Key blind-spot mechanism:** success is *only* `0x63:11 >= 131`; there is **no
-check that `0x63:11 < 0xff`**. When the required capacitance exceeds what the
-8-bit fine cap + coarse bank can deliver, the search rails at `0xff` (max
-capacitance / lowest tunable frequency) and the driver declares success. This
-is exactly the observed behavior in 1250–1675, 2038–2129 and 4150–5174 MHz.
-Our earlier rejected `wait` patch only changed the lower threshold
-(`-125 -> -255`), which cannot create missing capacitance.
+**Key blind-spot mechanism:** the predicate accepts every code except
+`125..130` (`0x7d..0x82`); in particular, it accepts `0xff` and low codes as
+well as the usual mid/high codes. There is **no check that `0x63:11 < 0xff`**.
+When the required capacitance exceeds what the 8-bit fine cap + coarse bank can
+deliver, the search rails at `0xff` (max capacitance / lowest tunable
+frequency) and the driver declares success. This is exactly the observed
+behavior in 1250–1675, 2038–2129 and 4150–5174 MHz. The rejected `wait` patch
+changed `-125 -> -255`, moving the rejected set to `0x00..0x04` plus `0xff`;
+it cannot create missing capacitance.
 
 ## 7. `phy_vco_code_cal` (`phy_vco.o`) — 2-bit cap trim
 
@@ -446,7 +450,7 @@ Linker `--wrap` results (measured, 50 Ω, `/tmp/c5_lo_probe/`):
 
 | Region | Decoded cause |
 |---|---|
-| 2038–2129, 1250–1675, 4150–5174 | `phy_get_vco_init_new()` wraps mod 256 at band boundaries; required fine-cap code exceeds 255 (LC fits: +20.6 LSB at 2038; ~90+ at 1600; band-1 at 4734 needs ~254 but boot calibration settles only near 5175). `phy_wait_rfpll_cal_end_new()` accepts `0xff` as success (`>=131`, no upper limit), so saturation is silent. **Confirmed experimentally for 2038–2129 and 4150–5174 in §14.** |
+| 2038–2129, 1250–1675, 4150–5174 | `phy_get_vco_init_new()` wraps mod 256 at band boundaries; required fine-cap code exceeds 255 (LC fits: +20.6 LSB at 2038; ~90+ at 1600; band-1 at 4734 needs ~254 but boot calibration settles only near 5175). `phy_wait_rfpll_cal_end_new()` accepts `0xff` (and low codes) as success; only `125..130` are rejected, so saturation is silent. **Confirmed experimentally for 2038–2129 and 4150–5174 in §14.** |
 | 2750–2824 | `phy_freq_chan_en_sw()` caps band-0 calibration index at 83 (2483 MHz) and `phy_freq_mem_change_5g_` overwrites slot 83; `0x63:11` rails at `0x00` with coarse bank pinned at `0x32/0x7f`. |
 | 2825–4000 / >4000 | Active path uses `phy_set_channel_rfpll_freq_new` → `phy_set_rfpll_freq` + `phy_wait_rfpll_cal_end_new` (see §15); the `phy_freq_start_cal_5g_code()` loop-SNR check from §10 is dead-stripped on Board A. `0x63:12` is constant `0x60` and is **not** a coarse-bank readout. |
 | Above 6000 (6E, up to 7125) | Same cap-search path as 5 GHz, with `phy_ckgen_5g_cal()` ROM byte clamped to index 6 (`freq > 5835`); empirically converges cleanly to ~11500 MHz (§18 of C5-PHY.md). |
@@ -464,9 +468,9 @@ hook that **clamps `init_cap` to 0** instead of allowing the mod-256 wrap
 
 **Corrected interpretation (rejected; C5-PHY.md §20):** a fine 5 MHz sweep
 (`fine_clamp.log`) shows `0x63:11` stays **constant `0x7f` (127)** across both
-clamped windows while the SDM word advances; 127 is **below** the
-`phy_wait_rfpll_cal_end_new()` success threshold (`>= 131`), so the cap search
-never actually converges (10 retries, silent error print). The low CAP16 std
+clamped windows while the SDM word advances; 127 is inside the predicate's
+**excluded `125..130` window**, so the cap search never actually converges
+(10 retries, silent error print). The low CAP16 std
 was only a quiet 50 Ω ADC noise floor, **not PLL lock** — matching user
 observation that the spectrum stops moving with tuning. The hook was reverted.
 
@@ -542,3 +546,44 @@ missing coarse capacitance at the analog/calibration-memory level — and even
 that is bounded by the LC fits in C5-PHY.md §9/§13 showing the required
 capacitance exceeds the 8-bit fine cap. Board A restored to stock
 (`phy_init` erase + reflash, `verify_boot PASS`, `libphy.a` pristine).
+
+## 16. Memory selector and cap-memory follow-up (negative)
+
+The active `phy_set_channel_rfpll_freq_new()` selector logic reduces to:
+
+```c
+uint8_t sel = 83;
+if (!phy_param[42] && freq_mhz <= 2482)
+    sel = (freq_mhz - 2400) & 127;
+/* write sel to 0x600a001c[6:0], pulse bit 21, then clear it */
+```
+
+`phy_set_rf_freq_offset()` does not perform that selector update on the
+below-2482 MHz path. A diagnostic preload therefore tested the exact target
+selector and neighboring selectors before the offset tune. At 2100 MHz,
+selectors 21, 22, 84, 114, 0, 12, and 83 all produced `0x63:11=0xff`;
+analog-only mode with selector 84 did the same. This rules out selector
+preloading as a fix, not as a general statement about every possible memory
+layout.
+
+`phy_pll_cap_mem_update()` does contain this extraction:
+
+```c
+uint16_t cap9 = (word & 0xff) | ((word >> 4) & 0x100);
+```
+
+However, it is dead-stripped in the normal link and has no callers in the
+archive. `phy_read_rf_freq_mem()` uses address bits 7–14 and a 2-bit read
+selector, whereas `phy_freq_chan_en_sw()` uses the low index bits and bit 21;
+the two interfaces must not be conflated. Read-only inspection did not prove
+that bit 8 is usable capacitance. No cap-memory update or write was attempted.
+
+A final combined diagnostic used the existing gated `wait` binary patch (to
+reject `0xff`) plus an opt-in `--wrap=phy_get_tm7` polarity inversion. ELF
+inspection confirmed the wait loop calls the wrapper. At 2100 MHz it made four
+calls but remained `0xff`; at 4800 MHz inversion produced `0xdd`, while mode 0
+produced `0xfd`, with CAP16 std about 103 in both. The 2412 MHz control matched
+stock. The patch was reverted and the pristine library hash restored.
+
+See [C5-PHY.md §22](C5-PHY.md#22-analog-only-forced-band-and-memory-selector-paths-negative)
+for the measured results and restoration status.

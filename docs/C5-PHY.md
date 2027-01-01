@@ -7,12 +7,19 @@ can be ported to widen our RX tuning range. For reconstructed C code
 decoded from the pristine `libphy.a`, see [C5-PHY-DECODE.md](C5-PHY-DECODE.md).
 
 **Short answer:** the C6 trick is not portable as-is. C5 has a different PLL/LO
-architecture (48 MHz crystal, two reference-divider/multiplier bands, no
-writable `0x62:16:3` LO-divider bit). The front end responds to tuning commands
-across essentially the whole 400–6000 MHz range, but PLL lock, calibration,
-gain ladder, image rejection, and sensitivity are only qualified in **2140–2716
-MHz** and **4734–5900 MHz**. Any wider range must be established by a new
-calibration and measurement campaign, not by copying C6 register writes.
+architecture (48 MHz crystal, two band/multiplier regimes, no writable
+`0x62:16:3` LO-divider bit). The front end responds to tuning commands across
+essentially the whole 400–6000 MHz range. Current supported/UI windows are
+**1842–2037, 2130–2725, 2825–4148, and 5175–7125 MHz**; these are not a blanket
+sensitivity qualification, and 5925–7125 MHz remains 50 Ω register/noise-floor
+verified only. Older figures in this document are historical measurements.
+Any wider range must be established by a new calibration and measurement
+campaign, not by copying C6 register writes.
+
+**Terminology/safety correction:** `0x6a:0[7:4]` is a **VCO band/regulator
+code** (stock values 9 and 12), not a general reference-divider control. Earlier
+references to a “reference divider” are historical; do not repeat broad sweeps
+of this field. See §22 for the latest negative tuning-path results.
 
 ## Evidence classes
 
@@ -309,9 +316,10 @@ Disassembly of `phy_vco_init_cal()`, `phy_get_vco_init_new()`,
   0x00 → 0xff at 2037/2038 MHz.
 - VCO capacitor search is restarted by toggling `0x63:0` bit 0
   (`phy_restart_cal`), and `phy_wait_rfpll_cal_end_new()` polls read-only
-  `0x63:11` for the convergence window 125–130 (`0x7d–0x82`).
-- Board A (50 Ω): `0x63:11` is `0x7f` (converged) at 2037 MHz, then `0xff`
-  (no convergence) across 2038–2124 MHz; it only leaves `0xff` near 2130.
+  `0x63:11`, rejecting only the excluded window 125–130 (`0x7d–0x82`).
+- Board A (50 Ω): `0x63:11` is `0x7f` (in the excluded window) at 2037 MHz,
+  then `0xff` (accepted as success despite saturation) across 2038–2124 MHz;
+  it only leaves `0xff` near 2130.
 
 Repair attempts (diagnostic commands `VCAL`, `RCAL`, `LO`, logs
 `/tmp/c5_lo_probe/vcal_test.log`, `vco_bit7.log`, `vco_init_repair.log`,
@@ -414,7 +422,7 @@ no actual tuning init cap — the small A/B differences were noise.
 
 `--wrap=phy_set_freq_i2c_new` does intercept the cross-object call from
 `phy_rfpll.o`, and a clamped `init_cap=0x00` build was flashed for user testing,
-but the resulting `0x63:11=0x7f` is **below the convergence threshold 131**
+but the resulting `0x63:11=0x7f` is **inside the excluded 125–130 window**
 and does not represent PLL cap lock. The hook was reverted to the stock
 ineffective wrapper (`e0..e9`/`sdr5_vco_hack.c`, OFF by default); see §20.
 
@@ -871,9 +879,10 @@ Full C reconstructions and the hardware register map are in
 `libphy.a` disassembly and controlled Board A tests (50 Ω terminator, no
 `libphy.a` modification, no raw analog writes):
 
-1. `phy_wait_rfpll_cal_end_new()` declares cap-search success whenever
-   `(uint8_t)(0x63:11 - 125) > 5` (`0x63:11 >= 131`), with **no upper limit**.
-   Fine-cap saturation at `0xff` is therefore reported as convergence.
+1. `phy_wait_rfpll_cal_end_new()` accepts every code for which
+   `(uint8_t)(0x63:11 - 125) > 5`; equivalently, it rejects only `125..130`.
+   Fine-cap saturation at `0xff` and low codes are therefore reported as
+   convergence, with **no upper limit**.
    `0x63:12` is a constant `0x60` (fixed sanity flag, not a coarse-bank
    readout); the actual coarse bank is `0x68:2/3` (latched) and `0x63:11`.
 2. At `2037→2038` and `4148→4150`, `phy_get_vco_init_new()` wraps from `0x00`
@@ -911,9 +920,10 @@ confirms this:
   (e.g. `0x00fe0000` at 2040 → `0x01134000` at 2125; `0x00cd1c71` at 4150 →
   `0x013e71c7` at 5170) and the coarse bank `0x68:2/3` only wiggles between
   two settings (`0x0d/0x70 ↔ 0x0e/0x71`) in band 0.
-- `phy_wait_rfpll_cal_end_new()` requires `0x63:11 >= 131`; **127 never passes**.
-  The hardware cap search therefore runs all 10 retries and fails (its
-  `phy_printf("error: pll_cal fail!!!")` is silent in this build). The receiver
+- `phy_wait_rfpll_cal_end_new()` rejects `125..130`; **127 is in that excluded
+  window and never passes**. The hardware cap search therefore runs all 10
+  retries and fails (its `phy_printf("error: pll_cal fail!!!")` is silent in
+  this build). The receiver
   is not calibration-locked; the earlier low CAP16 std (2.9–4.0 at 50 Ω) was
   simply a quiet ADC noise floor from a terminated input, not evidence of PLL
   lock or tuned-frequency reception.
@@ -956,3 +966,30 @@ hookability map and analog write trace. Summary:
   coarse-capacity work; expected limited by the LC_cap model (§9/§13).
 - Board A restored to stock (`phy_init` erase + reflash, `verify_boot PASS`,
   `libphy.a` SHA unchanged).
+
+## 22. Analog-only, forced-band, and memory-selector paths (negative)
+
+These tests used the diagnostic harness, a 50 Ω terminator, and a fresh
+`phy_init` erase + diagnostic flash before each sequence. They are not shipped
+and are not evidence of RF sensitivity or PLL lock.
+
+| Path | Result |
+|---|---|
+| `phy_chip_set_chan_ana()` directly (analog-only) | 2412 MHz control: fine `0x61`, CAP16 std 4.70. 2100 and 2038 MHz: fine `0xff`, std 55.94 and 55.23. 4800 MHz reached fine `0xfe`, but std remained 93.94; repeated `RCAL` left `0xfe` and did not improve the capture (std 106.41). |
+| Good-base setup followed by analog-only tuning (`ANA2`) | 2400→2100/2038 still `0xff`; 5175→4800 reached `0xfe` with std 102.08; 5175→4150 still `0xff`. No recovery. |
+| Forced band flag at the upper gap | 4800 MHz with band 0 or 1: fine `0xfe`, std about 102; 4150 MHz with either flag: fine `0xff`, std about 98. No recovery. |
+| Calibration-memory selector preload | The active band-0 selector is `(freq - 2400) & 127` (default 83 outside that case). Preloading the target selector (2100 → 84), neighboring good selectors (2037 → 21, 2130 → 114), and 0/12/83 all left 2100 MHz at `0xff`. No memory contents were written; only channel-select pulses were used. |
+| `wait` rejection patch + opt-in `phy_get_tm7` polarity inversion | The wrapper was confirmed in the ELF and exercised retries. 2100 MHz remained `0xff` (4 calls); 4800 MHz produced `0xdd` with inversion and `0xfd` without it, but CAP16 std stayed about 103 in both. The 2412 MHz control matched stock registers. Rejected. |
+
+The apparently 9-bit value in `phy_pll_cap_mem_update()` is extracted as
+`(word & 0xff) | ((word >> 4) & 0x100)`, but that routine is dead-stripped in
+the normal Board-A link and has no archive caller. The generic memory-read
+and channel-select interfaces are distinct; the read-only inspection did not
+establish a usable extra capacitance bit. No memory-update/write experiment was
+performed.
+
+**Conclusion:** no safe stock-callable workaround was found for the blind
+zones. The remaining options require a validated hardware coarse-bank/capacitance
+solution or a tightly scoped, checksum/IDF-gated PHY patch. Do not repeat the
+broad `0x6a:0[7:4]` band/regulator-code sweep. Board A was restored to stock
+firmware and `verify_boot: PASS`; `libphy.a` remains pristine.
