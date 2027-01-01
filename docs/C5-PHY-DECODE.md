@@ -44,7 +44,7 @@ command 1, register 11). For measured behavior see [C5-PHY.md](C5-PHY.md).
 Descriptive names are used below instead of raw RISC-V register aliases (`a0..a5`,
 `s0..s10`, `t0..t6`): `freq_mhz`, `init_cap`, `fine_cap`, `coarse_bank_cap`,
 `degen_cap`, `sdm_word`, `refdiv`, `cap_trim`, `cal_index`, `loop_gain`,
-`loop_snr`, `search_polarity`, `phy_param`. Where the exact original identifier is
+`loop_snr`, `search_polarity`, `coarse_cap_flag`, `phy_param`. Where the exact original identifier is
 unknown, the name describes the decoded function.
 
 ## 1. Analog I²C primitives
@@ -53,7 +53,7 @@ unknown, the name describes the decoded function.
 /* phy_chip_i2c_writeReg(): ROM shim; remaps literal block 0x62 -> 0x65 on C5.
  * phy_get_i2c_read_mask_() supplies a 4-byte bitmask per block (0x62=0x0008,
  * 0x65=0x0400).  phy_param[0] holds the ROM PHY function table pointer;
- * ECO3 overrides live in phy_param[] at offsets 4..60 (see §10). */
+ * On ECO3 only, libphy overrides live at phy_param + 4..60 (see §12). */
 void phy_i2c_writeReg_Mask(uint8_t blk, uint8_t /*cmd*/, uint8_t reg,
                            uint8_t hi, uint8_t lo, uint8_t val) {
     uint8_t cur  = phy_chip_i2c_readReg(blk, 1, reg);
@@ -252,33 +252,33 @@ void phy_set_rfpll_freq(uint8_t pll_mode, uint32_t freq_mhz, uint32_t offset_khz
 
 ```c
 /* phy_freq_to_index(freq): selects the ROM calibration byte at 0x6080e10+idx */
-unsigned phy_freq_to_index(uint32_t f) {
-    if (f < 5240) return 0;
-    if (f < 5320) return 1;
-    if (f < 5560) return 2;
-    if (f < 5640) return 3;
-    if (f < 5755) return 4;
-    if (f <= 5835) return 5;
+unsigned phy_freq_to_index(uint32_t freq_mhz) {
+    if (freq_mhz < 5240) return 0;
+    if (freq_mhz < 5320) return 1;
+    if (freq_mhz < 5560) return 2;
+    if (freq_mhz < 5640) return 3;
+    if (freq_mhz < 5755) return 4;
+    if (freq_mhz <= 5835) return 5;
     return 6;                        /* beyond table: clamped / extrapolated */
 }
 
 /* phy_ckgen_5g_cal(): only for band-1 (freq >= 4001) */
-void phy_ckgen_5g_cal(uint32_t f) {
-    uint8_t idx = phy_freq_to_index(f);
-    uint8_t rom = *(const uint8_t *)(0x6080e10u + idx);
-    phy_chip_i2c_writeReg(0x65, 2, rom);   /* observed 0x65:2 steps */
+void phy_ckgen_5g_cal(uint32_t freq_mhz) {
+    uint8_t cal_index = phy_freq_to_index(freq_mhz);
+    uint8_t rom_cal_byte = *(const uint8_t *)(0x6080e10u + cal_index);
+    phy_chip_i2c_writeReg(0x65, 2, rom_cal_byte); /* observed 0x65:2 steps */
     phy_chip_i2c_writeReg(0x65, 1, 8);
     phy_chip_i2c_writeReg(0x65, 4, 13);
     ets_delay_us(20);
 }
 
 /* phy_rfpll_cal_index(freq, &byte): coarse SDM/cal selector */
-unsigned phy_rfpll_cal_index(uint32_t f, uint8_t *byte) {
-    if (f <= 3999) { *byte = 80; return 0; }
-    if (f <= 5284) { *byte = 80; return 2; }
-    if (f <= 5449) { *byte = 80; return 1; }
-    if (f <= 5774) { *byte = 64; return 0; }
-    *byte = 28; return 2;
+unsigned phy_rfpll_cal_index(uint32_t freq_mhz, uint8_t *cal_byte_out) {
+    if (freq_mhz <= 3999) { *cal_byte_out = 80; return 0; }
+    if (freq_mhz <= 5284) { *cal_byte_out = 80; return 2; }
+    if (freq_mhz <= 5449) { *cal_byte_out = 80; return 1; }
+    if (freq_mhz <= 5774) { *cal_byte_out = 64; return 0; }
+    *cal_byte_out = 28; return 2;
 }
 ```
 
