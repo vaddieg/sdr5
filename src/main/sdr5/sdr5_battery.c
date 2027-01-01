@@ -2,7 +2,7 @@
  *
  * Board A (XIAO): divider on GPIO6 (ADC1 ch5), gated by a TPS22916 load
  * switch (EN on GPIO26) — drive EN HIGH, then read GPIO6 = Vbatt / 2.
- * Board B (mini): divider on GPIO2 (ADC1 ch1), no load switch — always live.
+ * Board B (mini): divider on GPIO6 (ADC1 ch5), no load switch — always live.
  * Pin/switch come from sdr5_board.h (SDR5_BATT_SENSE_EN < 0 = no switch). */
 #include "sdr5_battery.h"
 
@@ -27,11 +27,30 @@ static const char *TAG = "sdr5_batt";
 static adc_oneshot_unit_handle_t s_unit;
 static adc_cali_handle_t s_cali;
 
+static void battery_sense_set(bool on) {
+    /* The mini board has a hardwired divider and no load-switch GPIO. */
+    if (SDR5_BATT_SENSE_EN >= 0) {
+        gpio_set_level(SDR5_BATT_SENSE_EN, on ? 1 : 0);
+    }
+}
+
+static void battery_release(void) {
+    if (s_cali) {
+        (void)adc_cali_delete_scheme_curve_fitting(s_cali);
+        s_cali = NULL;
+    }
+    if (s_unit) {
+        (void)adc_oneshot_del_unit(s_unit);
+        s_unit = NULL;
+    }
+}
+
 bool sdr5_battery_init(void) {
-    if (s_unit) return true;
+    if (s_unit && s_cali) return true;
+    battery_release();
     esp_log_level_set(TAG, ESP_LOG_INFO);
 
-    /* Enable the battery sense path (TPS22916 EN; absent on the mini board). */
+    /* Configure, but do not enable, the optional load switch. */
     if (SDR5_BATT_SENSE_EN >= 0) {
         gpio_config_t gc = {
             .pin_bit_mask = 1ULL << SDR5_BATT_SENSE_EN,
@@ -42,7 +61,7 @@ bool sdr5_battery_init(void) {
         };
         gpio_hold_dis(SDR5_BATT_SENSE_EN); /* released from a POWER OFF latch */
         if (gpio_config(&gc) != ESP_OK) return false;
-        gpio_set_level(SDR5_BATT_SENSE_EN, 1);
+        battery_sense_set(false);
     }
 
     adc_oneshot_unit_init_cfg_t ic = {
@@ -51,11 +70,11 @@ bool sdr5_battery_init(void) {
         .ulp_mode = ADC_ULP_MODE_DISABLE,
     };
     esp_err_t e = adc_oneshot_new_unit(&ic, &s_unit);
-    if (e != ESP_OK) { ESP_LOGE(TAG, "new_unit=%d", e); return false; }
+    if (e != ESP_OK) { ESP_LOGE(TAG, "new_unit=%d", e); goto fail; }
 
     adc_oneshot_chan_cfg_t cc = { .atten = BAT_ATTEN, .bitwidth = BAT_BITS };
     e = adc_oneshot_config_channel(s_unit, BAT_CHAN, &cc);
-    if (e != ESP_OK) { ESP_LOGE(TAG, "config_channel=%d", e); return false; }
+    if (e != ESP_OK) { ESP_LOGE(TAG, "config_channel=%d", e); goto fail; }
 
     adc_cali_curve_fitting_config_t lc = {
         .unit_id  = BAT_UNIT,
@@ -63,19 +82,24 @@ bool sdr5_battery_init(void) {
         .atten    = BAT_ATTEN,
         .bitwidth = BAT_BITS,
     };
-    if (adc_cali_create_scheme_curve_fitting(&lc, &s_cali) != ESP_OK) {
-        ESP_LOGE(TAG, "curve_fitting=%d", e);
-        return false;
-    }
+    e = adc_cali_create_scheme_curve_fitting(&lc, &s_cali);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "curve_fitting=%d", e); goto fail; }
+
     /* One sanity read (EN on, then off) to confirm the path works at boot. */
-    gpio_set_level(SDR5_BATT_SENSE_EN, 1);
-    vTaskDelay(pdMS_TO_TICKS(10)); /* let the sense path settle */
+    battery_sense_set(true);
+    if (SDR5_BATT_SENSE_EN >= 0) vTaskDelay(pdMS_TO_TICKS(10));
     int raw = 0, mv = 0;
-    adc_oneshot_read(s_unit, BAT_CHAN, &raw);
-    adc_oneshot_get_calibrated_result(s_unit, s_cali, BAT_CHAN, &mv);
-    gpio_set_level(SDR5_BATT_SENSE_EN, 0);
+    e = adc_oneshot_read(s_unit, BAT_CHAN, &raw);
+    if (e == ESP_OK) e = adc_oneshot_get_calibrated_result(s_unit, s_cali, BAT_CHAN, &mv);
+    battery_sense_set(false);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "read=%d", e); goto fail; }
     ESP_LOGI(TAG, "init ok; sense raw=%d sense=%dmV batt=%dmV", raw, mv, mv * BAT_DIVIDER);
     return true;
+
+fail:
+    battery_sense_set(false);
+    battery_release();
+    return false;
 }
 
 /* Power-off path: latch the sense switch OFF across deep sleep. A floating
@@ -90,14 +114,12 @@ void sdr5_battery_off(void) {
 
 int sdr5_battery_mv(void) {
     if (!s_unit || !s_cali) return 0;
-    /* The sense divider is gated by the TPS22916 (EN=GPIO26). Enable it just
-     * long enough to sample, then turn it off again so it draws no standby
-     * current when we're not measuring. */
-    gpio_set_level(SDR5_BATT_SENSE_EN, 1);
-    vTaskDelay(pdMS_TO_TICKS(5)); /* let the load switch connect */
+    /* Enable the optional load switch only while sampling. */
+    battery_sense_set(true);
+    if (SDR5_BATT_SENSE_EN >= 0) vTaskDelay(pdMS_TO_TICKS(5));
     int mv = 0;
     esp_err_t e = adc_oneshot_get_calibrated_result(s_unit, s_cali, BAT_CHAN, &mv);
-    gpio_set_level(SDR5_BATT_SENSE_EN, 0);
+    battery_sense_set(false);
     if (e != ESP_OK) { ESP_LOGE(TAG, "read=%d", e); return 0; }
     return mv * BAT_DIVIDER;
 }

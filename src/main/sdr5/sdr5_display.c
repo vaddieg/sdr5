@@ -220,7 +220,7 @@ void lcd_sleep(void) {
     vTaskDelay(pdMS_TO_TICKS(10));
     lcd_cmd(0x10, NULL, 0); /* SLEEPIN */
     vTaskDelay(pdMS_TO_TICKS(10));
-    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    ESP_ERROR_CHECK(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0));
     sleep_hold_pin(SDR5_BL, 0);
     sleep_hold_pin(SDR5_DISPLAY_CS, 1);
     sleep_hold_pin(SDR5_DISPLAY_DC, 0);

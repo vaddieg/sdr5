@@ -10,7 +10,7 @@ Phase 2 desktop app's parser.
     python3 tools/sdr5_sniff.py PORT -o capture.json        # save N frames
 
 Frame layout (little-endian):
-    'S5D1' | freq_hz u32 | span_hz u32 | n u16 | n * i16 dBFS | crc32 u32
+    'S5D1' | freq_khz u32 | span_khz u32 | n u16 | n * i16 dBFS | crc32 u32
 crc32 = zlib.crc32 over everything before it.
 """
 import argparse
@@ -21,7 +21,7 @@ import zlib
 
 
 def parse(buf: bytes):
-    """Return (freq_hz, span_hz, [db...]) for one frame at buf[0:], else None.
+    """Return (freq_khz, span_khz, [db...]) for one frame at buf[0:], else None.
     Consumes nothing: caller advances by the frame length returned."""
     if len(buf) < 14:
         return None
@@ -75,17 +75,19 @@ def main():
                     i = buf.find(b"S5D1", 1) if buf.startswith(b"S5D1") else buf.find(b"S5D1")
                     buf = buf[i:] if i >= 0 else b""
                     break
-                freq, span, dbs, size = r
+                freq_khz, span_khz, dbs, size = r
                 buf = buf[size:]
+                freq_mhz = freq_khz / 1000.0
+                span_mhz = span_khz / 1000.0
                 pk = max(dbs)
                 pk_x = dbs.index(pk)
-                pk_f = freq - span / 2 + span * pk_x / len(dbs)
+                pk_f_mhz = freq_mhz - span_mhz / 2 + span_mhz * pk_x / len(dbs)
                 age = time.time() - t0
-                print(f"\r{freq/1e6:8.3f} MHz  span {span/1e6:5.1f} MHz  "
-                      f"peak {pk:5d} dBFS @ {pk_f/1e6:8.3f} MHz  "
+                print(f"\r{freq_mhz:8.3f} MHz  span {span_mhz:5.1f} MHz  "
+                      f"peak {pk:5d} dBFS @ {pk_f_mhz:8.3f} MHz  "
                       f"floor ~{sorted(dbs)[len(dbs)//4]:4d}   {len(frames)} frames   ", end="")
                 if args.save and len(frames) < args.n:
-                    frames.append({"freq_hz": freq, "span_hz": span, "db": dbs, "t": age})
+                    frames.append({"freq_khz": freq_khz, "span_khz": span_khz, "db": dbs, "t": age})
                     if len(frames) == args.n:
                         with open(args.save, "w") as f:
                             json.dump(frames, f)

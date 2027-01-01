@@ -43,9 +43,12 @@
 #include "sdr5_scan.h"
 #include "sdr5_cell.h"
 #include "sdr5_stream.h"
+#include "sdr5_iq.h"
+#ifdef SDR5_ENABLE_TX
 #include "sdr5_tx.h"
 #include "sdr5_tx_iq.h"
 #include "sdr5_tx_lte.h"
+#endif
 #include "sdr5_bands.h"
 
 static const char *TAG = "sdr5";
@@ -88,9 +91,6 @@ static const char *TAG = "sdr5";
 #define GUARD_BASE_FRAMES 8   /* frames averaged into the per-bin baseline */
 #define DET_MAX_WIN     32    /* max rolling window for the K-in-window count */
 
-/* code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
- * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
- * the central 5 MHz, since the C5 dump engine has no 5 MS/s rate. */
 /* Spans are ordered ascending so the SPAN menu increases logically.
  * code = dump-engine sample rate, sr = that rate in MHz, span = the bandwidth
  * we actually display (<= sr). The 5 MHz option samples at 10 MS/s and shows
@@ -195,6 +195,7 @@ static const preset_t presets[] = {
     {5500, 3, "WIFI 100", "UNII-2 DFS", DET_RADAR},
     {5745, 3, "WIFI 149", "UNII-3", DET_WIDE},
     {5805, 3, "WIFI 161", "UNII-3 HI", DET_WIDE},
+    {6455, 4, "WIFI 6E 101", "6 GHZ PSC", DET_WIDE},
     {2402, 1, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
     {2426, 1, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
     {2480, 1, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
@@ -204,7 +205,8 @@ static const preset_t presets[] = {
     {2332, 3, "SIRIUSXM", "SAT RADIO, US", DET_NARROW},
     {2492, 1, "GLOBALSTAR", "SAT PHONE DL", DET_NARROW},
     {2405, 1, "QO-100 UP", "HAM SAT", DET_NARROW},
-    /* Sub-GHz (LoRa / ISM) — the C5 tunes to 100 MHz, so these work. */
+    /* Sub-GHz presets are experimental; the grey indicator marks frequencies
+     * outside the characterised RX windows instead of claiming they work. */
     {434, 2, "LORA 433", "EU 433 MHZ", DET_INTERMITTENT},
     {868, 2, "LORA 868", "EU 868 MHZ", DET_INTERMITTENT},
     {915, 3, "LORA 915", "US 902-928", DET_INTERMITTENT},
@@ -246,23 +248,24 @@ static const int lpf_values[] = {-1, 0, 4, 8, 12};
 typedef enum {
     ITEM_PRESETS,
     ITEM_SPAN,
+    ITEM_GAIN, /* keep gain next to span in the menu */
+    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_BW,
     ITEM_LPF,
     ITEM_DC,
-    ITEM_GAIN,
     ITEM_PEAK,
     ITEM_REF,
-    ITEM_BRIGHT,
-    ITEM_USB, /* enter USB mode: stop DSP, listen for host commands */
     ITEM_GUARD, /* guard the current freq+span for a steady signal */
     ITEM_DETECT, /* which detection pattern guard mode uses */
     ITEM_SCAN, /* Wi-Fi SSID scan: list nearby networks on the spectrum */
     ITEM_CELL, /* cellular (LTE) cell scan + decode (Board A only) */
-    ITEM_TX, /* CW test carrier (TX path, both boards, ~0 dBm conducted) */
-    ITEM_TXIQ, /* paced I/Q two-tone comb (step 2: a modulated test signal) */
-    ITEM_TXLTE, /* paced I/Q LTE sync burst (step 3: PSS+SSS, PCI 210) */
+#ifdef SDR5_ENABLE_TX
+    ITEM_TX,   /* CW test carrier (TX path, both boards) */
+    ITEM_TXIQ, /* paced I/Q comb and LTE sync burst */
+    ITEM_TXLTE,
+#endif
+    ITEM_BRIGHT,
     ITEM_SOUND,  /* buzzer on/off (encoder tick + detection chirp) */
-    ITEM_WF,     /* waterfall: FINE (16 seg/3) FAST (8/2) TURBO (8 seg/1-frame rows) */
     ITEM_USER, /* user preset slots (recall) - less frequent, at the bottom */
     ITEM_SAVE, /* save current settings to a slot */
     ITEM_SLEEP, /* deep-sleep power off; wake on button press (fresh boot) */
@@ -297,18 +300,17 @@ typedef struct {
     bool scan_have;            /* a completed scan's results should be drawn */
     bool scan_host;            /* the scan was host-driven -> reply over USB */
     /* Cellular (LTE) scan + decode (Board A only). Slow, UI frozen while running. */
-    bool cell_active;          /* a cellular scan is in progress */
-    int  cell_step;            /* current candidate index into cell_bands[] */
-    unsigned cell_freq;        /* 0 = walk cell_bands[], else probe only this MHz */
-    unsigned cell_gain;        /* PHY gain for the probe, 0 = module default */
-    int  cell_done;            /* number of candidates processed */
-    sdr5_cell_result_t cell_found[16]; /* cells found so far */
+    bool cell_active;
+    int  cell_step;
+    unsigned cell_freq;
+    unsigned cell_gain;
+    int  cell_done;
+    sdr5_cell_result_t cell_found[16];
     int  cell_nfound;
-    /* CW test carrier: TX owns the modem SRAM bank, so the capture stays frozen
-     * while it runs (the signal is meant to be seen on the other board). */
+    /* TX fields are inert in non-TX builds; tx_active() is false there. */
     bool tx_cw;
-    bool tx_iq;                  /* paced I/Q comb running */
-    uint32_t *iq_tab;            /* packed IQ10 words, allocated while TX IQ runs */
+    bool tx_iq;
+    uint32_t *iq_tab;
     unsigned iq_n;
     /* view */
     int ref_idx;
@@ -372,6 +374,11 @@ typedef struct {
 } app_t;
 
 static app_t *app;
+#ifdef SDR5_ENABLE_TX
+static bool tx_active(void) { return app->tx_cw || app->tx_iq; }
+#else
+#define tx_active() false
+#endif
 static int32_t *iq16;    /* FFT work buffer, 2*NFFT int32 */
 static int16_t *win16;   /* Q15 Hann window */
 static int16_t *win16_s; /* NFFT_SWEEP Hann window (sweep) */
@@ -396,6 +403,14 @@ static void text_add(int x, int y, int scale, uint16_t color, const char *s) {
 static int text_width(const char *s, int scale) {
     return (int)strlen(s) * FONT_ADVANCE * scale - scale;
 }
+
+/* Logical left margin for status text. The Mini's rounded corner needs an
+ * extra inset; the panel's CASET offset is applied separately by lcd_window(). */
+#ifdef CONFIG_SDR5_BOARD_MINI
+#define TEXT_X0 19
+#else
+#define TEXT_X0 4
+#endif
 
 /* Status-bar battery icon (defined after the colour table). */
 static void draw_batt_icon_row(int y, uint16_t *row);
@@ -425,7 +440,7 @@ static void text_render_row(int y, uint16_t *row) {
 /* ---------- colours ---------- */
 
 static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim,
-    c_warn, c_accent, c_chan, c_menu, c_menu_sel, c_batt_hi, c_batt_mid, c_batt_lo;
+    c_warn, c_accent, c_chan, c_cellular, c_menu, c_menu_sel, c_batt_hi, c_batt_mid, c_batt_lo;
 
 static void colours_init(void) {
     c_bg = lcd_rgb(0, 0, 0);
@@ -442,6 +457,7 @@ static void colours_init(void) {
     c_warn = lcd_rgb(255, 90, 60);
     c_accent = lcd_rgb(120, 200, 255);
     c_chan = lcd_rgb(140, 140, 220);
+    c_cellular = lcd_rgb(80, 160, 255);
     c_menu = lcd_rgb(12, 16, 26);
     c_menu_sel = lcd_rgb(30, 60, 110);
     c_batt_hi = lcd_rgb(70, 205, 95);   /* >50 %  */
@@ -534,15 +550,36 @@ static int freq_to_x(float mhz) {
     return x < 0 || x >= W ? -1 : (int)x;
 }
 
-/* 5 GHz Wi-Fi channel centers (20 MHz, UNII-1/2e/2/3). */
-static const int WIFI5_MHZ[] = {
-    5180, 5200, 5220, 5240,                             /* 36-48 (UNII-1) */
-    5260, 5280, 5300, 5320,                             /* 52-64 (UNII-2e) */
-    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640,     /* 100-124 (UNII-2) */
-    5660, 5680, 5700,                                   /* 132-140 */
-    5745, 5765, 5785, 5805, 5825                        /* 149-165 (UNII-3) */
+/* First integer tick strictly above lo, using mathematical floor division even
+ * when a wide sweep extends below 0 MHz. */
+static int first_tick_after(float lo, unsigned step) {
+    if (step == 0) return (int)floorf(lo) + 1;
+    int s = (int)step;
+    int v = (int)floorf(lo);
+    int q = v / s;
+    if (v < 0 && v % s != 0) q--;
+    return (q + 1) * s;
+}
+
+/* 5 GHz Wi-Fi channel numbers; sdr5_channel_freq() supplies their centres. */
+static const uint8_t WIFI5_CHANNELS[] = {
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128,
+    132, 136, 140,
+    149, 153, 157, 161, 165
 };
-#define WIFI5_COUNT (int)(sizeof(WIFI5_MHZ) / sizeof(WIFI5_MHZ[0]))
+#define WIFI5_COUNT (int)(sizeof(WIFI5_CHANNELS) / sizeof(WIFI5_CHANNELS[0]))
+
+/* 6 GHz (Wi-Fi 6E) channel marks: primary channel centers (PSC, 80 MHz
+ * apart) and intermediate channels. sdr5_channel6e_freq() gives the centers. */
+static const uint8_t WIFI6E_PSC[] = {
+    37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213, 229
+};
+static const uint8_t WIFI6E_MID[] = {
+    1, 45, 61, 77, 93, 109, 125, 141, 157, 173, 189, 205, 221, 233
+};
+#define WIFI6E_PSC_COUNT (int)(sizeof(WIFI6E_PSC) / sizeof(WIFI6E_PSC[0]))
+#define WIFI6E_MID_COUNT (int)(sizeof(WIFI6E_MID) / sizeof(WIFI6E_MID[0]))
 
 static void build_markers(void) {
     memset(app->marker, 0, sizeof(app->marker));
@@ -554,13 +591,25 @@ static void build_markers(void) {
             if (x >= 0) app->marker[x] = (ch == 1 || ch == 6 || ch == 11 || ch == 13) ? 2 : 1;
         }
     } else if (app->tuned_mhz >= 5000 && app->tuned_mhz < 6000) {
-        /* 5 GHz Wi-Fi channel marks (common channels ch 36/52/100/149/161 = major). */
+        /* Preserve the existing major/minor marker policy. */
         for (int i = 0; i < WIFI5_COUNT; i++) {
-            int f = WIFI5_MHZ[i];
+            int ch = WIFI5_CHANNELS[i];
+            int f = sdr5_channel_freq(ch);
             int x = freq_to_x((float)f);
-            if (x >= 0) app->marker[x] = (f == 5180 || f == 5200 || f == 5220 || f == 5240 ||
-                                          f == 5260 || f == 5500 || f == 5660 || f == 5745 ||
-                                          f == 5765 || f == 5785 || f == 5805) ? 2 : 1;
+            int major = (ch == 36 || ch == 40 || ch == 44 || ch == 48 ||
+                         ch == 52 || ch == 100 || ch == 132 || ch == 149 ||
+                         ch == 153 || ch == 157 || ch == 161);
+            if (x >= 0) app->marker[x] = major ? 2 : 1;
+        }
+    } else if (app->tuned_mhz >= 5900) {
+        /* 6 GHz PSC channels (major) plus intermediate channel marks. */
+        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
+            if (x >= 0) app->marker[x] = 2;
+        }
+        for (int i = 0; i < WIFI6E_MID_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_MID[i]));
+            if (x >= 0) app->marker[x] = 1;
         }
     }
     app->marker[W / 2] = 3;
@@ -569,9 +618,9 @@ static void build_markers(void) {
     if (step < 1) step = 1; /* keep step >= 1 (sub-4 MHz spans: no %0 / no spin) */
     unsigned minor = step / 2 ? step / 2 : 1;
     float lo = app->tuned_mhz - span / 2.0f;
-    for (unsigned f = ((unsigned)lo / minor + 1) * minor; f < lo + span; f += minor) {
-        int x = freq_to_x(f);
-        if (x >= 0) app->tick[x] = f % step == 0 ? 2 : 1;
+    for (int f = first_tick_after(lo, minor); f < lo + span; f += (int)minor) {
+        int x = freq_to_x((float)f);
+        if (x >= 0) app->tick[x] = f % (int)step == 0 ? 2 : 1;
     }
 }
 
@@ -635,19 +684,34 @@ static void fft32(int32_t *d, int N, const int32_t *re, const int32_t *im) {
             d[2 * j] = tr; d[2 * j + 1] = ti;
         }
     }
+    int step = N;
     for (int len = 2; len <= N; len <<= 1) {
         int half = len >> 1;
-        int step = N / len;
+        /* N and len are powers of two: shifting avoids a hardware divide. */
+        step >>= 1;
         for (int i = 0; i < N; i += len) {
-            for (int j = 0; j < half; j++) {
-                int a = i + j, b = a + half;
-                int32_t ar = d[2 * a], ai = d[2 * a + 1];
-                int32_t br = d[2 * b], bi = d[2 * b + 1];
+            int a = i, b = i + half;
+            int32_t ar = d[2 * a], ai = d[2 * a + 1];
+            int32_t br = d[2 * b], bi = d[2 * b + 1];
+            /* j=0 has twiddle 32767+0i.  Preserve the original multiply and
+             * arithmetic-shift rounding without doing the multiplies.  The
+             * windowed 10-bit input keeps these intermediate values bounded. */
+            int32_t tr = br - ((br + 32767) >> 15);
+            int32_t ti = bi - ((bi + 32767) >> 15);
+            d[2 * a] = ar + tr;
+            d[2 * a + 1] = ai + ti;
+            d[2 * b] = ar - tr;
+            d[2 * b + 1] = ai - ti;
+            for (int j = 1; j < half; j++) {
+                a = i + j;
+                b = a + half;
+                ar = d[2 * a]; ai = d[2 * a + 1];
+                br = d[2 * b]; bi = d[2 * b + 1];
                 int32_t wre = re[j * step], wim = im[j * step];
                 /* Q15 twiddle; int64 product so full-scale 10-bit input can't
                  * overflow (max bin ~ N*512, product ~ 32767*that). */
-                int32_t tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
-                int32_t ti = (int32_t)(((int64_t)wre * bi + (int64_t)wim * br) >> 15);
+                tr = (int32_t)(((int64_t)wre * br - (int64_t)wim * bi) >> 15);
+                ti = (int32_t)(((int64_t)wre * bi + (int64_t)wim * br) >> 15);
                 d[2 * a] = ar + tr;
                 d[2 * a + 1] = ai + ti;
                 d[2 * b] = ar - tr;
@@ -754,7 +818,7 @@ static void stitch_capture(int cc, int center, unsigned span) {
     }
 }
 
-static void sweep_pass(void) {
+static bool sweep_pass(void) {
     unsigned span = rates[app->rate_idx].span;
     unsigned sr = rates[app->rate_idx].sr;
     int half = (int)sr / 2;
@@ -762,6 +826,7 @@ static void sweep_pass(void) {
     int lo = (int)app->tuned_mhz - (int)span / 2;
     for (int x = 0; x < W; x++) app->col_db[x] = -200.0f; /* fresh max-hold */
     uint32_t cap_sum = 0;
+    bool ok = true;
     int64_t t0 = esp_timer_get_time();
     /* No calibration hold: every step tunes to a new center, and prepare_rx()
      * recalibrates the DC tables on each frequency change, so the floor stays
@@ -769,9 +834,12 @@ static void sweep_pass(void) {
      * single ~3 ms round (see sdr5_rx_dc_cal_band1 in rx_recalibration.c). */
     for (unsigned k = 0; k < n; k++) {
         int c = lo + half + (int)k * SWEEP_STEP;
-        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
-        if (c > 6000 - half) c = 6000 - half;
-        if (!sdr_tune(c)) continue;
+        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-7125 */
+        if (c > 7125 - half) c = 7125 - half;
+        if (!sdr_tune(c)) {
+            ok = false;
+            continue;
+        }
         vTaskDelay(pdMS_TO_TICKS(SWEEP_SETTLE_MS));
         const uint32_t *s = NULL;
         uint32_t us = 0;
@@ -779,28 +847,31 @@ static void sweep_pass(void) {
          * full SAMPLES: shrinks the radio capture and the DC/gain sum loop. */
         unsigned ncap = SWEEP_SEGS * cur_nfft();
         int64_t tc0 = esp_timer_get_time();
-        if (sdr_capture(ncap, rates[app->rate_idx].code, &s, &us) == SDR_OK) {
+        sdr_status_t st = sdr_capture(ncap, rates[app->rate_idx].code, &s, &us);
+        if (st == SDR_OK && s) {
             cap_sum += (uint32_t)(esp_timer_get_time() - tc0);
             app->capture_us = us;
             spectrum_from_samples(s, ncap); /* -> cap_db */
             stitch_capture(c, (int)app->tuned_mhz, span);
+        } else {
+            ok = false;
         }
     }
     /* Profiling: cap = sdr_capture total; dsp = the rest (tune+settle+FFT+stitch). */
     app->t_capture_us = cap_sum;
     app->t_dsp_us = (uint32_t)((esp_timer_get_time() - t0) - cap_sum);
+    return ok;
 }
 
 /* One display frame at the current rate: narrow spans capture once; sweep
- * spans stitch a whole pass. False if the (single) capture failed. */
+ * spans stitch a whole pass. False if any required capture fails. */
 static bool capture_frame(void) {
     if (rate_is_sweep()) {
-        sweep_pass();
-        return true;
+        return sweep_pass();
     }
     const uint32_t *s = NULL;
     uint32_t us = 0;
-    if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK)
+    if (sdr_capture(SAMPLES, rates[app->rate_idx].code, &s, &us) != SDR_OK || !s)
         return false;
     app->capture_us = us;
     spectrum_from_samples(s, SAMPLES);
@@ -988,10 +1059,8 @@ static void menu_text(void) {
         text_add(MENU_X0 + 6, MENU_Y0 + 4, 1, c_accent, "MENU");
         text_add(MENU_X1 - 6 - text_width("TURN  PRESS  HOLD BACK", 1), MENU_Y0 + 4, 1, c_dim, "TURN  PRESS  HOLD BACK");
         char item[48];
-        /* The item list is taller than the screen (20 lines in 17 rows), so it
-         * scrolls with menu_top like the preset and user-slot lists. A feature the
-         * current board cannot do stays listed as N/A instead of being skipped -
-         * that keeps the selection index equal to the drawn position. */
+        /* The item list scrolls with menu_top like the preset and user-slot
+         * lists. Unsupported board features remain visible as N/A. */
         for (int i = 0; i < MENU_LINES && app->menu_top + i < ITEM_COUNT; i++) {
             int it = app->menu_top + i;
             switch (it) {
@@ -1045,9 +1114,6 @@ static void menu_text(void) {
             case ITEM_BRIGHT:
                 snprintf(item, sizeof(item), "BRIGHTNESS: %u", bright_steps[app->bright_idx]);
                 break;
-            case ITEM_USB:
-                snprintf(item, sizeof(item), "USB MODE: %s", app->usb_mode ? "ON" : "OFF");
-                break;
             case ITEM_GUARD:
                 snprintf(item, sizeof(item), "GUARD MODE: %s", app->guard_mode ? "ON" : "OFF");
                 break;
@@ -1064,6 +1130,7 @@ static void menu_text(void) {
                 snprintf(item, sizeof(item), "CELLULAR SCAN");
 #endif
                 break;
+#ifdef SDR5_ENABLE_TX
             case ITEM_TX:
                 snprintf(item, sizeof(item), "TX CW TEST: %s", app->tx_cw ? "ON" : "OFF");
                 break;
@@ -1073,6 +1140,7 @@ static void menu_text(void) {
             case ITEM_TXLTE:
                 snprintf(item, sizeof(item), "TX LTE SYNC: %s", app->tx_iq ? "ON" : "OFF");
                 break;
+#endif
             case ITEM_SOUND:
                 snprintf(item, sizeof(item), "SOUND: %s", app->sound_on ? "ON" : "OFF");
                 break;
@@ -1096,17 +1164,12 @@ static void menu_text(void) {
 
 static void build_text(void) {
     char b[24];
-#ifdef CONFIG_SDR5_BOARD_MINI
-    const int fx = 19; /* clear the rounded corner of the 1.69" panel */
-#else
-    const int fx = 4;
-#endif
+    const int fx = TEXT_X0;
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
-    /* Grey while outside the characterised windows. The device does tune and
-     * measure there (the receiver reaches 400..6000 MHz), but the front-end
-     * response outside 2140..2716 / 4734..5900 MHz is undocumented, so the reading
-     * is marked as experimental instead of being refused. */
+    /* Tuning is allowed across 400..7125 MHz, but only these windows are
+     * characterised for useful RX. Outside them, mark the reading experimental
+     * instead of claiming a validated response or refusing the tune. */
     uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
     snprintf(b, sizeof(b), "%u", app->target_mhz);
     text_add(fx, 3, 2, fcol, b);
@@ -1144,12 +1207,10 @@ static void build_text(void) {
     else snprintf(b, sizeof(b), "LPF %d", lpf);
     text_add(156, 11, 1, c_text, b);
 
-    if (sdr_stream_enabled() && !app->tx_cw && !app->tx_iq)
+    if (sdr_stream_enabled() && !tx_active())
         text_add(208, 11, 1, c_chan, "STREAM");
-    else if (app->tx_iq)
-        text_add(208, 11, 1, c_warn, "TXIQ"); /* transmitting I/Q: capture frozen */
-    else if (app->tx_cw)
-        text_add(208, 11, 1, c_warn, "TXCW"); /* transmitting: capture is frozen */
+    else if (tx_active())
+        text_add(208, 11, 1, c_warn, "TX");
     else if (app->paused)
         text_add(208, 11, 1, c_warn, "PAUSED");
     else if (app->peak_hold)
@@ -1188,6 +1249,30 @@ static void build_text(void) {
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
         }
+    } else if (app->tuned_mhz >= 5900) {
+        /* 6 GHz PSC channel numbers (80 MHz apart) above the spectrum. */
+        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
+            if (x < 0 || x + 2 + 8 >= W) continue;
+            snprintf(b, sizeof(b), "%u", WIFI6E_PSC[i]);
+            text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
+        }
+    }
+    /* Annotate every LTE/5G preset along the same top-of-spectrum row as the
+     * Wi-Fi channel numbers.  They are annotations only: tuning and detection
+     * are unchanged.  Use compact names on the widest sweep, where N77/N78 are
+     * only about 25 pixels apart. */
+    for (int i = 0; i < PRESET_COUNT; i++) {
+        const char *name = presets[i].name;
+        const char *short_label;
+        if (strncmp(name, "LTE ", 4) == 0) short_label = name + 4;
+        else if (strncmp(name, "5G ", 3) == 0) short_label = name + 3;
+        else continue;
+        int x = freq_to_x((float)presets[i].mhz);
+        if (x < 0) continue;
+        const char *label = span_mhz() > 960 ? short_label : name;
+        if (x + 2 + text_width(label, 1) >= W) continue;
+        text_add(x + 2, SPEC_Y + 2, 1, c_cellular, label);
     }
     /* Detected Wi-Fi networks (from a SCAN): SSID at the exact X of each
      * network's channel frequency, within the current span. Labels are placed
@@ -1250,9 +1335,10 @@ static void build_text(void) {
     unsigned span = span_mhz(), step = span / 4;
     if (step < 1) step = 1; /* sub-4 MHz spans: step==0 would never advance (hang) */
     float lo = app->tuned_mhz - span / 2.0f;
-    for (unsigned f = ((unsigned)lo / step + 1) * step; f < lo + span; f += step) {
-        int x = freq_to_x(f);
-        snprintf(b, sizeof(b), "%u", f);
+    for (int f = first_tick_after(lo, step); f < lo + span; f += (int)step) {
+        if (f < 0) continue;
+        int x = freq_to_x((float)f);
+        snprintf(b, sizeof(b), "%d", f);
         int w = text_width(b, 1);
         if (x - w / 2 < 0 || x + w / 2 >= W) continue;
         text_add(x - w / 2, AXIS_Y + 3, 1, c_dim, b);
@@ -1359,24 +1445,44 @@ static void apply_gain(void) {
 
 /* ---------- user presets (8 slots, persisted in NVS) ---------- */
 
+static bool user_preset_valid(const user_preset_t *p) {
+    return p->mhz >= 400 && p->mhz <= 7125 &&
+           p->rate_idx >= 0 && p->rate_idx < (int)RATE_COUNT &&
+           p->bw_idx >= 0 && p->bw_idx < BW_COUNT &&
+           p->lpf_idx >= 0 && p->lpf_idx < LPF_COUNT &&
+           p->gain_idx <= GAIN_STEPS;
+}
+
 static void upres_load(void) {
     if (nvs_flash_init() != ESP_OK) return;
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
     size_t len = sizeof(app->up);
-    if (nvs_get_blob(h, "upresets", app->up, &len) != ESP_OK) memset(app->up, 0, sizeof(app->up));
+    esp_err_t e = nvs_get_blob(h, "upresets", app->up, &len);
+    if (e != ESP_OK || len != sizeof(app->up)) {
+        memset(app->up, 0, sizeof(app->up));
+    } else {
+        for (int i = 0; i < USER_SLOTS; i++) {
+            if (!user_preset_valid(&app->up[i])) memset(&app->up[i], 0, sizeof(app->up[i]));
+        }
+    }
     nvs_close(h);
 }
 
-static void upres_save(void) {
+static bool upres_save(void) {
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
         show_message("NVS ERR");
-        return;
+        return false;
     }
-    nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
-    nvs_commit(h);
+    esp_err_t e = nvs_set_blob(h, "upresets", app->up, sizeof(app->up));
+    if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    if (e != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
+    return true;
 }
 
 /* ---------- persisted settings (brightness + sound), NVS namespace "sdr5" ---------- */
@@ -1391,21 +1497,30 @@ static void settings_load(void) {
     nvs_handle_t h;
     if (nvs_open("sdr5", NVS_READONLY, &h) != ESP_OK) return;
     size_t len = sizeof(sdr5_settings_t);
-    sdr5_settings_t s;
-    if (nvs_get_blob(h, "settings", &s, &len) == ESP_OK && s.magic == 1) {
+    sdr5_settings_t s = {0};
+    esp_err_t e = nvs_get_blob(h, "settings", &s, &len);
+    if (e == ESP_OK && len == sizeof(s) && s.magic == 1) {
         if (s.bright_idx < BRIGHT_STEPS) app->bright_idx = s.bright_idx;
         app->sound_on = s.sound_on != 0;
     }
     nvs_close(h);
 }
 
-static void settings_save(void) {
+static bool settings_save(void) {
     nvs_handle_t h;
-    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open("sdr5", NVS_READWRITE, &h) != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
     sdr5_settings_t s = { 1, (uint8_t)app->bright_idx, app->sound_on ? 1 : 0, 0 };
-    nvs_set_blob(h, "settings", &s, sizeof(s));
-    nvs_commit(h);
+    esp_err_t e = nvs_set_blob(h, "settings", &s, sizeof(s));
+    if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    if (e != ESP_OK) {
+        show_message("NVS ERR");
+        return false;
+    }
+    return true;
 }
 
 static void capture_current(user_preset_t *p) {
@@ -1421,9 +1536,11 @@ static void capture_current(user_preset_t *p) {
 }
 
 static void apply_user_preset(const user_preset_t *p) {
-    /* Clamp: slots saved with a since-removed span (e.g. the old 1 MHz option)
-     * must not index past rates[]. */
-    app->rate_idx = (p->rate_idx < (int)RATE_COUNT) ? p->rate_idx : (int)RATE_COUNT - 1;
+    if (!user_preset_valid(p)) {
+        show_message("PRESET ERR");
+        return;
+    }
+    app->rate_idx = p->rate_idx;
     app->bw_idx = p->bw_idx;
     app->lpf_idx = p->lpf_idx;
     app->dc_notch = p->dc_notch;
@@ -1432,8 +1549,11 @@ static void apply_user_preset(const user_preset_t *p) {
     sdr_bandwidth(bw_values[app->bw_idx]);
     sdr_lpf(lpf_values[app->lpf_idx]);
     apply_gain();
+    if (!sdr_tune(p->mhz)) {
+        show_message("OUT OF RANGE");
+        return;
+    }
     app->tuned_mhz = app->target_mhz = p->mhz;
-    if (!sdr_tune(p->mhz)) show_message("OUT OF RANGE");
     for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
     build_markers();
     wf_clear();
@@ -1459,7 +1579,7 @@ static bool gain_has_max(void) {
 
 static void set_target(int mhz) {
     if (mhz < 400) mhz = 400;
-    if (mhz > 6000) mhz = 6000;
+    if (mhz > 7125) mhz = 7125;
     if ((unsigned)mhz != app->target_mhz) {
         app->target_mhz = (unsigned)mhz;
         app->last_freq_change_ms = now_ms();
@@ -1570,11 +1690,12 @@ static void set_guard_mode(bool on) {
 
 static void guard_screen_text(void) {
     char b[40];
+    const int fx = TEXT_X0;
     app->ntext = 0;
     /* status line: the guarded settings */
     snprintf(b, sizeof(b), "%u", app->target_mhz);
-    text_add(4, 3, 2, c_text, b);
-    text_add(4 + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
+    text_add(fx, 3, 2, c_text, b);
+    text_add(fx + text_width(b, 2) + 4, 10, 1, c_dim, "MHZ");
     char spb[8];
     snprintf(b, sizeof(b), "SPAN %s", span_str(span_mhz(), spb, sizeof(spb)));
     text_add(104, 2, 1, c_text, b);
@@ -1589,7 +1710,11 @@ static void guard_screen_text(void) {
     text_add(202, 2, 1, c_text, b);
 
     if (app->guard_detected) {
-        text_add(16, 82, 3, c_peak, "SIGNAL DETECTED!");
+        const char *msg = "SIGNAL DETECTED!";
+        int scale = 3;
+        while (scale > 1 && text_width(msg, scale) > W - 2*TEXT_X0) scale--;
+        int msg_w = text_width(msg, scale);
+        text_add((W - msg_w) / 2, 82 + (3 - scale)*3, scale, c_peak, msg);
         text_add(16, 128, 1, c_text, "PRESS BUTTON TO EXIT GUARD");
     } else {
         text_add(16, 78, 3, c_accent, "GUARDING...");
@@ -1638,7 +1763,7 @@ static void do_capture(void) {
     if (n < 1) n = 1;
     if (n > 1024) n = 1024;
     if (freq < 400) freq = 400;
-    if (freq > 6000) freq = 6000;
+    if (freq > 7125) freq = 7125;
     if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
 
     app->rate_idx = (int)span_idx;
@@ -1666,6 +1791,7 @@ static void do_capture(void) {
         }
         vTaskDelay(pdMS_TO_TICKS(3)); /* let the USB TX ring drain between frames */
     }
+    sdr_stream_enable(false); /* ACQUIRE is a bounded, one-shot burst */
     app->redraw_full = true; /* back to live display */
 }
 
@@ -1675,6 +1801,7 @@ static void do_capture(void) {
  * (a negated Q would put them below centre) and whether the word amplitudes reach
  * the DAC in the ratio we wrote. Rate 3 MS/s is the rate the LTE waveform will use
  * (an exact 15 kHz subcarrier spacing and 80 CPU cycles per sample at 240 MHz). */
+#ifdef SDR5_ENABLE_TX
 #define TXIQ_RATE      3000000u
 #define TXIQ_TONE1_KHZ 500  /* +0.5 MHz, the louder tone */
 #define TXIQ_TONE2_KHZ 1200 /* +1.2 MHz, the quieter tone */
@@ -1743,12 +1870,14 @@ static bool txiq_on(unsigned kind, unsigned khz, unsigned amp, int qval) {
     return true;
 }
 
+#endif /* SDR5_ENABLE_TX */
+
 static int apply_host_cmd(const sdr5_cmd_t *c) {
     ESP_LOGI(TAG, "D: host cmd id=0x%02x len=%u", c->id, c->len);
     switch (c->id) {
     case SDR5_CMD_SET_FREQ: {
         unsigned mhz = hcmd_u32(c, 0);
-        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
+        if (mhz < 400u || mhz > 7125u) return SDR5_ACK_ERR_RANGE;
         set_target((int)mhz);
         return SDR5_ACK_OK;
     }
@@ -1799,38 +1928,55 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+#ifdef SDR5_ENABLE_TX
     case SDR5_CMD_TXIQ:
-        /* Paced I/Q emission at the tuned centre. byte0 1=start 0=stop;
-         * byte1 waveform kind (0 comb, 1 analytic tone, 2 constant word);
-         * byte2..3 tone offset in kHz (u16 LE, kind 1); byte4 amplitude (kind 1)
-         * or I value (kind 2); byte5 Q value (kind 2, signed). Omitted bytes keep
-         * the defaults, which give the comb. */
-        if (hcmd_u8(c, 0) == 0) { if (app->tx_iq) txiq_off(); app->redraw_full = true; return SDR5_ACK_OK; }
-        if (!txiq_on(hcmd_u8(c, 1), hcmd_u16(c, 2), hcmd_u8(c, 4), (int)(int8_t)hcmd_u8(c, 5)))
+        if (hcmd_u8(c, 0) == 0) {
+            if (app->tx_iq) txiq_off();
+            app->redraw_full = true;
+            return SDR5_ACK_OK;
+        }
+        if (!txiq_on(hcmd_u8(c, 1), hcmd_u16(c, 2), hcmd_u8(c, 4),
+                     (int)(int8_t)hcmd_u8(c, 5)))
             return SDR5_ACK_ERR_RANGE;
         app->menu_open = false;
         app->redraw_full = true;
         return SDR5_ACK_OK;
     case SDR5_CMD_TXCW: {
-        /* CW test carrier at the current tuned frequency (byte0: 1 on, 0 off;
-         * optional byte1: attenuation in 0.25 dB units, 0 = keep current).
-         * The capture freezes while it runs - TX owns the modem SRAM bank. */
-        if (c->len >= 2 && hcmd_u8(c, 1) != 0) sdr5_tx_set_backoff(hcmd_u8(c, 1));
-        if (hcmd_u8(c, 0) != 0 && app->tx_iq) { sdr5_tx_iq_stop(); app->tx_iq = false;
-            if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; } }
-        if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0)) return SDR5_ACK_ERR_RANGE;
+        if (c->len >= 2 && hcmd_u8(c, 1) != 0)
+            sdr5_tx_set_backoff(hcmd_u8(c, 1));
+        if (hcmd_u8(c, 0) != 0 && app->tx_iq) {
+            sdr5_tx_iq_stop(); app->tx_iq = false;
+            if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
+        }
+        if (!sdr5_tx_cw(app->tuned_mhz, hcmd_u8(c, 0) != 0))
+            return SDR5_ACK_ERR_RANGE;
         app->tx_cw = sdr5_tx_cw_active();
         app->menu_open = false;
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
+#endif
+    case SDR5_CMD_IQDUMP: {
+        /* Raw RX-only IQ dump. Frequency is MHz on both command and S5IQ header. */
+        if (c->len < 6) return SDR5_ACK_ERR_PARAM;
+        unsigned mhz = hcmd_u32(c, 0);
+        unsigned n_ms = hcmd_u16(c, 4);
+        int lpf = c->len >= 7 ? (int)hcmd_u8(c, 6) - 1 : -2;
+        int gain = c->len >= 8 ? (int)hcmd_u8(c, 7) : 0;
+        int bw = c->len >= 9 ? (int)(int8_t)hcmd_u8(c, 8) : 0;
+        unsigned rate_code = c->len >= 10 ? hcmd_u8(c, 9) : SDR_RATE_10M;
+        if (mhz < 400u || mhz > 7125u || rate_code > SDR_RATE_10M)
+            return SDR5_ACK_ERR_RANGE;
+        if (n_ms == 0) return SDR5_ACK_ERR_PARAM;
+        if (n_ms > 400u) n_ms = 400u;
+        if (sdr5_iq_dump(mhz, n_ms, rate_code, bw, lpf, gain) != 0)
+            return SDR5_ACK_ERR_PARAM;
+        app->redraw_full = true;
+        return SDR5_ACK_OK;
+    }
 #ifndef CONFIG_SDR5_BOARD_MINI
     case SDR5_CMD_CELLULAR: {
-        /* Cellular (LTE) sync search. byte0: 1 start, 0 stop. Optional byte1..2:
-         * u16 LE centre MHz - when given, only that one frequency is probed (used
-         * to point the detector at a known signal), and byte3: PHY gain (0 = the
-         * module's default 40, 255 = AGC). Without a frequency it walks cell_bands[].
-         * Each candidate sends an "S5CE" result frame. Board A only. */
+        /* LTE sync/cell search; each candidate produces an S5CE result. */
         if (hcmd_u8(c, 0) == 0) {
             app->cell_active = false;
             app->cell_freq = 0;
@@ -1846,27 +1992,6 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         app->cell_freq = hcmd_u16(c, 1);
         app->cell_gain = hcmd_u8(c, 3);
         app->menu_open = false;
-        app->redraw_full = true;
-        return SDR5_ACK_OK;
-    }
-    case SDR5_CMD_IQDUMP: {
-        /* Development aid: capture raw IQ at the given frequency and stream it
-         * to the host (S5IQ header + IQ frames). args: freq_mhz u32, n_ms u16. */
-        unsigned mhz = hcmd_u32(c, 0);
-        unsigned n_ms = hcmd_u16(c, 4);
-        /* byte6 = lpf code (255=auto), byte7 = manual gain (0 = leave as-is). */
-        int lpf = (int)hcmd_u8(c, 6) - 1;
-        int gain = (int)hcmd_u8(c, 7);
-        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
-        if (n_ms < 20u) n_ms = 20u;
-        if (n_ms > 400u) n_ms = 400u;
-        sdr5_dbg("iqdump %u MHz %u ms lpf=%d gain=%d\n", mhz, n_ms, lpf, gain);
-        if (sdr5_cell_capture((unsigned)mhz, n_ms, 3 /* SDR_RATE_10M */, 0, lpf, gain) <= 0) /* bw=0 wide, like the display */
-            return SDR5_ACK_ERR_PARAM;
-        sdr5_dbg("iqdump captured\n");
-        app->redraw_full = true;
-        sdr5_iq_stream((unsigned)mhz * 1000u, (unsigned)sdr5_cell_rate_mhz() * 1000000u,
-                       sdr5_cell_nsamples(), sdr5_cell_iq());
         app->redraw_full = true;
         return SDR5_ACK_OK;
     }
@@ -1927,14 +2052,14 @@ static void handle_menu(encoder_t *e) {
         int slot = app->menu_sel;
         if (app->user_save) {
             capture_current(&app->up[slot]);
-            upres_save();
-            show_message("SAVED");
+            if (upres_save()) show_message("SAVED");
         } else if (app->up[slot].used) {
             apply_user_preset(&app->up[slot]);
             show_message("RECALLED");
         } else {
             show_message("EMPTY SLOT");
         }
+        app->menu_open = false;
         app->menu_user = false;
         app->menu_presets = false;
         app->redraw_full = true;
@@ -2019,10 +2144,6 @@ static void handle_menu(encoder_t *e) {
                 lcd_backlight_set(bright_steps[app->bright_idx]);
                 settings_save();
                 break;
-            case ITEM_USB:
-                set_usb_mode(!app->usb_mode);
-                app->menu_open = false;
-                break;
             case ITEM_GUARD:
                 app->menu_open = false;
                 set_guard_mode(!app->guard_mode);
@@ -2048,8 +2169,6 @@ static void handle_menu(encoder_t *e) {
 #ifdef CONFIG_SDR5_BOARD_MINI
                 show_message("CELL N/A HERE"); /* the cellular decode needs the XIAO */
 #else
-                /* Start the cellular scan; the main loop walks the band list and
-                 * decodes each (slow). The normal UI is frozen while it runs. */
                 app->menu_open = false;
                 app->cell_active = true;
                 app->cell_step = 0;
@@ -2058,10 +2177,9 @@ static void handle_menu(encoder_t *e) {
                 app->redraw_full = true;
 #endif
                 break;
+#ifdef SDR5_ENABLE_TX
             case ITEM_TX:
-                /* CW carrier at the tuned centre. TX owns the modem SRAM bank, so
-                 * the spectrum capture stops while it runs, and only one emitter
-                 * (CW or I/Q) is powered at a time. */
+                /* Only one emitter may run at a time. */
                 if (!app->tx_cw && app->tx_iq) {
                     sdr5_tx_iq_stop(); app->tx_iq = false;
                     if (app->iq_tab) { free(app->iq_tab); app->iq_tab = NULL; app->iq_n = 0; }
@@ -2077,11 +2195,9 @@ static void handle_menu(encoder_t *e) {
                 sdr5_buzzer_beep(app->tx_cw ? 1800 : 900, 40);
                 break;
             case ITEM_TXIQ:
-                /* Paced I/Q two-tone comb at the tuned centre (+0.5 MHz loud, +1.2
-                 * MHz quiet): passband, image and Q-sign checks on the other board. */
                 if (app->tx_iq) txiq_off();
                 else if (!txiq_on(0, 0, 0, 0)) {
-                    show_message("TX IQ FAILED"); /* tune failed or no room for the table */
+                    show_message("TX IQ FAILED");
                     break;
                 }
                 app->menu_open = false;
@@ -2090,9 +2206,6 @@ static void handle_menu(encoder_t *e) {
                 sdr5_buzzer_beep(app->tx_iq ? 2200 : 900, 40);
                 break;
             case ITEM_TXLTE:
-                /* LTE sync burst (PSS root u=34 + SSS NID1=70 -> PCI 210) from flash,
-                 * paced at 3 MS/s. The other board should decode PCI 210 with its
-                 * on-device detector. */
                 if (app->tx_iq) txiq_off();
                 else if (!txiq_on(3, 0, 0, 0)) {
                     show_message("TX LTE FAILED");
@@ -2103,6 +2216,7 @@ static void handle_menu(encoder_t *e) {
                 show_message(app->tx_iq ? "TX LTE ON" : "TX LTE OFF");
                 sdr5_buzzer_beep(app->tx_iq ? 2600 : 900, 40);
                 break;
+#endif
             case ITEM_SOUND:
                 app->sound_on = !app->sound_on;
                 sdr5_buzzer_set_enabled(app->sound_on);
@@ -2439,25 +2553,37 @@ void sdr5_app_run(void) {
         /* Retuning is held while an emitter runs: moving the LO mid-burst would drag
          * the emission away from the frequency the other board is watching. Stop the
          * emitter first, retune, then key again. */
-        if (!rate_is_sweep() && !app->tx_cw && !app->tx_iq) retune_if_due(e.net != 0);
+        if (!rate_is_sweep() && !tx_active()) retune_if_due(e.net != 0);
         bool wf_new = false;
         int64_t tp0 = esp_timer_get_time(), tp1 = tp0, tp2 = tp0;
         /* Hold sweep sampling while the menu is open: a pass takes 100-800 ms
          * and would make menu navigation clanky. The last frame stays up (the
          * else branch keeps fill_h/peak_px consistent with it). */
-        if (!app->paused && !app->tx_cw && !app->tx_iq && !(rate_is_sweep() && app->menu_open)) {
+        if (!app->paused && !tx_active() && !(rate_is_sweep() && app->menu_open)) {
             if (rate_is_sweep()) {
                 /* Retune to the user's target if it moved, then stitch a pass. */
+                bool retune_ok = true;
                 if (app->target_mhz != app->tuned_mhz) {
-                    app->tuned_mhz = app->target_mhz;
-                    sdr_tune(app->tuned_mhz);
-                    for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
-                    build_markers();
-                    vTaskDelay(pdMS_TO_TICKS(TUNE_SETTLE_MS));
+                    if (!sdr_tune(app->target_mhz)) {
+                        app->target_mhz = app->tuned_mhz;
+                        show_message("OUT OF RANGE");
+                        retune_ok = false;
+                    } else {
+                        app->tuned_mhz = app->target_mhz;
+                        for (int x = 0; x < W; x++) app->peak_db[x] = -200.0f;
+                        build_markers();
+                        vTaskDelay(pdMS_TO_TICKS(TUNE_SETTLE_MS));
+                    }
                 }
-                capture_frame();
-                update_scale();
-                wf_new = update_traces();
+                if (retune_ok) {
+                    if (capture_frame()) {
+                        update_scale();
+                        wf_new = update_traces();
+                    } else {
+                        app->capture_errors++;
+                        ESP_LOGW(TAG, "sweep capture failed");
+                    }
+                }
                 tp2 = esp_timer_get_time(); /* so t_draw_us measures draw only */
             } else {
                 const uint32_t *s = NULL;

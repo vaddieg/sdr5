@@ -34,6 +34,20 @@ def _command(cmd: int, args: bytes) -> bytes:
     return b"S5C1" + body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "little")
 
 
+def _ack_status(buf: bytearray, cmd: int):
+    """Return a valid ACK status for cmd, or None if it is incomplete/invalid."""
+    start = 0
+    while True:
+        i = buf.find(b"S5A1", start)
+        if i < 0 or len(buf) < i + 10:
+            return None
+        ack = bytes(buf[i:i + 10])
+        if (ack[4] == cmd and
+                (zlib.crc32(ack[4:6]) & 0xFFFFFFFF) == int.from_bytes(ack[6:10], "little")):
+            return ack[5]
+        start = i + 4
+
+
 def _scan_auth_str(auth: int) -> str:
     return {0: "OPEN", 1: "WEP", 2: "WPA", 3: "WPA2", 4: "WPA/WPA2", 5: "WPA2-ENT",
             6: "WPA3", 7: "WPA2/WPA3", 8: "WAPI", 9: "OWE", 10: "WPA3-192", 13: "DPP",
@@ -98,6 +112,7 @@ def _valid_frame(buf: bytearray, i: int):
     if (zlib.crc32(frame[:total - 4]) & 0xFFFFFFFF) != crc:
         return None
     spec = np.frombuffer(frame[14:14 + 2 * n], dtype="<i2").astype(np.int16)
+    # S5D1 frequency and span fields are kHz on the wire.
     freq_mhz = int.from_bytes(frame[4:8], "little") / 1000.0
     span_mhz = int.from_bytes(frame[8:12], "little") / 1000.0
     return freq_mhz, span_mhz, spec
@@ -165,10 +180,10 @@ class SdrLink:
                 self._ser.flush()
             except Exception:
                 return -1
-            buf = self._read_until(lambda b: b"S5A1" in b, wait)
-            i = buf.find(b"S5A1")
-            if i != -1 and i + 6 <= len(buf):
-                return buf[i + 5]
+            buf = self._read_until(lambda b: _ack_status(b, cmd) is not None, wait)
+            status = _ack_status(buf, cmd)
+            if status is not None:
+                return status
         return -1
 
     # ---- commands ----
@@ -238,15 +253,15 @@ class SdrLink:
               + (int(mhz) & 0xFFFFFFFF).to_bytes(4, "little") \
               + bytes([span_index & 0xFF, g & 0xFF])
         ser = self._ser
-        # Send the ACQUIRE a few times (device RX is delivered in clean windows);
-        # the ack and the frames all land in one shared buffer we drain below.
-        for _ in range(4):
-            try:
-                ser.write(_command(CMD_ACQUIRE, arg))
-                ser.flush()
-            except Exception:
-                return []
-            _t.sleep(0.06)
+        # ACQUIRE is one-shot. Never retry after a write or timeout: a lost ACK
+        # does not prove that the device did not start the capture, and a retry
+        # can start a second burst. Discard stale input before the single send.
+        try:
+            ser.reset_input_buffer()
+            ser.write(_command(CMD_ACQUIRE, arg))
+            ser.flush()
+        except Exception:
+            return []
         buf = bytearray()
         out = []
         deadline = _t.time() + (timeout or max(2.0, 0.12 * n_frames + 1.5))

@@ -3,6 +3,9 @@
 Wiring, project structure, the serial protocol, and the desktop app.
 See [README.md](../README.md) for the overview and quick start.
 
+Receiver PLL/LO architecture, calibration, and RX-range expansion notes:
+[C5-PHY.md](C5-PHY.md), [C5-PHY-DECODE.md](C5-PHY-DECODE.md).
+
 ## Component interconnection
 
 XIAO-C5 edge pins: `D0=GPIO1 D1=GPIO0 D2=GPIO25 D3=GPIO7 D4=GPIO23
@@ -42,7 +45,8 @@ A smaller sibling build from the same codebase, selected at build time (Kconfig
 | Flash | 8 MB | 4 MB |
 | PSRAM | 8 MB | none |
 | Display | ST7789V 2.4", 320×240 | ST7789V 1.69", **280×240** |
-| Battery sense | on-board divider, gated by TPS22916 | 2:1 divider (2×100k) on GPIO2, no load switch |
+| Battery sense | on-board divider, gated by TPS22916 | 2:1 divider (2×100k) on GPIO6, no load switch |
+| Charger / supply | Onboard Li-ion charge controller | TP4056 Li-ion charger module: 5 V input; feeds the C5 Mini 3V3 line through a Schottky diode |
 
 Build it with `./build.sh mini` (uses `sdkconfig.defaults.sdr5mini`, output in
 `esp-sdr/build-mini/`). Board A is the default (`./build.sh`).
@@ -59,7 +63,8 @@ Board data extracted from the schematic (`docs/c5mini.png`):
   deep-sleep wake is fine).
 - Same diplexer (LFD182G45) 2.4G/5G RF front end as the XIAO.
 - No PSRAM; **IO11/IO12 are not broken out** (encoder A/B must move).
-- Strapping pins on the C5: GPIO7/25/26/27/28 — avoid, so IO7 is unused.
+- Strapping pins on the C5: GPIO7/25/26/27/28. Board B uses IO7 only for the
+  validated encoder-B input; the other strapping pins remain unused by firmware.
 
 Board B pin map (as implemented in `src/main/sdr5/sdr5_board.h`). The 1.69"
 module's header is labelled `GND VCC SCL SDA RES DC CS BLK`; **`SCL` and `SDA`
@@ -80,8 +85,8 @@ larger panel — wire by function, not by name):
 | Buzzer | — | IO1 | kept: free pin, LEDC TIMER_1/CH_1 |
 | Battery sense | — | IO6 | ADC1_CH5 (same pin/channel as Board A, where it works); 2:1 divider (2×100k); no load switch. **IO2 (ADC1_CH1) was tried first and reads garbage (radio-dependent, far off a meter) — abandoned. Don't use IO2 for the sense.** |
 
-Unused/avoided: IO7 (strapping), IO13/IO14 (USB), IO23 (LED), IO28 (boot
-button), RXD/TXD (UART0).
+Unused/avoided by firmware: IO13/IO14 (USB), IO23 (LED), IO28 (boot button),
+RXD/TXD (UART0). IO7 is used for encoder B as documented above.
 
 ADC note: the C5's ADC1 lives on **GPIO1–GPIO6 only** (IO1=CH0 … IO6=CH5);
 GPIO0 is *not* an ADC pin on the C5 (unlike the C3).
@@ -160,12 +165,15 @@ the port; the desktop app resyncs on the magic).
 offset  size  field
 ------  ----  ---------------------------------------------------------
 0       4     magic "S5D1"
-4       4     centre frequency, Hz, little-endian u32
-8       4     span, Hz, little-endian u32
-12      2     number of bins (320), little-endian u16
+4       4     centre frequency, kHz, little-endian u32
+8       4     span, kHz, little-endian u32
+12      2     number of bins (W: 320 on XIAO, 280 on mini), little-endian u16
 14      2*n   bins, little-endian i16, dBFS (uncalibrated)
 ...     4     CRC32 (zlib/ROM crc32, init 0) over all preceding bytes
 ```
+
+S5D1 frequency and span fields are kHz. The separate S5IQ/S5ID raw-IQ protocol
+uses MHz for its frequency field and Hz for its rate field.
 
 ### Control (host → device)
 
@@ -189,17 +197,22 @@ ack     : "S5A1" | cmd u8 | status u8  | crc32 u32 LE     (0 ok, 1 unknown, 2 ra
   0x09  u8 cellular (1 = start the LTE sync search, 0 = stop), optional u16 LE
         centre MHz (0 = walk the band list), optional u8 PHY gain (0 = default 40,
         255 = AGC); every candidate answered with an S5CE frame
-  0x0B  u8 tx (1 = key the CW test carrier, 0 = stop) at the tuned centre,
-        u8 attenuation in 0.25 dB units (0 = keep the current level)
+  0x0A  u32 LE centre MHz, u16 LE duration ms, u8 LPF+1, u8 gain,
+        optional i8 analog BW MHz (omitted = wide), optional rate code
+  0x0B  u8 on/off, u8 attenuation (0.25 dB units; 0 = keep current)
+        -> toggle the development CW carrier (TX-enabled builds only)
   0x0C  u8 txiq (1 = start the paced I/Q signal, 0 = stop), u8 waveform
-        (0 = two-tone comb, 1 = single tone, 2 = constant word), u16 LE tone kHz,
-        u8 amplitude (or I for a constant word), i8 Q (constant word only)
+        (0 = two-tone comb, 1 = single tone, 2 = constant word, 3 = LTE sync),
+        u16 LE tone kHz, u8 amplitude/I, i8 Q (TX-enabled builds only)
 ```
 
 The device is idle (streaming off) until an ACQUIRE; it only receives commands
 while idle, so it never has to receive while streaming.
 
-### CW test carrier (TX, step 1)
+### CW test carrier (development only)
+
+Transmitter support is excluded from default release builds; use an explicit
+TX-enabled development build and short conducted tests with a 30–60 dB attenuator.
 
 `TXCW` (0x0B) keys the vendor tone generator at the currently tuned centre. The
 carrier level is the vendor attenuation in **0.25 dB units**: the default is
@@ -483,7 +496,24 @@ Result frame to the host, one per candidate searched:
 `0x09` with a MHz argument probes one centre frequency (the detector correlates
 baseband; see the wide search above for off-centre carriers), which is how the
 test burst is validated at a few MHz away.
+### Raw IQ dump (RX only)
 
+`IQDUMP` (0x0A) captures raw IQ through the normal receiver API and streams
+`S5IQ` (frequency MHz, rate Hz, int16-value count), `S5ID` data frames, and `S5IE`.
+The count is int16 I/Q values, two per complex sample. S5IQ/S5IE CRCs cover their
+payloads; S5ID CRC covers length plus payload. The host utility uses raw USB
+descriptors, enters USB mode, validates frames, and restores normal UI mode:
+
+```sh
+python3 tools/sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW] [--rate 80|40|20|10] [--wire]
+```
+
+`N_MS` is 1–400 ms and the default/rate-limited slowest rate is 10 MS/s.  The
+firmware streams each receiver snapshot in small frames, so it does not need a
+whole-capture PSRAM allocation and can be used on the mini board.  These are
+bounded snapshots, not a gapless RF stream.  The frequency is carried as u32 MHz,
+allowing the full 400–7125 MHz tuning range.  This is a development RX capture
+path, not an LTE network scanner.
 ### Wi-Fi SSID scan (device → host)
 
 `SCAN` (0x08) makes the device run a Wi-Fi scan and, when it lands, emit one
@@ -494,7 +524,8 @@ result frame:
        [ ssid_len u8 | ssid[ssid_len] | channel u8 | rssi i8 | auth u8 ]* | crc32
 ```
 
-`status` 0 = ok, 1 = failed. `auth` is the driver's `wifi_auth_mode_t`.
+`status` 0 = ok, 1 = failed; a successful scan with no APs returns status 0
+with count 0. `auth` is the driver's `wifi_auth_mode_t`.
 The scan temporarily hands the radio to the Wi-Fi driver (STA mode), then
 restores the SDR burst path. On-screen, networks in span are labelled at their
 frequency (red = open, yellow = WPA3, orange = WPA2/other) with RSSI + type.
@@ -548,8 +579,8 @@ Representative 2.4 GHz channel sets (5 GHz ranges also differ by country):
 | CN   | China      | 1–13             |
 | JP   | MIC        | 1–14             |
 
-Pick the code for the region you operate in. Note the C5 default ("01") only
-exposes 2.4 GHz ch 1–11; a real country code widens that.
+Pick the code for the region you operate in. The supplied build defaults to
+`"DE"` (2.4 GHz ch 1–13). The world-safe `"01"` mode exposes only ch 1–11.
 
 Phase 1 test tool (prints live readout, optionally saves frames):
 
@@ -563,7 +594,7 @@ python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
 `app/` — Python + PySide6 + pyqtgraph. The device is a live narrow‑span
 scanner; the app does what the device's CPU and memory can't:
 
-- **Whole‑band survey** — step across the band (default 400 MHz–6 GHz), max‑hold
+- **Whole‑band survey** — step across the band (default 400 MHz–7125 MHz), max‑hold
   every bin into one frequency grid, and show a **band‑occupancy map**:
   where the air is busy, how strong, and which service is likely (Wi‑Fi /
   cellular / GPS / LoRa). Range presets, step size, and frames‑per‑step are
@@ -578,8 +609,8 @@ The app drives the device in a **request/response** flow (no continuous
 streaming):
 
 1. On connect it sends `SET_USB` (0x07) to put the device in **USB mode** —
-   the live DSP stops and the device listens for commands. (You can do the same
-   from the device menu: **USB MODE**.)
+   the live DSP stops and the device listens for commands. Host tools manage
+   this mode automatically; a short button press returns to the live UI.
 2. **Capture** sends `ACQUIRE` (0x06) with the centre/span/gain and a frame
    count; the device retunes, captures that many spectrum frames and streams them
    back as `S5D1` records, then returns to its idle screen. An **auto** checkbox
@@ -588,8 +619,9 @@ streaming):
 Because the C5's USB‑Serial‑JTAG only delivers RX reliably when the device is
 not streaming, the device only ever *receives* while idle and *sends* only in
 the bounded ACQUIRE burst — so there's no full‑duplex contention. Commands are
-still sent with a few retries; if a capture comes back short, just Capture
-again. The device streams **power spectrum only** (dBFS), so the app
+still sent with retries where safe; ACQUIRE itself is sent only once because a
+lost ACK does not prove whether a capture started. If a capture comes back
+short, start a new Capture explicitly. The device streams **power spectrum only** (dBFS), so the app
 characterises what's present and how strong — it cannot decode SSIDs, cell
 IDs, modulation, or throughput.
 

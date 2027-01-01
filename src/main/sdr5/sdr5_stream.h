@@ -9,14 +9,14 @@
  *   offset  size  field
  *   ------  ----  ---------------------------------------------------------
  *   0       4     magic "S5D1"
- *   4       4     centre frequency, Hz, little-endian u32
- *   8       4     span, Hz, little-endian u32
+ *   4       4     centre frequency, kHz, little-endian u32
+ *   8       4     span, kHz, little-endian u32
  *   12      2     number of bins, little-endian u16
  *   14      2*n   bins, little-endian i16, dBFS (uncalibrated)
  *   ...     4     CRC32 (esp_rom_crc32_le, init 0) over all preceding bytes
  *
  * The desktop app should resync on the magic after any garbage (boot log,
- * reconnection). No host->device traffic is defined in Phase 1.
+ * reconnection). Host-to-device commands are defined in sdr5_control.h.
  */
 void sdr_stream_enable(bool on);
 bool sdr_stream_enabled(void);
@@ -31,12 +31,15 @@ void sdr5_scan_frame(uint8_t status);
  * status 0 = search ran, 1 = capture failed. */
 void sdr5_cell_frame(const sdr5_cell_result_t *r, uint8_t status);
 
-/* Stream a raw IQ buffer to the host (development aid): a S5IQ header
- * (freq Hz, sample rate Hz, n_samples), then the interleaved int16 I/Q in
- * 'IQ' frames until all samples are sent. */
-void sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, int n_samples,
-                   const int16_t *iq);
-
-/* Write a message straight to the USB console (the native Serial/JTAG port).
- * Reliable: bypasses the log component entirely. For diagnostics. */
+/* Diagnostic console output, bypassing the logging component. */
 void sdr5_dbg(const char *fmt, ...);
+
+/* Low-memory raw-word streaming for IQDUMP: begin a capture, stream receiver
+ * words in bounded chunks, then end it.  words uses the C5 32-bit I/-Q packing
+ * described in sdr5_rx.h.  The caller must not start another capture until end
+ * returns. */
+/* S5IQ header payload: centre frequency in MHz, sample rate in Hz, and the
+ * number of int16 I/Q values, each as a little-endian u32. */
+int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values);
+int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples);
+int sdr5_iq_stream_end(void);

@@ -22,12 +22,17 @@ static sdr5_scan_state_t s_state = SDR5_SCAN_IDLE;
 static sdr5_ap_t *s_aps = NULL; /* PSRAM-backed; allocated in sdr5_scan_start() */
 static int s_count = 0;
 static bool s_init = false;
-static bool s_host_reply = false; /* set by the app when a host asked for the scan */
 
 int sdr5_channel_freq(int ch) {
     if (ch >= 1 && ch <= 13) return 2407 + 5 * ch; /* 2412 .. 2472 */
     if (ch == 14) return 2484;                      /* Japan-only */
     if (ch >= 36 && ch <= 165) return 5000 + 5 * ch; /* 5 GHz: 5180 .. 5825 */
+    return 0;
+}
+
+int sdr5_channel6e_freq(int ch) {
+    /* IEEE 802.11be 6 GHz channels 1..233: 5955 .. 7115 MHz. */
+    if (ch >= 1 && ch <= 233) return 5950 + 5 * ch;
     return 0;
 }
 
@@ -72,8 +77,6 @@ uint16_t sdr5_scan_auth_color(int auth) {
     }
 }
 
-bool sdr5_scan_busy(void) { return s_state == SDR5_SCAN_RUNNING; }
-
 sdr5_scan_state_t sdr5_scan_state(void) { return s_state; }
 
 int sdr5_scan_count(void) {
@@ -86,11 +89,6 @@ bool sdr5_scan_ap(int i, sdr5_ap_t *out) {
     *out = s_aps[i];
     return true;
 }
-
-/* The app sets this before a host-driven scan so it can know whether to send
- * an S5S1 reply over USB when the scan lands. */
-void sdr5_scan_set_host(bool host) { s_host_reply = host; }
-bool sdr5_scan_host(void) { return s_host_reply; }
 
 /* Wi-Fi event handler (runs in the Wi-Fi task): copy the results into the
  * locked buffer and mark the scan done. No radio work here. */
@@ -109,35 +107,53 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
     uint16_t n = 0;
     esp_err_t en = esp_wifi_scan_get_ap_num(&n);
-    if (en != ESP_OK) n = 0;
+    if (en != ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_ERROR;
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    /* No APs is a successful scan, not a failed result retrieval.  In
+     * particular, do not call malloc(0) or treat a null result as an error. */
+    if (n == 0) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_DONE;
+        xSemaphoreGive(s_lock);
+        return;
+    }
     uint16_t want = (uint16_t)n < SDR5_SCAN_MAX ? (uint16_t)n : SDR5_SCAN_MAX;
 
     /* Heap buffer: wifi_ap_record_t is large, do not put it on a task stack.
      * get_ap_records() takes the max count in and returns the actual count,
      * and frees the driver's AP list, so it is called exactly once.
      *
-     * Allocate from PSRAM first. This build's internal heap is critically low
-     * (the Wi-Fi driver/PHY plus the SDR app consume most internal SRAM), and
-     * esp_wifi_scan_get_ap_records() needs an internal-RAM burst to hand the
-     * results back -- with the heap exhausted it returns ESP_FAIL even though
-     * the scan already found the networks. Keeping both this AP list and the
-     * persistent s_aps array (allocated in sdr5_scan_start()) in PSRAM leaves
-     * the internal heap headroom for that burst. get_ap_records() only
-     * CPU-copies the driver's cached results into this buffer (never a DMA
-     * target), so a PSRAM buffer is safe; fall back to internal with no PSRAM. */
+     * Allocate from PSRAM first to preserve internal heap headroom for the
+     * driver's result-copy burst; fall back to internal memory without PSRAM. */
     wifi_ap_record_t *recs = heap_caps_malloc((size_t)want * sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM);
     if (!recs)
         recs = heap_caps_malloc((size_t)want * sizeof(wifi_ap_record_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!recs) {
+        /* The driver still owns its scan list when no destination was given. */
+        (void)esp_wifi_clear_ap_list();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
+        s_state = SDR5_SCAN_ERROR;
+        xSemaphoreGive(s_lock);
+        return;
+    }
     uint16_t got = want; /* in-out: input = max APs the array holds, output = actual */
-    esp_err_t er = ESP_FAIL;
-    if (recs && want > 0) er = esp_wifi_scan_get_ap_records(&got, recs);
+    esp_err_t er = esp_wifi_scan_get_ap_records(&got, recs);
     if (er == ESP_OK) {
+        if (got > want) got = want; /* defensive: never read past the allocation */
         xSemaphoreTake(s_lock, portMAX_DELAY);
         uint16_t store = s_aps ? got : 0; /* never write through a NULL array */
         for (uint16_t i = 0; i < store && i < SDR5_SCAN_MAX; i++) {
             sdr5_ap_t *a = &s_aps[i];
-            int sl = (int)strlen((const char *)recs[i].ssid);
-            if (sl > 32) sl = 32;
+            /* wifi_ap_record_t.ssid is a fixed 32-byte field and need not be
+             * NUL-terminated.  Never strlen() beyond that field. */
+            int sl = (int)strnlen((const char *)recs[i].ssid, sizeof(recs[i].ssid));
             memcpy(a->ssid, (const char *)recs[i].ssid, (size_t)sl);
             a->ssid[sl] = 0;
             a->channel = recs[i].primary;
@@ -151,6 +167,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         xSemaphoreGive(s_lock);
     } else {
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_count = 0;
         s_state = SDR5_SCAN_ERROR;
         xSemaphoreGive(s_lock);
     }
@@ -217,7 +234,7 @@ bool sdr5_scan_start(void) {
     wifi_scan_config_t cfg = {
         .show_hidden = true,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .channel = 0, /* all channels (2.4 + 5 GHz) */
+        .channel = 0, /* all channels allowed by the configured country */
         .scan_time = {.active = {.min = 200, .max = 1000}},
     };
     esp_err_t e = esp_wifi_scan_start(&cfg, false);

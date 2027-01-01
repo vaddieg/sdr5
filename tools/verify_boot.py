@@ -4,8 +4,7 @@
 This replaces esptool's post-flash reset (hard-reset via the RTS pin), which has
 left Board A in a boot loop: after flashing, the board is left in the download
 bootloader (`--after no-reset`) and we reboot it the way that has always worked
-reliably — a pyserial DTR/RTS pulse, exactly the sequence lte_hw_test.py uses
-for Board B:
+reliably — the proven Board B pyserial DTR/RTS pulse:
 
     s.dtr = False; s.rts = True; sleep(0.1); s.rts = False
 
@@ -74,8 +73,10 @@ try:
     i = acc.find(b"S5A1")
     if i >= 0 and len(acc) >= i + 10:
         seg = acc[i:i + 10]
-        ok_ack = (zlib.crc32(seg[4:6]) & 0xFFFFFFFF) == int.from_bytes(seg[6:10], "little")
-        print(f"verify_boot: ACK {'valid' if ok_ack else 'BAD CRC'}")
+        crc_ok = (zlib.crc32(seg[4:6]) & 0xFFFFFFFF) == int.from_bytes(seg[6:10], "little")
+        ok_ack = crc_ok and seg[4] == 0x01 and seg[5] == 0
+        print(f"verify_boot: ACK {'valid' if ok_ack else 'invalid'} "
+              f"(cmd=0x{seg[4]:02x}, status={seg[5]}, crc_ok={crc_ok})")
     os.close(fd)
 except OSError as e:
     print(f"verify_boot: could not re-open port for ACK: {e}")

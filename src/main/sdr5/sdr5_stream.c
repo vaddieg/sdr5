@@ -1,19 +1,19 @@
 #include "sdr5_stream.h"
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "driver/usb_serial_jtag.h"
+#include "esp_err.h"
 #include "esp_rom_crc.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "sdr5_scan.h"
 #include "sdr5_cell.h"
 
-/* Reliable diagnostic print: goes straight to the USB console, no log component.
- * (esp_log level handling is flaky here, so diagnostics use this instead.) */
+/* Reliable diagnostic print directly to the USB console. */
 void sdr5_dbg(const char *fmt, ...) {
     char buf[160];
     va_list ap;
@@ -74,8 +74,12 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
     buf[len - 3] = (crc >> 8) & 255;
     buf[len - 2] = (crc >> 16) & 255;
     buf[len - 1] = (crc >> 24) & 255;
-    ssize_t w = write(STDOUT_FILENO, buf, len);
-    (void)w; /* backpressure/timeout handled by the console driver */
+    /* Use the USB Serial/JTAG driver directly (the same reliable path as the
+     * S5A1 ACK and S5S1 scan frames); write(STDOUT_FILENO) drops frames. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        usb_serial_jtag_write_bytes(buf, len, 50);
+        if (attempt < 2) esp_rom_delay_us(15000);
+    }
 }
 
 /* Wi-Fi SSID scan results: "S5S1" | status u8 | count u8 |
@@ -121,25 +125,20 @@ void sdr5_scan_frame(uint8_t status) {
         usb_serial_jtag_write_bytes(buf, o, 50);
         if (attempt < 2) esp_rom_delay_us(15000);
     }
-    // sdr5_dbg("scan_frame wrote %u bytes\n", (unsigned)o);
     free(buf);
 }
 
-/* Cellular decode result: "S5CE" | status u8 | freq u32 LE | pci i16 LE | nid1 i16 |
- * nid2 i16 | flags u8 (bit0 pss, bit1 sss, bit2 mib, bit3 plmn) | bw_rbs u8 |
- * mcc i16 | mnc i16 | crc32 LE over everything before the crc (same convention as
- * S5S1). status: 0 = capture + search ran, 1 = capture failed. Sent on the USB driver
- * directly with the 3-attempt repeat, because one-shot console writes were
- * intermittently dropped. */
+/* Cellular decode result: "S5CE" | status u8 | freq u32 LE | pci/nid1/nid2
+ * i16 LE | flags u8 | bw_rbs u8 | mcc/mnc i16 LE | crc32 LE. */
 void sdr5_cell_frame(const sdr5_cell_result_t *r, uint8_t status) {
     if (!usb_serial_jtag_is_connected() || !r) return;
-    uint8_t buf[28]; /* tag 4 + status 1 + freq 4 + pci/nid1/nid2 6 + flags 1 + bw 1
-                      * + mcc/mnc 4 + crc 4 = 25, rounded up */
+    uint8_t buf[28];
     size_t o = 0;
     buf[o++] = 'S'; buf[o++] = '5'; buf[o++] = 'C'; buf[o++] = 'E';
     buf[o++] = status;
     uint32_t f = r->freq_mhz;
-    buf[o++] = f & 255; buf[o++] = (f >> 8) & 255; buf[o++] = (f >> 16) & 255; buf[o++] = (f >> 24) & 255;
+    buf[o++] = f & 255; buf[o++] = (f >> 8) & 255;
+    buf[o++] = (f >> 16) & 255; buf[o++] = (f >> 24) & 255;
     int16_t v;
     v = (int16_t)r->pci;   buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
     v = (int16_t)r->nid1;  buf[o++] = v & 255; buf[o++] = (v >> 8) & 255;
@@ -159,50 +158,111 @@ void sdr5_cell_frame(const sdr5_cell_result_t *r, uint8_t status) {
 }
 
 /* ---- Raw IQ stream (development aid) ------------------------------------- */
-static void iq_send(uint8_t *buf, const char *magic, const uint8_t *payload, uint32_t len) {
-    memcpy(buf, magic, 4);
-    if (len && payload) memcpy(buf + 4, payload, len);
-    uint32_t crc = esp_rom_crc32_le(0, buf + 4, len);
-    memcpy(buf + 4 + len, &crc, 4);
-    usb_serial_jtag_write_bytes(buf, 8 + len, 40);
+static bool iq_write_frame(const uint8_t *buf, size_t len) {
+    /* Keep each driver write small.  A large S5ID write can time out even
+     * while the host is reading; short writes also work on the mini board.
+     * The write/wait below provides backpressure, so callers must not add a
+     * fixed delay per chunk: that would dominate IQDUMP time without helping
+     * USB flow control. */
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > 512) n = 512;
+        int w = usb_serial_jtag_write_bytes(buf + off, n, 500);
+        if (w <= 0 || (size_t)w > n) return false;
+        off += (size_t)w;
+    }
+    return usb_serial_jtag_wait_tx_done(1000) == ESP_OK;
 }
 
-void sdr5_iq_stream(unsigned freq_hz, unsigned rate_hz, int n_samples, const int16_t *iq) {
-    if (!iq || n_samples <= 0) return;
-    /* One heap buffer (the main task stack is only 8 KB -- no large stack
-     * arrays). Small chunks keep the frame size modest. */
-    const int chunk = 4096; /* samples per frame (8 KB) */
-    uint8_t *buf = malloc(4 + 2 + chunk * 2 + 4);
-    if (!buf) return;
+static bool iq_send(uint8_t *buf, const char magic[4],
+                    const uint8_t *payload, uint32_t len) {
+    if (len && !payload) return false;
+    memcpy(buf, magic, 4);
+    if (len) memcpy(buf + 4, payload, len);
+    uint32_t crc = esp_rom_crc32_le(0, buf + 4, len);
+    for (int i = 0; i < 4; i++) buf[4 + len + i] = (uint8_t)(crc >> (8 * i));
+    return iq_write_frame(buf, 8 + (size_t)len);
+}
 
-    /* Header. */
+/* Low-memory raw-word streaming.  The caller captures one RF snapshot at a
+ * time; these functions convert and send small frames without allocating a
+ * whole-capture buffer.  This is important on the mini board without PSRAM. */
+#define SDR5_IQ_CHUNK_SAMPLES 256u
+#define SDR5_IQ_CHUNK_VALUES  (SDR5_IQ_CHUNK_SAMPLES * 2u)
+static uint8_t iq_raw_buf[6 + SDR5_IQ_CHUNK_VALUES * 2 + 4];
+static bool iq_raw_active;
+static uint32_t iq_raw_remaining;
+
+static int16_t iq_s10(int v) {
+    v &= 0x3ff;
+    return (int16_t)((v ^ 0x200) - 0x200);
+}
+
+static void iq_put16(uint8_t *p, int16_t v) {
+    uint16_t u = (uint16_t)v;
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+}
+
+int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values) {
+    if (iq_raw_active || n_values == 0 || (n_values & 1) ||
+        !usb_serial_jtag_is_connected())
+        return -1;
+
+    /* S5IQ: frequency MHz, rate Hz, int16-value count (all u32 LE). */
     uint8_t h[12];
-    sdr5_dbg("iq_stream start n=%d buf=%p\n", n_samples, (void *)buf);
-    memcpy(&h[0], &freq_hz, 4);
-    memcpy(&h[4], &rate_hz, 4);
-    memcpy(&h[8], &n_samples, 4);
-    iq_send(buf, "S5IQ", h, 12);
-    sdr5_dbg("iq_stream header sent\n");
-
-    int frames = 0;
-    for (int off = 0; off < n_samples; off += chunk) {
-        int len = (n_samples - off < chunk) ? (n_samples - off) : chunk;
-        if (len & 1) len--;
-        if (len <= 0) { sdr5_dbg("iq loop break len=%d off=%d\n", len, off); break; }
-        memcpy(buf, "S5ID", 4); /* per-frame magic */
-        buf[4] = (uint8_t)(len & 0xff); buf[5] = (uint8_t)(len >> 8);
-        memcpy(buf + 6, iq + off, (size_t)len * 2);
-        uint32_t crc = esp_rom_crc32_le(0, buf + 4, 2 + (uint32_t)len * 2);
-        memcpy(buf + 6 + len * 2, &crc, 4);
-        uint32_t total = 8 + 2 + (uint32_t)len * 2;
-        int w = usb_serial_jtag_write_bytes(buf, total, 500);
-        if (off == 0) sdr5_dbg("iq f0 write returned %d of %d\n", w, (int)total);
-        usb_serial_jtag_wait_tx_done(1000);
-        frames++;
-        vTaskDelay(pdMS_TO_TICKS(5));
+    for (int i = 0; i < 4; i++) {
+        h[i] = (uint8_t)(freq_mhz >> (8 * i));
+        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
+        h[8 + i] = (uint8_t)(n_values >> (8 * i));
     }
-    sdr5_dbg("iq_stream done frames=%d\n", frames);
-    /* End marker. */
-    iq_send(buf, "S5IE", NULL, 0);
-    free(buf);
+    iq_raw_active = true;
+    iq_raw_remaining = n_values;
+    if (!iq_send(iq_raw_buf, "S5IQ", h, sizeof(h))) {
+        iq_raw_active = false;
+        iq_raw_remaining = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples) {
+    if (!iq_raw_active || !words || n_samples == 0 ||
+        n_samples > iq_raw_remaining / 2)
+        return -1;
+
+    while (n_samples) {
+        unsigned chunk = n_samples > SDR5_IQ_CHUNK_SAMPLES
+                       ? SDR5_IQ_CHUNK_SAMPLES : n_samples;
+        uint32_t len = chunk * 2; /* int16 values */
+        uint32_t payload = len * 2;
+        memcpy(iq_raw_buf, "S5ID", 4);
+        iq_raw_buf[4] = (uint8_t)len;
+        iq_raw_buf[5] = (uint8_t)(len >> 8);
+        for (unsigned j = 0; j < chunk; j++) {
+            uint32_t w = words[j];
+            iq_put16(iq_raw_buf + 6 + 4 * j,
+                     iq_s10((int)(w & 0x3ff)));
+            /* The receiver field is -Q; restore captured I/Q convention. */
+            iq_put16(iq_raw_buf + 6 + 4 * j + 2,
+                     (int16_t)(-iq_s10((int)((w >> 10) & 0x3ff))));
+        }
+        uint32_t crc = esp_rom_crc32_le(0, iq_raw_buf + 4, 2 + payload);
+        for (int i = 0; i < 4; i++)
+            iq_raw_buf[6 + payload + i] = (uint8_t)(crc >> (8 * i));
+        if (!iq_write_frame(iq_raw_buf, 10 + payload)) return -1;
+        words += chunk;
+        n_samples -= chunk;
+        iq_raw_remaining -= len;
+    }
+    return 0;
+}
+
+int sdr5_iq_stream_end(void) {
+    if (!iq_raw_active) return -1;
+    bool ok = iq_send(iq_raw_buf, "S5IE", NULL, 0);
+    iq_raw_active = false;
+    iq_raw_remaining = 0;
+    return ok ? 0 : -1;
 }

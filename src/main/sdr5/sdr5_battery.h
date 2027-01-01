@@ -1,9 +1,9 @@
 #pragma once
 #include <stdbool.h>
 
-/* Battery level via the board's fixed 2:1 divider (XIAO: GPIO6/ADC1 ch5,
- * behind a TPS22916 load switch; mini: GPIO2/ADC1 ch1, direct). No extra
- * hardware needed — the divider is already on the board.
+/* Battery level via the board's fixed 2:1 divider (both boards: GPIO6/ADC1
+ * ch5; XIAO has a TPS22916 load switch, mini is direct). No extra hardware
+ * needed — the divider is already on the board.
  *
  * Call sdr5_battery_init() once at startup. Returns false if the ADC can't be
  * brought up (in which case the battery APIs report "unknown"). */

@@ -14,8 +14,8 @@
 #include <stdint.h>
 
 /* Most APs kept from one scan. Board A has PSRAM and headroom; Board B is
- * no-PSRAM, so it keeps a smaller buffer. The S5S1 frame carries up to 255
- * (count is a u8), so this is the only real limit. */
+ * no-PSRAM, so it keeps a smaller buffer. The S5S1 wire count is a u8 (255
+ * maximum), while these board buffers deliberately use smaller limits. */
 #ifdef CONFIG_SDR5_BOARD_MINI
 #define SDR5_SCAN_MAX 32
 #else
@@ -41,21 +41,23 @@ typedef enum {
 /* Register the Wi-Fi scan-done handler. Call once, after esp_wifi_start(). */
 void sdr5_scan_init(void);
 
-/* Start an asynchronous active scan of all channels. Returns false if a scan
- * is already running (or the Wi-Fi stack rejected the start). */
+/* Start an asynchronous active scan of all channels allowed by the configured
+ * regulatory domain. Returns false if a scan is already running (or the Wi-Fi
+ * stack rejected the start). */
 bool sdr5_scan_start(void);
 
 /* Current state. */
 sdr5_scan_state_t sdr5_scan_state(void);
-bool sdr5_scan_busy(void); /* true while a scan is in flight */
 
 /* Valid once the state is SDR5_SCAN_DONE: how many APs were found, and per-AP
  * accessors (ap() returns false for an out-of-range index). */
 int sdr5_scan_count(void);
 bool sdr5_scan_ap(int i, sdr5_ap_t *out);
 
-/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band. */
+/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band.
+ * sdr5_channel6e_freq() uses the 6 GHz numbering (1..233, 5955..7115 MHz). */
 int sdr5_channel_freq(int ch);
+int sdr5_channel6e_freq(int ch);
 
 /* Short human label for a wifi_auth_mode_t value (the encryption type). */
 const char *sdr5_scan_auth_str(int auth);
