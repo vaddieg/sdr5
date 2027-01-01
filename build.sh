@@ -19,9 +19,8 @@
 #
 # Optional experimental C5 VCO init-cap hook (docs/C5-PHY.md §11):
 #   SDR5_C5_VCO_HACK=1 ./build.sh xiao
-# Gated on exact ESP-IDF commit and libphy.a SHA256; clamps wrapped init cap in
-# 2038..2129 and 4150..5174 MHz (MODE=0; 1/2 select one window). No files in
-# ESP-IDF or esp-sdr/ are modified. See docs/C5-PHY.md §19 for boundary hazard.
+# Gated on exact ESP-IDF commit and libphy.a SHA256; affects 2038..2124 MHz
+# only. No files in ESP-IDF or esp-sdr/ are modified.
 #
 # Optional experimental checksum-gated libphy.a patches (§14):
 #   SDR5_C5_PHY_WAIT_PATCH=1 ./build.sh xiao   (cap-search window, rejected)
@@ -142,7 +141,7 @@ idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
     -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;../$SDR5_DEFAULTS" \
     -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" -DSDR5_C5_VCO_HACK="$PHY_HACK" \
-    -DSDR5_C5_VCO_HACK_MODE="${SDR5_C5_VCO_HACK_MODE:-0}" build
+    -DSDR5_C5_VCO_HACK_MODE="${SDR5_C5_VCO_HACK_MODE:-8}" build
 
 if [ -n "$PHY_PATCH_PAYLOAD" ]; then
     "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR" --revert

@@ -410,27 +410,13 @@ effect and the hook is OFF in default builds.
 intercept the intra-object call inside `phy_i2c.o`, so modes 8/3 above changed
 no actual tuning init cap — the small A/B differences were noise.
 
-### Effective gated init-cap clamp ( opt-in, OFF by default )
+### Clamp hook trial — rejected (see §20)
 
-`src/main/sdr5/sdr5_vco_hack.c` now wraps `phy_set_freq_i2c_new()` via
-`-Wl,--wrap=phy_set_freq_i2c_new -Wl,-u,__wrap_phy_set_freq_i2c_new` (the
-cross-object call from `phy_rfpll.o` is intercepted) and reproduces the five
-stock analog writes with `init_cap = 0x00` inside the wrap-induced gaps:
-
-- `SDR5_C5_VCO_HACK=1 ./build.sh xiao flash PORT` — IDF-commit + `libphy.a`
-  SHA256 gated (`tools/c5_phy_gate.py`), `libphy.a` stays pristine.
-- `SDR5_C5_VCO_HACK_MODE`: `0` (default when enabled) clamps both
-  **2038–2129** and **4150–5174 MHz**; `1` clamps only 2038–2129; `2` only
-  4150–5174. All other frequencies (boot/2412, 5 GHz, 6E) call
-  `__real_phy_set_freq_i2c_new()` unchanged.
-- Verified on Board A (clamp flash, 50 Ω): boot/ACK PASS, `ACQUIRE` returns
-  CRC-valid `S5D1` frames at 2100, 4500, 4800 and 2412 MHz.
-- **Boundary hazard:** leaving a clamped window directly into stock wrapped
-  init at 2130/5175 MHz can latch the low coarse bank (`0x63:11=0xff` even at
-  2412 MHz). Recovery without power cycle: erase `phy_init`
-  (`esptool erase-region 0xf000 0x1000`) and reflash stock firmware.
-  Known-tone sensitivity/PLL lock margin in the clamped windows remain
-  unvalidated; see [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §12–§14.
+`--wrap=phy_set_freq_i2c_new` does intercept the cross-object call from
+`phy_rfpll.o`, and a clamped `init_cap=0x00` build was flashed for user testing,
+but the resulting `0x63:11=0x7f` is **below the convergence threshold 131**
+and does not represent PLL cap lock. The hook was reverted to the stock
+ineffective wrapper (`e0..e9`/`sdr5_vco_hack.c`, OFF by default); see §20.
 
 ## 12. Stage-2 sub-GHz expansion (868..1250 MHz, experimental)
 
@@ -893,10 +879,10 @@ Full C reconstructions and the hardware register map are in
 2. At `2037→2038` and `4148→4150`, `phy_get_vco_init_new()` wraps from `0x00`
    to `0xff`, forcing the hardware coarse bank into its low extreme
    (`0x68:2/3=0x06/0x65` in band 0; low bank in band 1) and causing
-   `0x63:11=0xff` with CAP16 std ~100 (4150–4800). Clamping the init cap to
-   `0x00` in those windows via a **temporary compile-time wrapper around
-   `phy_set_freq_i2c_new()`** (a cross-object call that `--wrap` does reach)
-   restores convergence:
+   `0x63:11=0xff` with CAP16 std ~100 (4150–4800). A **temporary compile-time
+   wrapper around `phy_set_freq_i2c_new()`** (a cross-object call that `--wrap`
+   does reach) clamping `init_cap` to `0x00` produced a quiet 50 Ω noise floor
+   (initially mistaken for convergence; see §20 for the corrected result):
 
 | Window | Stock (`0x63:11`, std) | Clamp `init_cap=0` (`0x63:11`, std) |
 |---|---|---|
@@ -912,3 +898,34 @@ validation. Clean software-only recovery (verified repeatedly, no power cycle):
 restoring exact stock baseline (`2412: 0x63:11=0x61, 0x63:27=0x83,
 0x68:2/3=0x0d/76`). Board A is left on default sdr5 firmware with pristine
 `libphy.a` (`verify_boot PASS`).
+
+## 20. Clamp experiment rejected — quiet noise floor is not PLL lock
+
+User feedback while sweeping the clamped windows: *cap value and resulting RX
+frequency appear stuck; the spectrum shape stops moving as the tune frequency
+changes.* A fine 5 MHz sweep with clamp enabled (`/tmp/c5_lo_probe/fine_clamp.log`)
+confirms this:
+
+- `0x63:11` stays **constant `0x7f` (127)** across 2040–2125 and 4150–5170,
+  while the PLL SDM word `0x63:2..5` does advance with frequency
+  (e.g. `0x00fe0000` at 2040 → `0x01134000` at 2125; `0x00cd1c71` at 4150 →
+  `0x013e71c7` at 5170) and the coarse bank `0x68:2/3` only wiggles between
+  two settings (`0x0d/0x70 ↔ 0x0e/0x71`) in band 0.
+- `phy_wait_rfpll_cal_end_new()` requires `0x63:11 >= 131`; **127 never passes**.
+  The hardware cap search therefore runs all 10 retries and fails (its
+  `phy_printf("error: pll_cal fail!!!")` is silent in this build). The receiver
+  is not calibration-locked; the earlier low CAP16 std (2.9–4.0 at 50 Ω) was
+  simply a quiet ADC noise floor from a terminated input, not evidence of PLL
+  lock or tuned-frequency reception.
+
+**Conclusion:** clamping the init cap does **not** unlock these blind spots;
+the clamp hook was reverted and stock firmware restored
+(`verify_boot PASS`, `libphy.a` pristine, `phy_init` erased and regenerated).
+The fundamental issue remains the 8-bit fine-cap/code and coarse-bank limit:
+`phy_wait_rfpll_cal_end_new()` accepts `0xff` as success without detecting
+saturation, and no init-cap constant or single register bit can supply the
+missing coarse capacitance. Any future attempt must prove genuine PLL
+convergence (`0x63:11` in the valid 131..254 range, ideally near mid-scale and
+**tracking** frequency) plus known-tone LO accuracy, not just a quiet 50 Ω
+noise floor. See [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §14 for the corrected
+interpretation.

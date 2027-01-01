@@ -454,17 +454,17 @@ hook that **clamps `init_cap` to 0** instead of allowing the mod-256 wrap
 | 2038–2129 | `0x63:11=0xff`, `0x63:27` wraps `0xff→0xe1`, `0x68:2/3=06/65`, CAP std 2.9–4.3 | `0x63:11=0x7f`, `0x63:27=0x00`, `0x68:2/3=0x0d–0x11/0x70–0x71`, CAP std 2.4–7.7 |
 | 4150–5174 | `0x63:11=0xff` (4150–4800) then `0xd2→0xaf`, CAP std 8–106 | `0x63:11=0x7f`, `0x63:27=0x00`, CAP std **2.9–4.0** across the full 1025 MHz |
 
-**Interpretation:** both gaps are caused by the init-cap wrap forcing the
-VCO coarse bank to the wrong extreme; preventing the wrap restores fine-cap
-convergence and a quiet 50 Ω noise floor without touching `libphy.a`.
+**Corrected interpretation (rejected; C5-PHY.md §20):** a fine 5 MHz sweep
+(`fine_clamp.log`) shows `0x63:11` stays **constant `0x7f` (127)** across both
+clamped windows while the SDM word advances; 127 is **below** the
+`phy_wait_rfpll_cal_end_new()` success threshold (`>= 131`), so the cap search
+never actually converges (10 retries, silent error print). The low CAP16 std
+was only a quiet 50 Ω ADC noise floor, **not PLL lock** — matching user
+observation that the spectrum stops moving with tuning. The hook was reverted.
 
-**Boundary hazard (why this is not shipped):** transitioning from clamped
-(init=0, high coarse bank) back to stock wrapped init (`0xe1` at 2130, `0xaa`
-at 5175) latches the low coarse bank (`06/65`) and leaves `0x63:11=0xff`
-even at 2412 — no tuning command or `RCAL` clears it. A deployable fix must
-handle these boundary transitions (e.g. a smooth init-cap ramp or a
-two-stage calibration); further work is needed and no known-tone sensitivity
-check has been performed on the clamped states.
+**Boundary hazard:** transitioning from clamped (init=0, high coarse bank)
+back to stock wrapped init (`0xe1` at 2130, `0xaa` at 5175) can also latch the
+low coarse bank (`06/65`) and leave `0x63:11=0xff` even at 2412.
 
 **Clean recovery protocol (no power cycle needed):**
 ```sh
