@@ -12,6 +12,7 @@ import numpy as np
 sys.path.insert(0, "tools")
 import gen_lte_tx as G
 import gen_cell_tables as C
+import sib1_phy_sim as S
 
 TW = "src/main/sdr5/sdr5_cell_tw.h"
 RX_MHZ = 10
@@ -25,22 +26,34 @@ def parse(name):
 
 
 def build_block():
-    starts, cps = G.slot_layout()
-    sss = G.with_cp(G.scale(G.ofdm(G.values_by_k(G.sss_values(G.NID1, G.NID2))), G.AMP), cps[5])
-    pss = G.with_cp(G.scale(G.ofdm(G.values_by_k(G.pss_values())), G.AMP), cps[6])
-    block = [(0, 0)] * G.BLOCK
-    for i, v in enumerate(sss):
-        block[starts[5] + i] = v
-    for i, v in enumerate(pss):
-        block[starts[6] + i] = v
-    return block, starts[5], starts[6]
+    """Build the current generator's sync-only 40 ms test waveform."""
+    block = np.zeros(G.BLOCK, dtype=np.complex128)
+    root = C.ROOTS[2 - G.NID2]
+    sss_pos = pss_pos = None
+    for frame in range(G.NFRAMES):
+        for subframe in (0, 5):
+            for symbol, values in (
+                    (5, C.sss_values(G.NID1, G.NID2, sub5=(subframe == 5))),
+                    (6, C.pss_values(root))):
+                sym = S.ofdm_symbol(S.values_by_k(values), peak=G.AMP)
+                cp = G.SLOT_CPS[symbol]
+                sym_cp = np.concatenate([sym[-cp:], sym])
+                pos = (frame * 10 + subframe) * G.SUBFRAME \
+                    + (symbol // 7) * G.SLOT + G.SLOT_STARTS[symbol]
+                block[pos:pos + len(sym_cp)] = sym_cp
+                if frame == 0 and subframe == 0:
+                    if symbol == 5:
+                        sss_pos = G.SLOT_STARTS[symbol] + cp
+                    else:
+                        pss_pos = G.SLOT_STARTS[symbol] + cp
+    return block, sss_pos, pss_pos
 
 
 def rx_buffer(block, n):
     """Zero-order hold 3 -> 10 Msps; Q stored negated exactly as sdr5_cell.c does."""
     idx = (np.arange(n) * 3) // 10 % len(block)
-    iv = np.array([v[0] for v in block], dtype=np.float64)[idx]
-    qv = -np.array([v[1] for v in block], dtype=np.float64)[idx]
+    iv = np.array([v.real for v in block], dtype=np.float64)[idx]
+    qv = -np.array([v.imag for v in block], dtype=np.float64)[idx]
     return np.stack([iv, qv], axis=1)
 
 
@@ -75,7 +88,7 @@ def search(zr, zi, re, im, lo, hi, stride, fn=None):
 
 def main():
     block, sss_pos, pss_pos = build_block()
-    peak = max(max(abs(a), abs(b)) for a, b in block)
+    peak = max(max(abs(v.real), abs(v.imag)) for v in block)
     print(f"TX burst: SSS at {sss_pos}, PSS at {pss_pos} (slot boundary "
           f"{pss_pos + G.CP_SHORT + G.FFT}), PCI {3 * G.NID1 + G.NID2}, peak {peak} LSB")
     n = LAG + 6000
@@ -84,7 +97,7 @@ def main():
     L = len(parse("sdr5_pss_re_25"))
 
     # convention cross-check: TX generator vs firmware reference (should be ~+/-1)
-    hre, him = C.render(C.pss_values(G.PSS_ROOT))
+    hre, him = C.render(C.pss_values(C.ROOTS[2 - G.NID2]))
     fre, fim = parse("sdr5_pss_re_34").astype(np.float64), parse("sdr5_pss_im_34").astype(np.float64)
     cos = lambda a, b: float(np.dot(a - a.mean(), b - b.mean())
                              / (np.linalg.norm(a - a.mean()) * np.linalg.norm(b - b.mean())))
@@ -119,7 +132,7 @@ def main():
     tw_re = parse("sdr5_cell_tw_re").astype(np.float64)
     tw_im = parse("sdr5_cell_tw_im").astype(np.float64)
     def sss_ref(nid1):
-        d = G.sss_values(nid1, G.NID2)
+        d = C.sss_values(nid1, G.NID2)
         re = np.zeros(L); im = np.zeros(L)
         for j in range(62):
             re += d[j] * tw_re[j * L:(j + 1) * L]

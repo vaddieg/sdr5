@@ -36,7 +36,7 @@ idf.py -B build-mini -p <portB> flash
 * **After every code change**: `cd esp-sdr && git add -A && git diff --cached HEAD > ../patches/sdr5-c5.patch`
   and verify it applies on a fresh no-checkout clone of `3ab3b65b…`:
   `git clone --no-checkout … && git checkout 3ab3b65b… && git apply --check ../patches/sdr5-c5.patch`.
-  Current patch: **21 811 lines**, verified clean.
+  Current patch: **36 277 lines**, verified clean.
 * Board B: delete `esp-sdr/build-mini/sdkconfig` whenever `sdkconfig.defaults.sdr5mini` changes.
 * Board sizes now: A `1 140 784` B, B `947 328` B. Board A's app partition is 4 MB
   (cellular flash tables live in rodata — the C5 BSS guard
@@ -45,7 +45,7 @@ idf.py -B build-mini -p <portB> flash
 ## Git state
 
 * remote `git@github.com:vaddieg/sdr5.git`
-* `main` = `983d843` (clean baseline, == origin/main)
+* `main` = `8082d65` (clean baseline, == origin/main)
 * `cellular` = current branch, where all TX + cellular work lives:
   `84ca836` cellular split → `d30eba1` build.sh branch-aware patching → `19cce11` TX step 1
   → `29a8db8` Board B boot-fix (2 KB USB ring + Wi-Fi pool cuts) → `b81873a` `chan` = whole MHz
@@ -282,8 +282,9 @@ same port — console logs are readable there, useful for `pss peak=… periodic
    gain slope in dB, LPF passband shape, clip onset.
 6. Re-run the cellular band sweep (B1 2140 / B7 2655) with corrected references, on
    Board A, and see whether real cells now appear.
-7. Fix `tools/decode_lte.py` (still correlates a 62-sample ZC against a 10 Msps stream —
-   replace with the same 667-sample rendering used in `tools/gen_cell_tables.py`).
+7. **Host cell-ID decoder: DONE.** `tools/decode_lte.py` now uses the 667-sample
+   references and firmware-compatible non-conjugate PSS/SSS correlation.
+   `tests/test_lte_decode.py` covers PCI 210, other NID2 values, and zero input.
 8. Safety rules for TX: conducted coupling (coax + 30–60 dB attenuator) during
    development, ≤ half the home-Wi-Fi allowance (default backoff 88, comb amps 12/8 LSB,
    LTE burst peak 30 LSB), short keying, stay off 5.6–5.72 GHz, treat a TX board as
