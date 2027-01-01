@@ -56,8 +56,12 @@ void sdr_stream_frame(const float *col_db, unsigned n_bins, unsigned freq_mhz, u
     buf[len - 3] = (crc >> 8) & 255;
     buf[len - 2] = (crc >> 16) & 255;
     buf[len - 1] = (crc >> 24) & 255;
-    ssize_t w = write(STDOUT_FILENO, buf, len);
-    (void)w; /* backpressure/timeout handled by the console driver */
+    /* Use the USB Serial/JTAG driver directly (the same reliable path as the
+     * S5A1 ACK and S5S1 scan frames); write(STDOUT_FILENO) drops frames. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        usb_serial_jtag_write_bytes(buf, len, 50);
+        if (attempt < 2) esp_rom_delay_us(15000);
+    }
 }
 
 /* Wi-Fi SSID scan results: "S5S1" | status u8 | count u8 |

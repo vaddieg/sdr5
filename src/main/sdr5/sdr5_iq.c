@@ -30,7 +30,7 @@ int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
                  int bw, int lpf, int gain) {
     int rate_mhz = rate_to_mhz(rate_code);
     /* S5IQ has a u32 frequency field in Hz.  Do not silently overflow it. */
-    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 6000u || n_ms == 0 ||
+    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0 ||
         freq_mhz > UINT32_MAX / 1000000u)
         return -1;
 

@@ -772,8 +772,8 @@ static bool sweep_pass(void) {
      * single ~3 ms round (see sdr5_rx_dc_cal_band1 in rx_recalibration.c). */
     for (unsigned k = 0; k < n; k++) {
         int c = lo + half + (int)k * SWEEP_STEP;
-        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
-        if (c > 6000 - half) c = 6000 - half;
+        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-7125 */
+        if (c > 7125 - half) c = 7125 - half;
         if (!sdr_tune(c)) {
             ok = false;
             continue;
@@ -1092,7 +1092,7 @@ static void build_text(void) {
     const int fx = TEXT_X0;
     app->ntext = 0;
     bool tuning = app->target_mhz != app->tuned_mhz;
-    /* Tuning is allowed across 400..6000 MHz, but only these windows are
+    /* Tuning is allowed across 400..7125 MHz, but only these windows are
      * characterised for useful RX. Outside them, mark the reading experimental
      * instead of claiming a validated response or refusing the tune. */
     uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
@@ -1363,7 +1363,7 @@ static void apply_gain(void) {
 /* ---------- user presets (8 slots, persisted in NVS) ---------- */
 
 static bool user_preset_valid(const user_preset_t *p) {
-    return p->mhz >= 400 && p->mhz <= 6000 &&
+    return p->mhz >= 400 && p->mhz <= 7125 &&
            p->rate_idx >= 0 && p->rate_idx < (int)RATE_COUNT &&
            p->bw_idx >= 0 && p->bw_idx < BW_COUNT &&
            p->lpf_idx >= 0 && p->lpf_idx < LPF_COUNT &&
@@ -1496,7 +1496,7 @@ static bool gain_has_max(void) {
 
 static void set_target(int mhz) {
     if (mhz < 400) mhz = 400;
-    if (mhz > 6000) mhz = 6000;
+    if (mhz > 7125) mhz = 7125;
     if ((unsigned)mhz != app->target_mhz) {
         app->target_mhz = (unsigned)mhz;
         app->last_freq_change_ms = now_ms();
@@ -1679,7 +1679,7 @@ static void do_capture(void) {
     if (n < 1) n = 1;
     if (n > 1024) n = 1024;
     if (freq < 400) freq = 400;
-    if (freq > 6000) freq = 6000;
+    if (freq > 7125) freq = 7125;
     if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
 
     app->rate_idx = (int)span_idx;
@@ -1716,7 +1716,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
     switch (c->id) {
     case SDR5_CMD_SET_FREQ: {
         unsigned mhz = hcmd_u32(c, 0);
-        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
+        if (mhz < 400u || mhz > 7125u) return SDR5_ACK_ERR_RANGE;
         set_target((int)mhz);
         return SDR5_ACK_OK;
     }
@@ -1778,7 +1778,7 @@ static int apply_host_cmd(const sdr5_cmd_t *c) {
         int gain = c->len >= 8 ? (int)hcmd_u8(c, 7) : 0;     /* 0=unchanged */
         int bw = c->len >= 9 ? (int)(int8_t)hcmd_u8(c, 8) : 0; /* 0=wide */
         unsigned rate_code = c->len >= 10 ? hcmd_u8(c, 9) : SDR_RATE_10M;
-        if (mhz < 400u || mhz > 6000u || mhz > UINT32_MAX / 1000000u ||
+        if (mhz < 400u || mhz > 7125u || mhz > UINT32_MAX / 1000000u ||
             rate_code > SDR_RATE_10M)
             return SDR5_ACK_ERR_RANGE;
         if (n_ms == 0) return SDR5_ACK_ERR_PARAM;

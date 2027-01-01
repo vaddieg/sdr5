@@ -3,7 +3,7 @@
 The device can only look at one narrow span at a time and has no memory to
 accumulate, so the host does the survey: step centre-to-centre across the band,
 take a small ACQUIRE burst at each step, and max-hold every bin into one fine
-frequency grid. The result is a full-band occupancy map (400 MHz - 6 GHz) that
+frequency grid. The result is a full-band occupancy map (400 MHz - 7.125 GHz) that
 a handheld cannot produce.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ def nearest_span_index(span_mhz: float) -> int:
 
 
 class BandSurvey:
-    def __init__(self, link, fstart: float = 400, fstop: float = 6000,
+    def __init__(self, link, fstart: float = 400, fstop: float = 7125,
                  span: float = 20.0, step: float = 10.0, frames: int = 4,
                  gain="AGC", grid_res_mhz: float = 1.0):
         self.link = link

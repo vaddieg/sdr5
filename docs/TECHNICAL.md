@@ -303,7 +303,7 @@ python3 tools/sdr5_sniff.py /dev/cu.usbmodemXXX -o capture.json
 `app/` — Python + PySide6 + pyqtgraph. The device is a live narrow‑span
 scanner; the app does what the device's CPU and memory can't:
 
-- **Whole‑band survey** — step across the band (default 400 MHz–6 GHz), max‑hold
+- **Whole‑band survey** — step across the band (default 400 MHz–7125 MHz), max‑hold
   every bin into one frequency grid, and show a **band‑occupancy map**:
   where the air is busy, how strong, and which service is likely (Wi‑Fi /
   cellular / GPS / LoRa). Range presets, step size, and frames‑per‑step are

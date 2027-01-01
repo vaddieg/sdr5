@@ -2,7 +2,7 @@
 """sdr5 desktop app — whole-band survey + analysis.
 
 The device is a live narrow-span scanner; the host does what the device's CPU
-and memory can't: a full 400 MHz - 6 GHz survey (step-and-dwell, max-hold), a
+and memory can't: a full 400 MHz - 7.125 GHz survey (step-and-dwell, max-hold), a
 band-occupancy map, and plain-language analysis. A focused single-span capture
 is available as a secondary view.
 
@@ -29,9 +29,10 @@ pg.setConfigOptions(useOpenGL=False, background="#0e1116", foreground="#c9d1d9")
 
 # range presets: (label, fstart, fstop)
 RANGES = [
-    ("Whole band 400 MHz-6 GHz", 400, 6000),
+    ("Whole band 400 MHz-7125 MHz", 400, 7125),
     ("2.4 GHz ISM (2.4-2.5)", 2400, 2500),
     ("5 GHz (5.0-6.0)", 5000, 6000),
+    ("6 GHz 6E (5.9-7.125)", 5900, 7125),
     ("Cellular + LTE/5G (700-3800)", 700, 3800),
 ]
 
@@ -116,7 +117,7 @@ class MainWindow(QMainWindow):
         frow = QHBoxLayout()
         frow.addWidget(QLabel("Focused:"))
         self.focused_sp = QSpinBox()
-        self.focused_sp.setRange(400, 6000)
+        self.focused_sp.setRange(400, 7125)
         self.focused_sp.setValue(2442)
         self.focused_sp.setSuffix(" MHz")
         frow.addWidget(self.focused_sp)

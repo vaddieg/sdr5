@@ -843,3 +843,11 @@ matching. ESP32-C5 is designed for 2.4/5 GHz Wi-Fi; the LNA/filter/gain above
 6 GHz are uncharacterised, and band-1 calibration indices end at 5835 MHz
 (`phy_freq_to_index`). Extending the UI/API toward 6E (7125 MHz) would require
 known-tone/OTA validation (e.g. a 6 GHz Wi-Fi 6E AP) first.
+
+Per user request the shipped tuning limit was raised from 6000 to **7125 MHz**
+(`rx_tuning.h`, `sdr5_app.c`, `sdr5_iq.c`, `sdr5_bands.h`, host/app clamps), so
+the whole Wi‑Fi 6E band is reachable via encoder/SET_FREQ/ACQUIRE. Verified on
+Board A: `SET_FREQ 7125` ACK 0, `SET_FREQ 7126` ERR_RANGE, and `ACQUIRE` at
+7125 MHz returns CRC-valid `S5D1` frames. IQDUMP remains limited to 4294 MHz
+by its u32 Hz wire field. Without a 6 GHz signal source, sensitivity/lock
+margin above 6000 MHz remain unverified.

@@ -300,7 +300,7 @@ index 5704d17..66d8c04 100644
          phy_set_rx_gain_cal_dc(0, 1, phy_param + 312, phy_param + 896);
          phy_adc_rate_cal_rxdc();
 diff --git a/main/common/rx_tuning.h b/main/common/rx_tuning.h
-index 11939ab..a586c36 100644
+index 11939ab..e9ddb54 100644
 --- a/main/common/rx_tuning.h
 +++ b/main/common/rx_tuning.h
 @@ -1,10 +1,13 @@
@@ -309,14 +309,15 @@ index 11939ab..a586c36 100644
  
 -/* Software attempt limits, independent of the radio's nominal RF bands. */
 -#define RX_FREQ_MIN           100u
+-#define RX_FREQ_MAX           6000u
+-#define RX_TUNING_RANGE_REPLY "RANGE 100 6000 1\n"
 +/* Software attempt limits, independent of the radio's nominal RF bands.
 + * The sdr5 front end raises RX_FREQ_MIN to 400 MHz: the C5 RX chain is barely
 + * sensitive below ~433 MHz and hopeless down in the FM band, so don't let the
 + * encoder wander into the dead low band. */
 +#define RX_FREQ_MIN           400u
- #define RX_FREQ_MAX           6000u
--#define RX_TUNING_RANGE_REPLY "RANGE 100 6000 1\n"
-+#define RX_TUNING_RANGE_REPLY "RANGE 400 6000 1\n"
++#define RX_FREQ_MAX           7125u
++#define RX_TUNING_RANGE_REPLY "RANGE 400 7125 1\n"
  static inline bool rx_frequency_valid(unsigned mhz) {
      return mhz >= RX_FREQ_MIN && mhz <= RX_FREQ_MAX;
  }
@@ -541,7 +542,7 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..882870b
+index 0000000..a7a09e0
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
 @@ -0,0 +1,2317 @@
@@ -1319,8 +1320,8 @@ index 0000000..882870b
 +     * single ~3 ms round (see sdr5_rx_dc_cal_band1 in rx_recalibration.c). */
 +    for (unsigned k = 0; k < n; k++) {
 +        int c = lo + half + (int)k * SWEEP_STEP;
-+        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-6000 */
-+        if (c > 6000 - half) c = 6000 - half;
++        if (c < 400 + half) c = 400 + half;   /* keep whole captures in 400-7125 */
++        if (c > 7125 - half) c = 7125 - half;
 +        if (!sdr_tune(c)) {
 +            ok = false;
 +            continue;
@@ -1639,7 +1640,7 @@ index 0000000..882870b
 +    const int fx = TEXT_X0;
 +    app->ntext = 0;
 +    bool tuning = app->target_mhz != app->tuned_mhz;
-+    /* Tuning is allowed across 400..6000 MHz, but only these windows are
++    /* Tuning is allowed across 400..7125 MHz, but only these windows are
 +     * characterised for useful RX. Outside them, mark the reading experimental
 +     * instead of claiming a validated response or refusing the tune. */
 +    uint16_t fcol = tuning ? c_peak : (sdr5_band_supported(app->target_mhz) ? c_text : c_dim);
@@ -1910,7 +1911,7 @@ index 0000000..882870b
 +/* ---------- user presets (8 slots, persisted in NVS) ---------- */
 +
 +static bool user_preset_valid(const user_preset_t *p) {
-+    return p->mhz >= 400 && p->mhz <= 6000 &&
++    return p->mhz >= 400 && p->mhz <= 7125 &&
 +           p->rate_idx >= 0 && p->rate_idx < (int)RATE_COUNT &&
 +           p->bw_idx >= 0 && p->bw_idx < BW_COUNT &&
 +           p->lpf_idx >= 0 && p->lpf_idx < LPF_COUNT &&
@@ -2043,7 +2044,7 @@ index 0000000..882870b
 +
 +static void set_target(int mhz) {
 +    if (mhz < 400) mhz = 400;
-+    if (mhz > 6000) mhz = 6000;
++    if (mhz > 7125) mhz = 7125;
 +    if ((unsigned)mhz != app->target_mhz) {
 +        app->target_mhz = (unsigned)mhz;
 +        app->last_freq_change_ms = now_ms();
@@ -2226,7 +2227,7 @@ index 0000000..882870b
 +    if (n < 1) n = 1;
 +    if (n > 1024) n = 1024;
 +    if (freq < 400) freq = 400;
-+    if (freq > 6000) freq = 6000;
++    if (freq > 7125) freq = 7125;
 +    if (span_idx >= (unsigned)RATE_COUNT) span_idx = 0;
 +
 +    app->rate_idx = (int)span_idx;
@@ -2263,7 +2264,7 @@ index 0000000..882870b
 +    switch (c->id) {
 +    case SDR5_CMD_SET_FREQ: {
 +        unsigned mhz = hcmd_u32(c, 0);
-+        if (mhz < 400u || mhz > 6000u) return SDR5_ACK_ERR_RANGE;
++        if (mhz < 400u || mhz > 7125u) return SDR5_ACK_ERR_RANGE;
 +        set_target((int)mhz);
 +        return SDR5_ACK_OK;
 +    }
@@ -2325,7 +2326,7 @@ index 0000000..882870b
 +        int gain = c->len >= 8 ? (int)hcmd_u8(c, 7) : 0;     /* 0=unchanged */
 +        int bw = c->len >= 9 ? (int)(int8_t)hcmd_u8(c, 8) : 0; /* 0=wide */
 +        unsigned rate_code = c->len >= 10 ? hcmd_u8(c, 9) : SDR_RATE_10M;
-+        if (mhz < 400u || mhz > 6000u || mhz > UINT32_MAX / 1000000u ||
++        if (mhz < 400u || mhz > 7125u || mhz > UINT32_MAX / 1000000u ||
 +            rate_code > SDR_RATE_10M)
 +            return SDR5_ACK_ERR_RANGE;
 +        if (n_ms == 0) return SDR5_ACK_ERR_PARAM;
@@ -2864,22 +2865,23 @@ index 0000000..882870b
 +}
 diff --git a/main/sdr5/sdr5_bands.h b/main/sdr5/sdr5_bands.h
 new file mode 100644
-index 0000000..c86df73
+index 0000000..dba0894
 --- /dev/null
 +++ b/main/sdr5/sdr5_bands.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,28 @@
 +#pragma once
 +/* C5 RX windows used by the UI to distinguish the characterised front end from
 + * experimental tuning. Supported windows cover 1842..2037, 2130..2725,
-+ * 2825..4148 (crossing the 4000/4001 band-0/band-1 edge) and 5175..6000 MHz.
++ * 2825..4148 (crossing the 4000/4001 band-0/band-1 edge) and 5175..7125 MHz
++ * (covers 5 GHz Wi-Fi and the 6 GHz Wi-Fi 6E band up to 7125 MHz).
 + * Excluded are 1275..1675, 2038..2129, 2750..2824 and 4150..5174 MHz where
 + * the VCO fine cap saturates (0x63:11 stuck at 0xff or 0x00), plus sub-GHz
 + * (<1250 MHz) with receiver-generated 3 MHz PLL spurs (docs/C5-PHY.md §8,
-+ * §12, §14-§16). Note OTA LTE B1 downlink can still desense 2130..2170 MHz.
-+ * Tuning remains allowed across 400..6000 MHz regardless of this UI hint.
-+ *
-+ * Band 1 (native 5 GHz) remains 4734..5900 MHz; TX remains a separate
-+ * development path (sdr5_tx.c/sdr5_tx.h).
++ * §12, §14-§18). Note OTA LTE B1 downlink can still desense 2130..2170 MHz.
++ * Tuning remains allowed across 400..7125 MHz regardless of this UI hint.
++ * Above 6000 MHz only 50 Ω register/noise response is verified (§18);
++ * known-tone sensitivity is not validated. TX remains a separate development
++ * path (sdr5_tx.c/sdr5_tx.h).
 + */
 +#include <stdbool.h>
 +
@@ -2887,12 +2889,13 @@ index 0000000..c86df73
 +    /* Capacitance-overrun regions excluded: 1275..1675, 2038..2129 and
 +     * 4150..5174 MHz (0x63:11=0xff; 4150..5174 also clips CAP16 at ~104),
 +     * 2750..2824 MHz (0x63:11=0x00, coarse bank maxed). Band-0/band-1 edge
-+     * at 4000/4001 MHz is clean; band-1 converges 4001..4148 and 5175..6000.
++     * at 4000/4001 MHz is clean; band-1 converges 4001..4148 and 5175..7125
++     * (6 GHz 6E portion is 50 Ω-verified only, §18).
 +     * Sub-GHz uses a non-LC coarse regime with 3 MHz PLL spurs (§12). */
 +    return (mhz >= 1842u && mhz <= 2037u) ||
 +           (mhz >= 2130u && mhz <= 2725u) ||
 +           (mhz >= 2825u && mhz <= 4148u) ||
-+           (mhz >= 5175u && mhz <= 6000u);
++           (mhz >= 5175u && mhz <= 7125u);
 +}
 diff --git a/main/sdr5/sdr5_battery.c b/main/sdr5/sdr5_battery.c
 new file mode 100644
@@ -3933,7 +3936,7 @@ index 0000000..e56db1b
 +const char *font_glyph(char c);
 diff --git a/main/sdr5/sdr5_iq.c b/main/sdr5/sdr5_iq.c
 new file mode 100644
-index 0000000..137731f
+index 0000000..75969d5
 --- /dev/null
 +++ b/main/sdr5/sdr5_iq.c
 @@ -0,0 +1,79 @@
@@ -3969,7 +3972,7 @@ index 0000000..137731f
 +                 int bw, int lpf, int gain) {
 +    int rate_mhz = rate_to_mhz(rate_code);
 +    /* S5IQ has a u32 frequency field in Hz.  Do not silently overflow it. */
-+    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 6000u || n_ms == 0 ||
++    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0 ||
 +        freq_mhz > UINT32_MAX / 1000000u)
 +        return -1;
 +
@@ -4392,10 +4395,10 @@ index 0000000..14297c4
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..88550fd
+index 0000000..adc8f1b
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,220 @@
 +#include "sdr5_stream.h"
 +
 +#include <stdlib.h>
@@ -4454,8 +4457,12 @@ index 0000000..88550fd
 +    buf[len - 3] = (crc >> 8) & 255;
 +    buf[len - 2] = (crc >> 16) & 255;
 +    buf[len - 1] = (crc >> 24) & 255;
-+    ssize_t w = write(STDOUT_FILENO, buf, len);
-+    (void)w; /* backpressure/timeout handled by the console driver */
++    /* Use the USB Serial/JTAG driver directly (the same reliable path as the
++     * S5A1 ACK and S5S1 scan frames); write(STDOUT_FILENO) drops frames. */
++    for (int attempt = 0; attempt < 3; attempt++) {
++        usb_serial_jtag_write_bytes(buf, len, 50);
++        if (attempt < 2) esp_rom_delay_us(15000);
++    }
 +}
 +
 +/* Wi-Fi SSID scan results: "S5S1" | status u8 | count u8 |
