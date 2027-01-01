@@ -54,8 +54,10 @@ sdr5_scan_state_t sdr5_scan_state(void);
 int sdr5_scan_count(void);
 bool sdr5_scan_ap(int i, sdr5_ap_t *out);
 
-/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band. */
+/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band.
+ * sdr5_channel6e_freq() uses the 6 GHz numbering (1..233, 5955..7115 MHz). */
 int sdr5_channel_freq(int ch);
+int sdr5_channel6e_freq(int ch);
 
 /* Short human label for a wifi_auth_mode_t value (the encryption type). */
 const char *sdr5_scan_auth_str(int auth);

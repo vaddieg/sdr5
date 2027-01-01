@@ -542,10 +542,10 @@ index e083dfa..80a5ce1 100644
  #include "burst_commands.h"
 diff --git a/main/sdr5/sdr5_app.c b/main/sdr5/sdr5_app.c
 new file mode 100644
-index 0000000..a7a09e0
+index 0000000..2c17c70
 --- /dev/null
 +++ b/main/sdr5/sdr5_app.c
-@@ -0,0 +1,2317 @@
+@@ -0,0 +1,2347 @@
 +/* sdr5: pocket spectrum analyzer and waterfall for the XIAO-ESP32-C5.
 + *
 + * Each frame takes one ESP-SDR snapshot (16380 samples), averages
@@ -715,6 +715,7 @@ index 0000000..a7a09e0
 +    {5500, 3, "WIFI 100", "UNII-2 DFS", DET_RADAR},
 +    {5745, 3, "WIFI 149", "UNII-3", DET_WIDE},
 +    {5805, 3, "WIFI 161", "UNII-3 HI", DET_WIDE},
++    {6455, 4, "WIFI 6E 101", "6 GHZ PSC", DET_WIDE},
 +    {2402, 1, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
 +    {2426, 1, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
 +    {2480, 1, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
@@ -1077,6 +1078,17 @@ index 0000000..a7a09e0
 +};
 +#define WIFI5_COUNT (int)(sizeof(WIFI5_CHANNELS) / sizeof(WIFI5_CHANNELS[0]))
 +
++/* 6 GHz (Wi-Fi 6E) channel marks: primary channel centers (PSC, 80 MHz
++ * apart) and intermediate channels. sdr5_channel6e_freq() gives the centers. */
++static const uint8_t WIFI6E_PSC[] = {
++    37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213, 229
++};
++static const uint8_t WIFI6E_MID[] = {
++    1, 45, 61, 77, 93, 109, 125, 141, 157, 173, 189, 205, 221, 233
++};
++#define WIFI6E_PSC_COUNT (int)(sizeof(WIFI6E_PSC) / sizeof(WIFI6E_PSC[0]))
++#define WIFI6E_MID_COUNT (int)(sizeof(WIFI6E_MID) / sizeof(WIFI6E_MID[0]))
++
 +static void build_markers(void) {
 +    memset(app->marker, 0, sizeof(app->marker));
 +    memset(app->tick, 0, sizeof(app->tick));
@@ -1096,6 +1108,16 @@ index 0000000..a7a09e0
 +                         ch == 52 || ch == 100 || ch == 132 || ch == 149 ||
 +                         ch == 153 || ch == 157 || ch == 161);
 +            if (x >= 0) app->marker[x] = major ? 2 : 1;
++        }
++    } else if (app->tuned_mhz >= 5900) {
++        /* 6 GHz PSC channels (major) plus intermediate channel marks. */
++        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
++            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
++            if (x >= 0) app->marker[x] = 2;
++        }
++        for (int i = 0; i < WIFI6E_MID_COUNT; i++) {
++            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_MID[i]));
++            if (x >= 0) app->marker[x] = 1;
 +        }
 +    }
 +    app->marker[W / 2] = 3;
@@ -1721,6 +1743,14 @@ index 0000000..a7a09e0
 +            int x = freq_to_x((float)f[i]);
 +            if (x < 0) continue;
 +            text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
++        }
++    } else if (app->tuned_mhz >= 5900) {
++        /* 6 GHz PSC channel numbers (80 MHz apart) above the spectrum. */
++        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
++            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
++            if (x < 0 || x + 2 + 8 >= W) continue;
++            snprintf(b, sizeof(b), "%u", WIFI6E_PSC[i]);
++            text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
 +        }
 +    }
 +    /* Annotate every LTE/5G preset along the same top-of-spectrum row as the
@@ -4085,10 +4115,10 @@ index 0000000..13b2176
 +void sdr5_app_run(void);
 diff --git a/main/sdr5/sdr5_scan.c b/main/sdr5/sdr5_scan.c
 new file mode 100644
-index 0000000..e765e92
+index 0000000..965d388
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.c
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,234 @@
 +/*
 + * sdr5_scan.c — Wi-Fi SSID scan (2.4 + 5 GHz).
 + *
@@ -4117,6 +4147,12 @@ index 0000000..e765e92
 +    if (ch >= 1 && ch <= 13) return 2407 + 5 * ch; /* 2412 .. 2472 */
 +    if (ch == 14) return 2484;                      /* Japan-only */
 +    if (ch >= 36 && ch <= 165) return 5000 + 5 * ch; /* 5 GHz: 5180 .. 5825 */
++    return 0;
++}
++
++int sdr5_channel6e_freq(int ch) {
++    /* IEEE 802.11be 6 GHz channels 1..233: 5955 .. 7115 MHz. */
++    if (ch >= 1 && ch <= 233) return 5950 + 5 * ch;
 +    return 0;
 +}
 +
@@ -4319,10 +4355,10 @@ index 0000000..e765e92
 +}
 diff --git a/main/sdr5/sdr5_scan.h b/main/sdr5/sdr5_scan.h
 new file mode 100644
-index 0000000..14297c4
+index 0000000..435fb67
 --- /dev/null
 +++ b/main/sdr5/sdr5_scan.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +#pragma once
 +/* Wi-Fi SSID scan (2.4 GHz + 5 GHz).
 + *
@@ -4379,8 +4415,10 @@ index 0000000..14297c4
 +int sdr5_scan_count(void);
 +bool sdr5_scan_ap(int i, sdr5_ap_t *out);
 +
-+/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band. */
++/* Wi-Fi channel number -> centre frequency in MHz. 0 = not a supported band.
++ * sdr5_channel6e_freq() uses the 6 GHz numbering (1..233, 5955..7115 MHz). */
 +int sdr5_channel_freq(int ch);
++int sdr5_channel6e_freq(int ch);
 +
 +/* Short human label for a wifi_auth_mode_t value (the encryption type). */
 +const char *sdr5_scan_auth_str(int auth);

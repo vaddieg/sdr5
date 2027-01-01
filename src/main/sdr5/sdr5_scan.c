@@ -29,6 +29,12 @@ int sdr5_channel_freq(int ch) {
     return 0;
 }
 
+int sdr5_channel6e_freq(int ch) {
+    /* IEEE 802.11be 6 GHz channels 1..233: 5955 .. 7115 MHz. */
+    if (ch >= 1 && ch <= 233) return 5950 + 5 * ch;
+    return 0;
+}
+
 const char *sdr5_scan_auth_str(int auth) {
     switch ((wifi_auth_mode_t)auth) {
     case WIFI_AUTH_OPEN:              return "OPEN";

@@ -167,6 +167,7 @@ static const preset_t presets[] = {
     {5500, 3, "WIFI 100", "UNII-2 DFS", DET_RADAR},
     {5745, 3, "WIFI 149", "UNII-3", DET_WIDE},
     {5805, 3, "WIFI 161", "UNII-3 HI", DET_WIDE},
+    {6455, 4, "WIFI 6E 101", "6 GHZ PSC", DET_WIDE},
     {2402, 1, "BLE ADV 37", "ADVERTISING", DET_INTERMITTENT},
     {2426, 1, "BLE ADV 38", "ADVERTISING", DET_INTERMITTENT},
     {2480, 1, "BLE ADV 39", "ADVERTISING", DET_INTERMITTENT},
@@ -529,6 +530,17 @@ static const uint8_t WIFI5_CHANNELS[] = {
 };
 #define WIFI5_COUNT (int)(sizeof(WIFI5_CHANNELS) / sizeof(WIFI5_CHANNELS[0]))
 
+/* 6 GHz (Wi-Fi 6E) channel marks: primary channel centers (PSC, 80 MHz
+ * apart) and intermediate channels. sdr5_channel6e_freq() gives the centers. */
+static const uint8_t WIFI6E_PSC[] = {
+    37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213, 229
+};
+static const uint8_t WIFI6E_MID[] = {
+    1, 45, 61, 77, 93, 109, 125, 141, 157, 173, 189, 205, 221, 233
+};
+#define WIFI6E_PSC_COUNT (int)(sizeof(WIFI6E_PSC) / sizeof(WIFI6E_PSC[0]))
+#define WIFI6E_MID_COUNT (int)(sizeof(WIFI6E_MID) / sizeof(WIFI6E_MID[0]))
+
 static void build_markers(void) {
     memset(app->marker, 0, sizeof(app->marker));
     memset(app->tick, 0, sizeof(app->tick));
@@ -548,6 +560,16 @@ static void build_markers(void) {
                          ch == 52 || ch == 100 || ch == 132 || ch == 149 ||
                          ch == 153 || ch == 157 || ch == 161);
             if (x >= 0) app->marker[x] = major ? 2 : 1;
+        }
+    } else if (app->tuned_mhz >= 5900) {
+        /* 6 GHz PSC channels (major) plus intermediate channel marks. */
+        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
+            if (x >= 0) app->marker[x] = 2;
+        }
+        for (int i = 0; i < WIFI6E_MID_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_MID[i]));
+            if (x >= 0) app->marker[x] = 1;
         }
     }
     app->marker[W / 2] = 3;
@@ -1173,6 +1195,14 @@ static void build_text(void) {
             int x = freq_to_x((float)f[i]);
             if (x < 0) continue;
             text_add(x + 2, SPEC_Y + 2, 1, c_chan, n[i]);
+        }
+    } else if (app->tuned_mhz >= 5900) {
+        /* 6 GHz PSC channel numbers (80 MHz apart) above the spectrum. */
+        for (int i = 0; i < WIFI6E_PSC_COUNT; i++) {
+            int x = freq_to_x((float)sdr5_channel6e_freq(WIFI6E_PSC[i]));
+            if (x < 0 || x + 2 + 8 >= W) continue;
+            snprintf(b, sizeof(b), "%u", WIFI6E_PSC[i]);
+            text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
         }
     }
     /* Annotate every LTE/5G preset along the same top-of-spectrum row as the
