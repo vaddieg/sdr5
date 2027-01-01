@@ -158,14 +158,15 @@ static void iq_put16(uint8_t *p, int16_t v) {
     p[1] = (uint8_t)(u >> 8);
 }
 
-int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values) {
+int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values) {
     if (iq_raw_active || n_values == 0 || (n_values & 1) ||
         !usb_serial_jtag_is_connected())
         return -1;
 
+    /* S5IQ: frequency MHz, rate Hz, int16-value count (all u32 LE). */
     uint8_t h[12];
     for (int i = 0; i < 4; i++) {
-        h[i] = (uint8_t)(freq_hz >> (8 * i));
+        h[i] = (uint8_t)(freq_mhz >> (8 * i));
         h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
         h[8 + i] = (uint8_t)(n_values >> (8 * i));
     }

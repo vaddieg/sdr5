@@ -30,6 +30,8 @@ void sdr5_scan_frame(uint8_t status);
  * words in bounded chunks, then end it.  words uses the C5 32-bit I/-Q packing
  * described in sdr5_rx.h.  The caller must not start another capture until end
  * returns. */
-int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values);
+/* S5IQ header payload: centre frequency in MHz, sample rate in Hz, and the
+ * number of int16 I/Q values, each as a little-endian u32. */
+int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values);
 int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples);
 int sdr5_iq_stream_end(void);

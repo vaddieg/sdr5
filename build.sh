@@ -17,16 +17,11 @@
 #   ./build.sh [xiao|mini] flash [port]
 #                           build, then flash and verify a clean reboot
 #
-# Optional experimental C5 VCO init-cap hook (docs/C5-PHY.md §11):
-#   SDR5_C5_VCO_HACK=1 ./build.sh xiao
-# Gated on exact ESP-IDF commit and libphy.a SHA256; affects 2038..2124 MHz
-# only. No files in ESP-IDF or esp-sdr/ are modified.
-#
-# Optional experimental checksum-gated libphy.a patches (§14):
-#   SDR5_C5_PHY_WAIT_PATCH=1 ./build.sh xiao   (cap-search window, rejected)
-#   SDR5_C5_PHY_MASK_PATCH=1 ./build.sh xiao   (unmask 0x68 read-mask bit 3)
-#   SDR5_C5_PHY_BAND1CAP_PATCH=1 ./build.sh xiao (band-1 init-cap offset)
-# Patch, build, then restore libphy.a from backup so ESP-IDF stays clean.
+# Rejected experimental C5 RF hooks are disabled. Setting any of these
+# variables refuses the build rather than changing RF behavior:
+#   SDR5_C5_VCO_HACK, SDR5_C5_PHY_WAIT_PATCH, SDR5_C5_PHY_MASK_PATCH,
+#   SDR5_C5_PHY_BAND1CAP_PATCH
+# The checksum-gated tools remain available for integrity checks and recovery.
 #
 # Result: esp-sdr/build/esp_sdr.bin (xiao) or esp-sdr/build-mini/esp_sdr.bin (mini)
 # Flash:  ./build.sh [xiao|mini] flash [port]
@@ -37,6 +32,16 @@ ROOT="$PWD"
 ESP_SDR_COMMIT=3ab3b65bb62f2d9427ee33c2c3b627427e729294
 IDF_COMMIT=25fe69f946311abdaf9ad56591f25fedbc20ac98
 IDF_DIR="${IDF_DIR:-$HOME/esp/esp-idf}"
+
+# Fail closed before touching the checkouts for every rejected RF experiment.
+# Do not enable these through environment variables or direct CMake options.
+for hack_var in SDR5_C5_VCO_HACK SDR5_C5_PHY_WAIT_PATCH \
+                SDR5_C5_PHY_MASK_PATCH SDR5_C5_PHY_BAND1CAP_PATCH; do
+    if [ "${!hack_var:-0}" != "0" ]; then
+        echo "error: $hack_var enables a rejected experimental RF patch; refusing build" >&2
+        exit 2
+    fi
+done
 
 echo "==> esp-sdr"
 CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
@@ -86,24 +91,9 @@ git -C "$IDF_DIR" submodule update --init --recursive
 # shellcheck disable=SC1091
 . "$IDF_DIR/export.sh" >/dev/null
 
-PHY_HACK=OFF
-if [ "${SDR5_C5_VCO_HACK:-0}" = "1" ]; then
-    echo "==> C5 VCO hook gate (IDF commit + libphy.a checksum)"
-    "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_gate.py" --idf "$IDF_DIR"
-    PHY_HACK=ON
-fi
-PHY_PATCH_PAYLOAD=""
-if [ "${SDR5_C5_PHY_WAIT_PATCH:-0}" = "1" ]; then
-    PHY_PATCH_PAYLOAD="wait"
-elif [ "${SDR5_C5_PHY_MASK_PATCH:-0}" = "1" ]; then
-    PHY_PATCH_PAYLOAD="mask68"
-elif [ "${SDR5_C5_PHY_BAND1CAP_PATCH:-0}" = "1" ]; then
-    PHY_PATCH_PAYLOAD="band1cap"
-fi
-if [ -n "$PHY_PATCH_PAYLOAD" ]; then
-    echo "==> C5 checksum-gated libphy.a patch ($PHY_PATCH_PAYLOAD)"
-    "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR" --payload "$PHY_PATCH_PAYLOAD"
-fi
+# A default build must never silently use a previously patched PHY archive.
+echo "==> C5 PHY integrity check"
+"$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_gate.py" --idf "$IDF_DIR"
 
 echo "==> sync sdr5 sources (src/main/sdr5 -> esp-sdr/main/sdr5)"
 # The project compiles from esp-sdr/main/sdr5, a copy of the source of truth in
@@ -140,12 +130,7 @@ cd esp-sdr
 idf.py -B "$BUILD_DIR" -DIDF_TARGET=esp32c5 \
     -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;../$SDR5_DEFAULTS" \
-    -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" -DSDR5_C5_VCO_HACK="$PHY_HACK" \
-    -DSDR5_C5_VCO_HACK_MODE="${SDR5_C5_VCO_HACK_MODE:-8}" build
-
-if [ -n "$PHY_PATCH_PAYLOAD" ]; then
-    "$ROOT/.venv/bin/python" "$ROOT/tools/c5_phy_patch.py" --idf "$IDF_DIR" --revert
-fi
+    -DESP_SDR_SDR5=ON -DSDR5_ENABLE_TX="$TX_ENABLED" -DSDR5_C5_VCO_HACK=OFF build
 
 if [ "$FLASH" = "1" ]; then
     echo "==> flash (board: $BOARD, port: $PORT)"

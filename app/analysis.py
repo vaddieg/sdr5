@@ -171,26 +171,98 @@ def cellular_analysis(freqs_mhz, spec, center_mhz, span_mhz):
     return out
 
 
+# C5 measurements show narrow LO-relative products at these offsets.  Keep the
+# list explicit: a symmetric pair alone is not proof that a signal is a spur.
+LO_SPUR_OFFSETS_MHZ = (3.0, 10.0, 20.0, 30.0, 40.0)
+
+
+def _lo_spur_mask(freqs_mhz, spec, center_mhz, span_mhz):
+    """Return a mask and offsets for conservative, symmetric narrow-spur pairs.
+
+    A candidate must be a one- or two-bin run, stand at least 6 dB above its
+    surroundings, and have a similarly powered partner at the same known LO
+    offset.  Wide signals and asymmetric pairs are deliberately left alone.
+    """
+    freqs = np.asarray(freqs_mhz, dtype=float)
+    values = np.asarray(spec, dtype=float)
+    mask = np.zeros(values.shape, dtype=bool)
+    if (freqs.ndim != 1 or values.ndim != 1 or freqs.size != values.size or
+            values.size < 5 or span_mhz <= 0 or
+            not np.all(np.isfinite(freqs)) or not np.all(np.isfinite(values)) or
+            not np.all(np.diff(freqs) > 0)):
+        return mask, []
+
+    bin_width = float(np.median(np.diff(freqs)))
+    if not bin_width > 0:
+        return mask, []
+    floor = float(values.min())
+    above = values >= floor + 10.0
+    found = []
+    for offset in LO_SPUR_OFFSETS_MHZ:
+        runs = []
+        levels = []
+        for target in (center_mhz - offset, center_mhz + offset):
+            idx = int(np.argmin(np.abs(freqs - target)))
+            if abs(freqs[idx] - target) > max(0.75 * bin_width, 0.01) or not above[idx]:
+                break
+            lo = idx
+            hi = idx
+            while lo > 0 and above[lo - 1]:
+                lo -= 1
+            while hi + 1 < values.size and above[hi + 1]:
+                hi += 1
+            if hi - lo + 1 > 2:
+                break
+            peak = lo + int(np.argmax(values[lo:hi + 1]))
+            outside = []
+            if lo > 0:
+                outside.append(values[lo - 1])
+            if hi + 1 < values.size:
+                outside.append(values[hi + 1])
+            baseline = max(outside) if outside else floor
+            if values[peak] - baseline < 6.0:
+                break
+            runs.append((lo, hi))
+            levels.append(float(values[peak]))
+        if len(runs) == 2 and abs(levels[0] - levels[1]) <= 6.0:
+            for lo, hi in runs:
+                mask[lo:hi + 1] = True
+            found.append(offset)
+    return mask, found
+
+
 def signal_heuristics(freqs_mhz, spec, center_mhz, span_mhz):
     """Light heuristics about what kind of signal dominates the view.
 
     Returns a short human-readable list of observations. Purely spectral
-    (no decoding): it characterises shape, not identity.
+    (no decoding): it characterises shape, not identity. Conservative symmetric
+    LO-spur pairs are masked and identified as possible receiver artifacts.
     """
+    values = np.asarray(spec, dtype=float)
+    if values.size == 0:
+        return ["No spectrum samples to interpret."]
     obs = []
-    top = float(spec.max())
-    floor = float(spec.min())
+    spur_mask, spur_offsets = _lo_spur_mask(freqs_mhz, values, center_mhz, span_mhz)
+    if spur_offsets:
+        offsets = ", ".join(f"±{offset:g} MHz" for offset in spur_offsets)
+        obs.append(f"Possible receiver LO spur pair ({offsets}); "
+                   "excluded from signal classification.")
+        values = values.copy()
+        values[spur_mask] = float(values.min())
+
+    top = float(values.max())
+    floor = float(values.min())
     span_db = top - floor
 
     # Find the strongest contiguous "block" above (floor + 10 dB).
     thresh = floor + 10.0
-    above = spec >= thresh
+    above = values >= thresh
     # width of the widest above-threshold run
     best = run = 0
     for a in above:
         run = run + 1 if a else 0
         best = max(best, run)
-    width_mhz = best * span_mhz / len(spec) if spec.size else 0
+    width_mhz = best * span_mhz / values.size
 
     if span_db < 8:
         obs.append("Flat-ish across the view — looks like broadband noise "

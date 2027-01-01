@@ -39,7 +39,7 @@ RANGES = [
 
 class SurveyBridge(QObject):
     update = Signal(float, object, object, float)   # progress, freqs, peak, cur_mhz
-    finished = Signal()
+    finished = Signal(str)                         # error, or empty on success/stop
 
 
 class MainWindow(QMainWindow):
@@ -200,11 +200,15 @@ class MainWindow(QMainWindow):
         self.survey_btn.setText("Stop")
         self.progress.setValue(0)
         self.status.setText(f"surveying {lo:.0f}-{hi:.0f} MHz …")
-        self.survey.run_async(self._on_survey_update_thread)
+        self.survey.run_async(self._on_survey_update_thread,
+                              self._on_survey_done_thread)
 
     def _on_survey_update_thread(self, progress, freqs, peak, cur):
         # called on the survey thread -> marshal to the GUI thread
         self.bridge.update.emit(progress, freqs, peak, cur)
+
+    def _on_survey_done_thread(self, error):
+        self.bridge.finished.emit(error or "")
 
     @Slot(float, object, object, float)
     def _on_survey_update(self, progress, freqs, peak, cur):
@@ -213,9 +217,14 @@ class MainWindow(QMainWindow):
         self.status.setText(f"surveying … {cur:.0f} MHz  ({int(progress*100)}%)")
         self._update_analysis(freqs, peak)
 
-    def _on_survey_finished(self):
+    def _on_survey_finished(self, error):
         self.survey_btn.setText("Start survey")
-        self.status.setText("survey complete")
+        if error:
+            self.status.setText(f"survey failed: {error}")
+        elif self.survey.stopped:
+            self.status.setText("survey stopped")
+        else:
+            self.status.setText("survey complete")
 
     # ---------- focused capture ----------
     def _focused_capture(self):
@@ -223,8 +232,10 @@ class MainWindow(QMainWindow):
             return
         f = int(self.focused_sp.value())
         idx = self.fspan_cb.currentIndex()
+        self._focused_expected = 12
         self.status.setText(f"focused capture @ {f} MHz …")
-        self.link.acquire(12, f, idx, "AGC", on_frame=self._focused_on_frame,
+        self.link.acquire(self._focused_expected, f, idx, "AGC",
+                          on_frame=self._focused_on_frame,
                           on_done=lambda n: self._focused_done(n))
 
     def _focused_on_frame(self, freq, span, spec):
@@ -238,9 +249,15 @@ class MainWindow(QMainWindow):
         self._wf = np.vstack([self._wf[1:], lvl]) if hasattr(self, "_wf") else lvl[None, :]
         self.wf_img.setImage(self.lut[self._wf])
         self.wf_plot.setXRange(freq - span / 2, freq + span / 2, padding=0)
+        observations = analysis.signal_heuristics(freqs, spec, freq, span)
+        self.analysis.setPlainText("Focused capture:\n" + "\n".join(observations))
 
     def _focused_done(self, n):
-        self.status.setText(f"focused: {n} frames captured")
+        expected = getattr(self, "_focused_expected", 12)
+        if n != expected:
+            self.status.setText(f"focused: incomplete capture ({n}/{expected} frames)")
+        else:
+            self.status.setText(f"focused: {n} frames captured")
 
     # ---------- analysis ----------
     def _update_analysis(self, freqs, peak):

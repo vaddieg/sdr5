@@ -39,11 +39,15 @@ class BandSurvey:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.done = True
+        self.error: str | None = None
+        self.stopped = False
 
     # ---- data ----
     def reset(self):
         self.peak[:] = -999
         self.progress = 0.0
+        self.error = None
+        self.stopped = False
 
     def add_capture(self, center: float, span: float, spec) -> None:
         """Fold one spectrum (span MHz, len(spec) bins) into the grid, max-hold."""
@@ -66,34 +70,65 @@ class BandSurvey:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def run(self, on_update=None) -> None:
-        """Blocking sweep. on_update(progress, freqs, peak, current_mhz) is
-        called after each step."""
+    def run(self, on_update=None, on_done=None) -> None:
+        """Run a blocking sweep.
+
+        ``on_update(progress, freqs, peak, current_mhz)`` is called after each
+        complete step. ``on_done(error)`` is always called when the worker
+        finishes; ``error`` is None for a complete or user-stopped sweep.
+        Incomplete ACQUIRE bursts are errors, not successful captures.
+        """
         self._stop.clear()
         self.reset()
         self.done = False
-        span_idx = nearest_span_index(self.span)
-        centers = np.arange(self.fstart, self.fstop + self.step / 2, self.step)
-        total = max(1, len(centers))
-        for k, c in enumerate(centers):
-            if self._stop.is_set():
-                break
-            self.current_mhz = float(c)
-            frames = self.link.acquire_burst(self.frames, int(round(float(c))), span_idx, self.gain)
-            for (f, sp, spec) in frames:
-                self.add_capture(float(f), float(sp), spec)
-            self.progress = (k + 1) / total
-            if on_update:
+        try:
+            span_idx = nearest_span_index(self.span)
+            centers = np.arange(self.fstart, self.fstop + self.step / 2, self.step)
+            total = max(1, len(centers))
+            for k, c in enumerate(centers):
+                if self._stop.is_set():
+                    self.stopped = True
+                    break
+                self.current_mhz = float(c)
                 try:
-                    on_update(self.progress, self.freqs, self.peak, self.current_mhz)
+                    frames = self.link.acquire_burst(
+                        self.frames, int(round(float(c))), span_idx, self.gain)
+                except Exception as exc:
+                    self.error = f"{c:.0f} MHz: ACQUIRE failed: {exc}"
+                    break
+                if self._stop.is_set():
+                    self.stopped = True
+                    break
+                try:
+                    count = len(frames)
+                except TypeError:
+                    count = -1
+                if count != self.frames:
+                    self.error = (f"{c:.0f} MHz: incomplete ACQUIRE burst "
+                                  f"({count}/{self.frames} frames)")
+                    break
+                for (f, sp, spec) in frames:
+                    self.add_capture(float(f), float(sp), spec)
+                self.progress = (k + 1) / total
+                if on_update:
+                    try:
+                        on_update(self.progress, self.freqs, self.peak, self.current_mhz)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            self.error = f"survey failed: {exc}"
+        finally:
+            self.done = True
+            if on_done:
+                try:
+                    on_done(self.error)
                 except Exception:
                     pass
-        self.done = True
 
-    def run_async(self, on_update=None) -> bool:
+    def run_async(self, on_update=None, on_done=None) -> bool:
         if self.running():
             return False
         self._thread = threading.Thread(
-            target=self.run, args=(on_update,), daemon=True)
+            target=self.run, args=(on_update, on_done), daemon=True)
         self._thread.start()
         return True

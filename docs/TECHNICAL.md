@@ -173,7 +173,7 @@ offset  size  field
 ```
 
 S5D1 frequency and span fields are kHz. The separate S5IQ/S5ID raw-IQ protocol
-uses Hz for its frequency and rate fields.
+uses MHz for its frequency field and Hz for its rate field.
 
 ### Control (host → device)
 
@@ -224,7 +224,7 @@ python3 tools/sdr5_tx.py PORT ON|OFF [FREQ_MHZ] [BACKOFF]
 ### Raw IQ dump (RX only)
 
 `IQDUMP` (0x0A) captures raw IQ through the normal receiver API and streams
-`S5IQ` (frequency Hz, rate Hz, int16-value count), `S5ID` data frames, and `S5IE`.
+`S5IQ` (frequency MHz, rate Hz, int16-value count), `S5ID` data frames, and `S5IE`.
 The count is int16 I/Q values, two per complex sample. S5IQ/S5IE CRCs cover their
 payloads; S5ID CRC covers length plus payload. The host utility uses raw USB
 descriptors, enters USB mode, validates frames, and restores normal UI mode:
@@ -236,8 +236,8 @@ python3 tools/sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW] [--
 `N_MS` is 1–400 ms and the default/rate-limited slowest rate is 10 MS/s.  The
 firmware streams each receiver snapshot in small frames, so it does not need a
 whole-capture PSRAM allocation and can be used on the mini board.  These are
-bounded snapshots, not a gapless RF stream.  The frequency
-must fit the u32 Hz wire field (400–4294 MHz).  This is a development RX capture
+bounded snapshots, not a gapless RF stream.  The frequency is carried as u32 MHz,
+allowing the full 400–7125 MHz tuning range.  This is a development RX capture
 path, not an LTE network scanner.
 
 ### Wi-Fi SSID scan (device → host)

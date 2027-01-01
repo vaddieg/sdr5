@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Checksum/version gate for the optional C5 VCO init-cap linker hook.
+"""Legacy checksum/version gate for the rejected C5 VCO linker hook.
 
-Verifies the exact ESP-IDF commit and the exact unpatched esp32c5 libphy.a
-SHA256 before `build.sh` enables `-DSDR5_C5_VCO_HACK=ON`. Does NOT modify
-ESP-IDF or libphy.a. Exits nonzero on any mismatch so the hook can never be
-compiled against an unverified PHY library.
+The hook is disabled; this read-only checker is retained for diagnostics. It
+verifies the exact ESP-IDF commit and unpatched esp32c5 libphy.a SHA256 and
+never modifies ESP-IDF or libphy.a.
 """
 import argparse
 import hashlib

@@ -11,9 +11,10 @@ exits immediately. Changing -125 to -255 makes the test reject 0x00..0x04
 and 0xff instead, forcing the saturated state through settling polls. It also
 changes behavior for low-cap codes, so it is experimental and was rejected.
 
-Gates: exact ESP-IDF commit and exact unpatched libphy.a SHA256. Backs up the
-original archive as libphy.a.sdr5-orig; --revert restores it. Never touches
-"esp-sdr/". Experimental, OFF by default (see docs/C5-PHY.md §14).
+All payload application is now disabled: these experiments failed RF
+validation. Gates remain documented for recovery; --revert restores the
+original archive from libphy.a.sdr5-orig. Never touches "esp-sdr/"
+(see docs/C5-PHY.md §14).
 
 Payloads (--payload):
   wait   : phy_rfpll.o .text.phy_wait_rfpll_cal_end_new+0x54
@@ -102,6 +103,9 @@ def main():
     ap.add_argument("--payload", choices=PAYLOADS, default="mask68")
     ap.add_argument("--revert", action="store_true")
     args = ap.parse_args()
+    if not args.revert:
+        sys.exit("error: rejected experimental libphy payloads are disabled; "
+                 "use --revert only to restore a backup")
 
     lib = Path(args.idf) / "components/esp_phy/lib/esp32c5/libphy.a"
     backup = lib.with_name("libphy.a.sdr5-orig")

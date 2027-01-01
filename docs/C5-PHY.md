@@ -382,7 +382,11 @@ Load access fault in PHY init (`verify_boot: ROM cycles=6 app_main=5 crashes=5`,
 unpatched firmware reflashed. The binary patcher and its `build.sh` hook were
 removed; no binary patch to `libphy.a` is shipped.
 
-### Safe gated linker hook (implemented, OFF by default)
+### Rejected linker hook (disabled)
+
+**Current status:** both modes are disabled. `build.sh` and CMake refuse to
+enable them, and `sdr5_vco_hack.c` is an inert pass-through stub. The historical
+experiment is described below for traceability.
 
 Instead of modifying `libphy.a`, `src/main/sdr5/sdr5_vco_hack.c` provides
 `__wrap_phy_get_vco_init_new()` linked via `-Wl,--wrap=phy_get_vco_init_new`
@@ -601,8 +605,8 @@ table (`phy_get_i2c_read_mask_`, 14×16-bit table at `phy_param`-relative
 candidate experiment. The existing `tools/c5_phy_patch.py` / `SDR5_C5_PHY_WAIT_PATCH`
 patch (window `-125 → -255` in `phy_rfpll.o`) was tested and **rejected**:
 `0x63:11` stayed `0xff` and bracketed 50 Ω A/B noise was worse
-(5.16 vs 3.20 / 3.10, `/tmp/c5_lo_probe/ab_*.log`); the patcher is kept as
-a gated platform for further constant experiments.
+(5.16 vs 3.20 / 3.10, `/tmp/c5_lo_probe/ab_*.log`). Payload application is now
+disabled; only `--revert` remains available for recovery.
 
 ### 14.5 Minimum tuneable frequency from maximum capacitance
 
@@ -652,8 +656,8 @@ receiver-health check after every bit):
 in the **hardware-autonomous coarse bank (`0x68:2/3`)**, which firmware can
 read but cannot write. No firmware-writable bit compensates it; the gap
 requires hardware/ROM-level VCO bank changes. Both patch payloads (`wait`,
-`mask68`) are retained in `tools/c5_phy_patch.py` as a checksum/IDF-gated
-platform (OFF by default, both rejected experimentally).
+`mask68`) were rejected experimentally; payload application is disabled in
+`tools/c5_phy_patch.py`, and only recovery via `--revert` remains.
 
 ### 14.7 Tuning path trace: 868 MHz vs 1600 MHz
 
@@ -868,9 +872,10 @@ Per user request the shipped tuning limit was raised from 6000 to **7125 MHz**
 (`rx_tuning.h`, `sdr5_app.c`, `sdr5_iq.c`, `sdr5_bands.h`, host/app clamps), so
 the whole Wi‑Fi 6E band is reachable via encoder/SET_FREQ/ACQUIRE. Verified on
 Board A: `SET_FREQ 7125` ACK 0, `SET_FREQ 7126` ERR_RANGE, and `ACQUIRE` at
-7125 MHz returns CRC-valid `S5D1` frames. IQDUMP remains limited to 4294 MHz
-by its u32 Hz wire field. Without a 6 GHz signal source, sensitivity/lock
-margin above 6000 MHz remain unverified.
+7125 MHz returns CRC-valid `S5D1` frames. IQDUMP now carries frequency in u32 MHz
+and accepts the same 7125 MHz limit; this protocol change is not RF sensitivity
+or lock validation. Without a 6 GHz signal source, sensitivity/lock margin above
+6000 MHz remain unverified.
 
 ## 19. Confirmed init-cap wrap mechanism (50 Ω diagnostic, 2027-01-01)
 

@@ -29,9 +29,8 @@ static int rate_to_mhz(unsigned rate_code) {
 int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
                  int bw, int lpf, int gain) {
     int rate_mhz = rate_to_mhz(rate_code);
-    /* S5IQ has a u32 frequency field in Hz.  Do not silently overflow it. */
-    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0 ||
-        freq_mhz > UINT32_MAX / 1000000u)
+    /* S5IQ carries the centre frequency in MHz, so the full tuning range fits. */
+    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0)
         return -1;
 
     uint64_t target64 = (uint64_t)n_ms * (unsigned)rate_mhz * 1000u;
@@ -49,7 +48,7 @@ int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
 
     /* Send the header first, then stream each snapshot directly from the RF
      * buffer.  No PSRAM or large internal-RAM capture allocation is needed. */
-    if (sdr5_iq_stream_begin(freq_mhz * 1000000u,
+    if (sdr5_iq_stream_begin(freq_mhz,
                              (unsigned)rate_mhz * 1000000u,
                              (uint32_t)target * 2u) != 0)
         return -1;

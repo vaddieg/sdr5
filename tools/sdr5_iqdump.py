@@ -6,8 +6,9 @@ Usage: sdr5_iqdump.py PORT FREQ_MHZ [N_MS] [OUT.iq] [LPF] [GAIN] [BW]
 
 The optional BW is a signed analog bandwidth in MHz.  Omitting it preserves the
 firmware's wide-BW default.  The S5IQ count is int16 I/Q values (two per complex
-sample), so the output contains 2*nvals payload bytes.  Only SET_USB and IQDUMP
-commands are sent; this utility has no transmitter access.
+sample), so the output contains 2*nvals payload bytes.  The S5IQ header carries
+centre frequency in MHz and rate in Hz.  Only SET_USB and IQDUMP commands are
+sent; this utility has no transmitter access.
 """
 import argparse
 import os
@@ -62,7 +63,7 @@ class IQSession:
                 if nvals <= 0 or nvals & 1:
                     raise ProtocolError("invalid S5IQ int16-value count: %d" % nvals)
                 self.header = {
-                    "freq_hz": int.from_bytes(frame[4:8], "little"),
+                    "freq_mhz": int.from_bytes(frame[4:8], "little"),
                     "rate_hz": int.from_bytes(frame[8:12], "little"),
                     "nvals": nvals,
                 }
@@ -170,8 +171,8 @@ def main():
     ap.add_argument("--wire", action="store_true", help="save the raw USB wire log")
     args = ap.parse_args()
     out = args.out or "iq_%d.iq" % args.freq_mhz
-    if not (400 <= args.freq_mhz <= 4294):
-        ap.error("IQDUMP frequency must be 400..4294 MHz (u32 Hz wire field)")
+    if not (400 <= args.freq_mhz <= 7125):
+        ap.error("IQDUMP frequency must be 400..7125 MHz (u32 MHz wire field)")
     if not (1 <= args.n_ms <= 400 and args.timeout > 0):
         ap.error("N_MS must be 1..400 and timeout positive")
     if args.lpf not in (-1, 0, 4, 8, 12):
@@ -237,7 +238,7 @@ def main():
         print("saved %s: %d complex samples (%d int16 values), %d valid frames, "
               "freq=%.3f MHz, rate=%g Msps" %
               (out, len(payload) // 4, h["nvals"], parser.frames,
-               h["freq_hz"] / 1e6, h["rate_hz"] / 1e6), flush=True)
+               h["freq_mhz"], h["rate_hz"] / 1e6), flush=True)
     finally:
         try:
             _drain(fd)

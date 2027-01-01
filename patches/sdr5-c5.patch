@@ -11,20 +11,22 @@ index 1b19d83..d28e28b 100644
 +idf_build_set_property(ESP_SDR_SDR5 "${ESP_SDR_SDR5}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..ba575b0 100644
+index bb82010..175f7bc 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
-@@ -9,6 +9,9 @@ if(NOT IDF_TARGET IN_LIST esp_sdr_supported_targets)
+@@ -9,6 +9,11 @@ if(NOT IDF_TARGET IN_LIST esp_sdr_supported_targets)
  endif()
  
  option(SAMPLE_RATE_PROBE "Build volatile hardware sample-rate diagnostics (never package)" OFF)
 +option(SDR5_ENABLE_TX "Build sdr5 CW transmitter support" OFF)
-+option(SDR5_C5_VCO_HACK "Experimental gated C5 VCO init-cap hook (default OFF)" OFF)
-+set(SDR5_C5_VCO_HACK_MODE "8" CACHE STRING "VCO hack mode: 8=shift wrap, 3=cap-0x80")
++option(SDR5_C5_VCO_HACK "Disabled rejected C5 VCO init-cap hook" OFF)
++if(SDR5_C5_VCO_HACK)
++    message(FATAL_ERROR "Rejected C5 VCO hook modes are disabled; use stock firmware")
++endif()
  
  set(target_dir "targets/${IDF_TARGET}")
  set(target_includes "${target_dir}")
-@@ -18,7 +21,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
+@@ -18,7 +23,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
  endif()
  set(receiver "${target_dir}/receiver.c")
  set(sources "common/burst_serial.c" "common/burst_gpio.c" "common/burst_version.c" "common/spectrum_stats.c" "common/rx_recalibration.c" "common/rx_calibration_state.c")
@@ -33,7 +35,7 @@ index bb82010..ba575b0 100644
  option(RING_PROBE "Build bounded experimental ring diagnostics (never package)" OFF)
  if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32c6")
      list(APPEND sources "common/ring_capture.c")
-@@ -65,10 +68,38 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
+@@ -65,10 +70,31 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
      list(APPEND sources "common/burst_gain_table.c")
  endif()
  
@@ -48,9 +50,6 @@ index bb82010..ba575b0 100644
 +    if(SDR5_ENABLE_TX)
 +        list(APPEND sources "sdr5/sdr5_tx.c")
 +    endif()
-+    if(SDR5_C5_VCO_HACK)
-+        list(APPEND sources "sdr5/sdr5_vco_hack.c")
-+    endif()
 +    list(APPEND target_includes "sdr5")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc)
 +endif()
@@ -63,10 +62,6 @@ index bb82010..ba575b0 100644
 +    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_SDR_SDR5=1)
 +    if(SDR5_ENABLE_TX)
 +        target_compile_definitions(${COMPONENT_LIB} PRIVATE SDR5_ENABLE_TX=1)
-+    endif()
-+    if(SDR5_C5_VCO_HACK)
-+        target_compile_definitions(${COMPONENT_LIB} PRIVATE SDR5_C5_VCO_HACK_MODE=${SDR5_C5_VCO_HACK_MODE})
-+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=phy_get_vco_init_new" "-Wl,-u,__wrap_phy_get_vco_init_new")
 +    endif()
 +endif()
  
@@ -118,6 +113,22 @@ index a259644..5ba4563 100644
 +            rejected by the driver and the scan falls back to the default.
 +
 +endmenu
+diff --git a/main/common/rx_calibration_state.c b/main/common/rx_calibration_state.c
+index 4c907fa..beecb36 100644
+--- a/main/common/rx_calibration_state.c
++++ b/main/common/rx_calibration_state.c
+@@ -51,6 +51,11 @@ bool rx_recalibration_stale(void) {
+ void rx_recalibrate(unsigned mhz) {
+     _lock_t lock = phy_get_lock();
+     _lock_acquire(&lock);
++    /* Invalidate before the backend runs.  The C5 custom band-1 path bypasses
++     * the wrapped vendor measurement, so another core must not see the previous
++     * calibration as valid while this measurement is in progress. */
++    atomic_fetch_add(&dc_generation, 1);
++    calibrated = false;
+     rx_recalibrate_locked(mhz);
+ #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2
+     memcpy(calibrated_rxbb_dc, phy_rxbb_dc, RXBB_DC_BYTES);
 diff --git a/main/common/rx_recalibration.c b/main/common/rx_recalibration.c
 index 5704d17..66d8c04 100644
 --- a/main/common/rx_recalibration.c
@@ -3966,10 +3977,10 @@ index 0000000..e56db1b
 +const char *font_glyph(char c);
 diff --git a/main/sdr5/sdr5_iq.c b/main/sdr5/sdr5_iq.c
 new file mode 100644
-index 0000000..75969d5
+index 0000000..d200cea
 --- /dev/null
 +++ b/main/sdr5/sdr5_iq.c
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,78 @@
 +/* Generic raw-IQ capture for the host development tool.
 + *
 + * This module deliberately has no cellular decoder dependencies.  The C5
@@ -4001,9 +4012,8 @@ index 0000000..75969d5
 +int sdr5_iq_dump(unsigned freq_mhz, unsigned n_ms, unsigned rate_code,
 +                 int bw, int lpf, int gain) {
 +    int rate_mhz = rate_to_mhz(rate_code);
-+    /* S5IQ has a u32 frequency field in Hz.  Do not silently overflow it. */
-+    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0 ||
-+        freq_mhz > UINT32_MAX / 1000000u)
++    /* S5IQ carries the centre frequency in MHz, so the full tuning range fits. */
++    if (rate_mhz <= 0 || freq_mhz < 400u || freq_mhz > 7125u || n_ms == 0)
 +        return -1;
 +
 +    uint64_t target64 = (uint64_t)n_ms * (unsigned)rate_mhz * 1000u;
@@ -4021,7 +4031,7 @@ index 0000000..75969d5
 +
 +    /* Send the header first, then stream each snapshot directly from the RF
 +     * buffer.  No PSRAM or large internal-RAM capture allocation is needed. */
-+    if (sdr5_iq_stream_begin(freq_mhz * 1000000u,
++    if (sdr5_iq_stream_begin(freq_mhz,
 +                             (unsigned)rate_mhz * 1000000u,
 +                             (uint32_t)target * 2u) != 0)
 +        return -1;
@@ -4433,10 +4443,10 @@ index 0000000..435fb67
 +void sdr5_scan_finish(void);
 diff --git a/main/sdr5/sdr5_stream.c b/main/sdr5/sdr5_stream.c
 new file mode 100644
-index 0000000..adc8f1b
+index 0000000..f3280ce
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.c
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,221 @@
 +#include "sdr5_stream.h"
 +
 +#include <stdlib.h>
@@ -4597,14 +4607,15 @@ index 0000000..adc8f1b
 +    p[1] = (uint8_t)(u >> 8);
 +}
 +
-+int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values) {
++int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values) {
 +    if (iq_raw_active || n_values == 0 || (n_values & 1) ||
 +        !usb_serial_jtag_is_connected())
 +        return -1;
 +
++    /* S5IQ: frequency MHz, rate Hz, int16-value count (all u32 LE). */
 +    uint8_t h[12];
 +    for (int i = 0; i < 4; i++) {
-+        h[i] = (uint8_t)(freq_hz >> (8 * i));
++        h[i] = (uint8_t)(freq_mhz >> (8 * i));
 +        h[4 + i] = (uint8_t)(rate_hz >> (8 * i));
 +        h[8 + i] = (uint8_t)(n_values >> (8 * i));
 +    }
@@ -4659,10 +4670,10 @@ index 0000000..adc8f1b
 +}
 diff --git a/main/sdr5/sdr5_stream.h b/main/sdr5/sdr5_stream.h
 new file mode 100644
-index 0000000..cc468b0
+index 0000000..0efa1c6
 --- /dev/null
 +++ b/main/sdr5/sdr5_stream.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -4695,7 +4706,9 @@ index 0000000..cc468b0
 + * words in bounded chunks, then end it.  words uses the C5 32-bit I/-Q packing
 + * described in sdr5_rx.h.  The caller must not start another capture until end
 + * returns. */
-+int sdr5_iq_stream_begin(unsigned freq_hz, unsigned rate_hz, uint32_t n_values);
++/* S5IQ header payload: centre frequency in MHz, sample rate in Hz, and the
++ * number of int16 I/Q values, each as a little-endian u32. */
++int sdr5_iq_stream_begin(unsigned freq_mhz, unsigned rate_hz, uint32_t n_values);
 +int sdr5_iq_stream_words(const uint32_t *words, unsigned n_samples);
 +int sdr5_iq_stream_end(void);
 diff --git a/main/sdr5/sdr5_tx.c b/main/sdr5/sdr5_tx.c
@@ -4927,39 +4940,20 @@ index 0000000..6a15666
 +unsigned sdr5_tx_backoff(void);
 diff --git a/main/sdr5/sdr5_vco_hack.c b/main/sdr5/sdr5_vco_hack.c
 new file mode 100644
-index 0000000..b8c80ce
+index 0000000..2217fe6
 --- /dev/null
 +++ b/main/sdr5/sdr5_vco_hack.c
-@@ -0,0 +1,32 @@
-+/* Experimental, compile-time gated C5 VCO init-cap workaround.
+@@ -0,0 +1,13 @@
++/* Inert compatibility stub for the rejected C5 VCO init-cap hook.
 + *
-+ * Only built when SDR5_C5_VCO_HACK=ON and tools/c5_phy_gate.py has verified
-+ * the exact ESP-IDF commit and esp32c5/libphy.a SHA256. It wraps
-+ * phy_get_vco_init_new() and returns the stock value unchanged for every
-+ * frequency outside 2038..2124 MHz (boot/2412 MHz and 5 GHz are untouched).
-+ *
-+ * Inside 2038..2124 MHz the stock 8-bit init cap wraps past 0xff at 2037/2038
-+ * and the hardware VCO cap search never converges (0x63:11 stays 0xff).
-+ * Two selectable deltas (SDR5_C5_VCO_HACK_MODE):
-+ *   8: evaluate the stock formula at freq+108 MHz (moves the wrap to ~1929)
-+ *   3: subtract 0x80 from the wrapped cap
-+ * Neither is a validated sensitivity fix; see docs/C5-PHY.md §11.
++ * The experimental modes were disabled after they failed RF validation.
++ * build.sh and CMake refuse to enable them; this pass-through wrapper is kept
++ * only so an old diagnostic link cannot accidentally alter the stock value.
 + */
 +#include <stdint.h>
 +
 +extern unsigned __real_phy_get_vco_init_new(unsigned freq);
 +
-+#ifndef SDR5_C5_VCO_HACK_MODE
-+#define SDR5_C5_VCO_HACK_MODE 8
-+#endif
-+
 +unsigned __wrap_phy_get_vco_init_new(unsigned freq) {
-+    if (freq < 2038u || freq > 2124u) return __real_phy_get_vco_init_new(freq);
-+#if SDR5_C5_VCO_HACK_MODE == 8
-+    return __real_phy_get_vco_init_new(freq + 108u); /* K=2484 -> 2376 */
-+#elif SDR5_C5_VCO_HACK_MODE == 3
-+    return (__real_phy_get_vco_init_new(freq) - 128u) & 255u;
-+#else
 +    return __real_phy_get_vco_init_new(freq);
-+#endif
 +}
