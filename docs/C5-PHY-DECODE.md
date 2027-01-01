@@ -282,7 +282,15 @@ unsigned phy_rfpll_cal_index(uint32_t freq_mhz, uint8_t *cal_byte_out) {
 }
 ```
 
-## 10. 5 GHz loop-SNR calibration (`phy_freq_start_cal_5g_code`, `phy_rfpll.o`)
+## 10. Dead-stripped 5 GHz calibration helper (`phy_freq_start_cal_5g_code`, `phy_rfpll.o`) — NOT linked on Board A
+
+**Correction (§15):** `phy_freq_start_cal_5g_code`, `phy_pll_dac_mem_update`,
+`phy_rfpll_dreg_pvt_opt`, `phy_rfpll_cap_correct` and `phy_vco_code_cal` have no
+callers and are **dead-stripped** from the final ECO2 `esp_sdr.elf`. They do
+**not** execute on Board A; `0x63:12` (constant `0x60`) is not gated by an
+active loop-SNR check. The active tuning path is `phy_set_channel_rfpll_freq_new`
+→ `phy_set_rfpll_freq` → `phy_set_freq_i2c_new` + `phy_restart_cal` +
+`phy_wait_rfpll_cal_end_new`, as traced in §15.
 
 Called when tuning above 2482 MHz (five GHz / 6 GHz path); it sweeps the
 `0x6a:0` reference-divider group (1, 2, 3) and requires **both** fine cap and
@@ -440,7 +448,7 @@ Linker `--wrap` results (measured, 50 Ω, `/tmp/c5_lo_probe/`):
 |---|---|
 | 2038–2129, 1250–1675, 4150–5174 | `phy_get_vco_init_new()` wraps mod 256 at band boundaries; required fine-cap code exceeds 255 (LC fits: +20.6 LSB at 2038; ~90+ at 1600; band-1 at 4734 needs ~254 but boot calibration settles only near 5175). `phy_wait_rfpll_cal_end_new()` accepts `0xff` as success (`>=131`, no upper limit), so saturation is silent. **Confirmed experimentally for 2038–2129 and 4150–5174 in §14.** |
 | 2750–2824 | `phy_freq_chan_en_sw()` caps band-0 calibration index at 83 (2483 MHz) and `phy_freq_mem_change_5g_` overwrites slot 83; `0x63:11` rails at `0x00` with coarse bank pinned at `0x32/0x7f`. |
-| 2825–4000 / >4000 | `phy_freq_start_cal_5g_code()` requires `0x63:11 > 40` and `0x63:12[5:0] != 0` (constant `0x20` sanity flag, not coarse bank) plus positive loop-SNR margin, sweeping `0x6a:0` refdiv groups 1–3. Coarse-bank calibration memory is reused across bands via 7-bit index wrap. |
+| 2825–4000 / >4000 | Active path uses `phy_set_channel_rfpll_freq_new` → `phy_set_rfpll_freq` + `phy_wait_rfpll_cal_end_new` (see §15); the `phy_freq_start_cal_5g_code()` loop-SNR check from §10 is dead-stripped on Board A. `0x63:12` is constant `0x60` and is **not** a coarse-bank readout. |
 | Above 6000 (6E, up to 7125) | Same cap-search path as 5 GHz, with `phy_ckgen_5g_cal()` ROM byte clamped to index 6 (`freq > 5835`); empirically converges cleanly to ~11500 MHz (§18 of C5-PHY.md). |
 
 ## 14. Confirmed init-cap wrap fix (diagnostic-only, not packaged)
@@ -475,3 +483,62 @@ Restores exact baseline (`2412: 0x63:11=0x61, 0x63:27=0x83, 0x68:2/3=0x0d/76`),
 verified repeatedly on Board A. `VCAL 2412` can also restore RX liveness but
 re-measures the boot cap constant into a different state, so the erase+reflash
 above is preferred for returning to stock.
+
+## 15. Flash/ROM hook boundary, per-write retry trace, and exhausted hook search
+
+### Which hooks are actually reachable
+
+`esp_sdr.elf` links flash `libphy.a` objects at `0x4204xxxx` but many low-level
+PHY helpers at `0x4080xxxx` (ROM/ROM-aliased). `-Wl,--wrap=<sym>` intercepts
+**flash→ROM** references, but **not ROM→ROM** or intra-object calls that were
+already resolved when the archive member was linked. Diagnostic ELF call counts
+for `--wrap=phy_i2c_writeReg_Mask`: 63 redirections (flash callers:
+`phy_i2c_correct`, `phy_i2c_sdm_en`, `phy_write_rfpll_sdm`, `phy_restart_cal`,
+`phy_wait_rfpll_cal_end_new`, `register_chipv7_phy`, ...) but **none** of the
+three calls inside flash `phy_set_freq_i2c_new` (they bind directly to
+`0x40805120 <phy_i2c_writeReg_Mask>` and `0x4080505c <phy_chip_i2c_writeReg>`).
+
+Reachable via `--wrap` at the active tuning boundary:
+- `phy_set_freq_i2c_new` (`phy_rfpll.o:phy_set_rfpll_freq` → `phy_i2c.o`) —
+  called **once per cap-search attempt**.
+- `phy_band_change` (`phy_rfpll.o:phy_set_channel_rfpll_freq_new` → `phy_init.o`)
+  — also called **once per attempt**, so it cannot serve as a per-tune init
+  marker.
+
+**Not** reachable via `--wrap` at the relevant call sites (intra-object in
+`phy_rfpll.o` or `phy_hw_freq.o`): `phy_restart_cal`, `phy_write_rfpll_sdm`,
+`phy_i2c_sdm_en`, `phy_wait_rfpll_cal_end_new`, `phy_set_rf_freq_offset`,
+`phy_set_pbus_mem_5g`, `phy_freq_chan_en_sw`, `phy_write_chan_freq`,
+`phy_wr_freq_mem`, `phy_freq_i2c_mem_write`, `phy_read_rf_freq_mem`,
+`phy_ckgen_5g_cal`, `phy_freq_mem_change_5g_`.
+
+### Exact analog retry sequence (buffered `--wrap=phy_i2c_writeReg_Mask`, `/tmp/c5_lo_probe/trace_tune.log`)
+
+| Tune | wrapped writes | distinct sequence (repeated per attempt) |
+|---|---|---|
+| 2128 (`0x63:11=0xff`) / 2130 (`0xe4`) | 69 = 6 attempts | `0x63:0[3]` 0→1 (SDM latch), `0x63:0[0]` 0→1 (`phy_restart_cal`), `0x63:19[1]=0`, `0x63:19[0]` 0→1, `0x68:0[5]=1`, `0x68:7[3:2]=2`, `0x68:0[6]` 1→0, `0x63:15[7]=1`, `0x61:0[7]=0` |
+| 4800 (`0xff`) / 5175 (`0xaf`) | 27 = 2 attempts | same minus `0x68:0[5]=1`; **`0x63:15[7]=0`**, `0x63:19[1]=1` |
+
+`0x63:15[7]` is the cap-search polarity (`tm7`); band 0 uses polarity 1 and
+6 attempts, band 1 uses polarity 0 and 2 attempts. `0x68:0[5..6]` /
+`0x68:7[3:2]` are band-0 bias/coarse pulses repeated on every retry.
+
+### Exhausted flash-hook parameter space (all negative)
+
+1. **Init-cap × degen grid** (`/tmp/c5_lo_probe/param_hunt.log`): 10 init caps
+   (`0x00..0xff`) × 6 `degen_cap` values (stock/0/10/16/26/31) at 2100 and
+   4800. Every combination gives `0x63:11=0xff`; 2100 CAP16 std 2.5–10.6
+   (quiet 50 Ω noise), 4800 std ~104–108 (saturated).
+2. **Per-attempt adaptive init_cap** (`TMODE 1/2`, dual `phy_band_change` +
+   `phy_set_freq_i2c_new` hooks): `prev_fine` read on every attempt stays
+   `0xff` (or `0x7f` on a latched coarse bank); stepping init_cap per attempt
+   never brings `0x63:11` into `131..254`.
+
+**Consequence:** neither static nor closed-loop init-cap control at the flash
+hook boundary can repair the blind spots. A further attempt would have to patch
+**flash `phy_rfpll.o` code itself** (checksum/IDF-gated `tools/c5_phy_patch.py`)
+to alter `phy_wait_rfpll_cal_end_new()` retry/polarity handling, or supply
+missing coarse capacitance at the analog/calibration-memory level — and even
+that is bounded by the LC fits in C5-PHY.md §9/§13 showing the required
+capacitance exceeds the 8-bit fine cap. Board A restored to stock
+(`phy_init` erase + reflash, `verify_boot PASS`, `libphy.a` pristine).

@@ -929,3 +929,30 @@ convergence (`0x63:11` in the valid 131..254 range, ideally near mid-scale and
 **tracking** frequency) plus known-tone LO accuracy, not just a quiet 50 Ω
 noise floor. See [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §14 for the corrected
 interpretation.
+
+## 21. Deeper disassembly and flash-hook search (negative)
+
+See [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §10 correction and §15 for the full
+hookability map and analog write trace. Summary:
+
+- **Hook boundary:** linker `--wrap` reaches flash→ROM calls only. Both
+  `phy_set_freq_i2c_new` and `phy_band_change` are reachable and fire **once per
+  cap-search attempt**; `phy_wait_rfpll_cal_end_new`, `phy_restart_cal`,
+  `phy_write_rfpll_sdm`, `phy_i2c_sdm_en`, `phy_wr_freq_mem`,
+  `phy_freq_chan_en_sw`, `phy_freq_mem_change_5g_` are intra-object and **not**
+  wrappable. `phy_freq_start_cal_5g_code`, `phy_pll_dac_mem_update`,
+  `phy_rfpll_dreg_pvt_opt`, `phy_rfpll_cap_correct`, `phy_vco_code_cal` are
+  **dead-stripped** on Board A ECO2 — earlier decode assumptions about an
+  active 5 GHz loop-SNR cal path reading `0x63:12` were wrong.
+- **Retry trace:** band 0 (2128/2130) executes 6 attempts
+  (`0x63:15[7]=1`, `0x68:0[5..6]` + `0x68:7[3:2]=2` bias pulses each retry);
+  band 1 (4800/5175) executes 2 attempts (`0x63:15[7]=0`, no `0x68:0[5]`
+  pulse). `0x63:15[7]` is search polarity.
+- **Exhausted:** 60-point `init_cap × degen_cap` grid and per-attempt adaptive
+  init-cap ramp both leave `0x63:11=0xff` (or `0x7f` on a latched coarse bank),
+  with no PLL convergence. No stock-callable hook narrows the blind spots.
+- **Remaining option:** checksum/IDF-gated binary patch of flash `phy_rfpll.o`
+  (e.g. `phy_wait_rfpll_cal_end_new` retry/polarity) or hardware/analog
+  coarse-capacity work; expected limited by the LC_cap model (§9/§13).
+- Board A restored to stock (`phy_init` erase + reflash, `verify_boot PASS`,
+  `libphy.a` SHA unchanged).
