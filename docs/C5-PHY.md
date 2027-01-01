@@ -408,9 +408,29 @@ effect and the hook is OFF in default builds.
 
 **Later disassembly correction (§19):** `--wrap=phy_get_vco_init_new` does not
 intercept the intra-object call inside `phy_i2c.o`, so modes 8/3 above changed
-no actual tuning init cap — the small A/B differences were noise. The
-working hook is `--wrap=phy_set_freq_i2c_new` (cross-object call from
-`phy_rfpll.o`); see [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §12–§14.
+no actual tuning init cap — the small A/B differences were noise.
+
+### Effective gated init-cap clamp ( opt-in, OFF by default )
+
+`src/main/sdr5/sdr5_vco_hack.c` now wraps `phy_set_freq_i2c_new()` via
+`-Wl,--wrap=phy_set_freq_i2c_new -Wl,-u,__wrap_phy_set_freq_i2c_new` (the
+cross-object call from `phy_rfpll.o` is intercepted) and reproduces the five
+stock analog writes with `init_cap = 0x00` inside the wrap-induced gaps:
+
+- `SDR5_C5_VCO_HACK=1 ./build.sh xiao flash PORT` — IDF-commit + `libphy.a`
+  SHA256 gated (`tools/c5_phy_gate.py`), `libphy.a` stays pristine.
+- `SDR5_C5_VCO_HACK_MODE`: `0` (default when enabled) clamps both
+  **2038–2129** and **4150–5174 MHz**; `1` clamps only 2038–2129; `2` only
+  4150–5174. All other frequencies (boot/2412, 5 GHz, 6E) call
+  `__real_phy_set_freq_i2c_new()` unchanged.
+- Verified on Board A (clamp flash, 50 Ω): boot/ACK PASS, `ACQUIRE` returns
+  CRC-valid `S5D1` frames at 2100, 4500, 4800 and 2412 MHz.
+- **Boundary hazard:** leaving a clamped window directly into stock wrapped
+  init at 2130/5175 MHz can latch the low coarse bank (`0x63:11=0xff` even at
+  2412 MHz). Recovery without power cycle: erase `phy_init`
+  (`esptool erase-region 0xf000 0x1000`) and reflash stock firmware.
+  Known-tone sensitivity/PLL lock margin in the clamped windows remain
+  unvalidated; see [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §12–§14.
 
 ## 12. Stage-2 sub-GHz expansion (868..1250 MHz, experimental)
 
