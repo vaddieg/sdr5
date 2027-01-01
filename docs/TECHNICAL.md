@@ -4,7 +4,7 @@ Wiring, project structure, the serial protocol, and the desktop app.
 See [README.md](../README.md) for the overview and quick start.
 
 Receiver PLL/LO architecture, calibration, and RX-range expansion notes:
-[C5-PHY.md](C5-PHY.md).
+[C5-PHY.md](C5-PHY.md), [C5-PHY-DECODE.md](C5-PHY-DECODE.md).
 
 ## Component interconnection
 

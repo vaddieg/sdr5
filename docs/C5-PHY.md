@@ -3,7 +3,8 @@
 This document records an investigation into the ESP32-C5 receiver front end,
 motivated by the question of whether the ESP32-C6 "unofficial RX ranges"
 project ([kbeckmann/esp32-multiband-sdr](https://github.com/kbeckmann/esp32-multiband-sdr))
-can be ported to widen our 400 MHz–6 GHz software RX range.
+can be ported to widen our RX tuning range. For reconstructed C code
+decoded from the pristine `libphy.a`, see [C5-PHY-DECODE.md](C5-PHY-DECODE.md).
 
 **Short answer:** the C6 trick is not portable as-is. C5 has a different PLL/LO
 architecture (48 MHz crystal, two reference-divider/multiplier bands, no
