@@ -404,8 +404,13 @@ only when `SDR5_C5_VCO_HACK=1`:
 
 No mode is a consistent improvement, and hardware cap search (`0x63:11`) still
 does not converge. The 2038–2124 MHz exclusion in `sdr5_bands.h` remains in
-effect and the hook is OFF in default builds; at the user's request mode 8 is
-currently left flashed on Board A (`SDR5_C5_VCO_HACK=1` to reproduce).
+effect and the hook is OFF in default builds.
+
+**Later disassembly correction (§19):** `--wrap=phy_get_vco_init_new` does not
+intercept the intra-object call inside `phy_i2c.o`, so modes 8/3 above changed
+no actual tuning init cap — the small A/B differences were noise. The
+working hook is `--wrap=phy_set_freq_i2c_new` (cross-object call from
+`phy_rfpll.o`); see [C5-PHY-DECODE.md](C5-PHY-DECODE.md) §12–§14.
 
 ## 12. Stage-2 sub-GHz expansion (868..1250 MHz, experimental)
 
@@ -852,3 +857,38 @@ Board A: `SET_FREQ 7125` ACK 0, `SET_FREQ 7126` ERR_RANGE, and `ACQUIRE` at
 7125 MHz returns CRC-valid `S5D1` frames. IQDUMP remains limited to 4294 MHz
 by its u32 Hz wire field. Without a 6 GHz signal source, sensitivity/lock
 margin above 6000 MHz remain unverified.
+
+## 19. Confirmed init-cap wrap mechanism (50 Ω diagnostic, 2027-01-01)
+
+Full C reconstructions and the hardware register map are in
+[C5-PHY-DECODE.md](C5-PHY-DECODE.md). Two decisive findings from the pristine
+`libphy.a` disassembly and controlled Board A tests (50 Ω terminator, no
+`libphy.a` modification, no raw analog writes):
+
+1. `phy_wait_rfpll_cal_end_new()` declares cap-search success whenever
+   `(uint8_t)(0x63:11 - 125) > 5` (`0x63:11 >= 131`), with **no upper limit**.
+   Fine-cap saturation at `0xff` is therefore reported as convergence.
+   `0x63:12` is a constant `0x60` (fixed sanity flag, not a coarse-bank
+   readout); the actual coarse bank is `0x68:2/3` (latched) and `0x63:11`.
+2. At `2037→2038` and `4148→4150`, `phy_get_vco_init_new()` wraps from `0x00`
+   to `0xff`, forcing the hardware coarse bank into its low extreme
+   (`0x68:2/3=0x06/0x65` in band 0; low bank in band 1) and causing
+   `0x63:11=0xff` with CAP16 std ~100 (4150–4800). Clamping the init cap to
+   `0x00` in those windows via a **temporary compile-time wrapper around
+   `phy_set_freq_i2c_new()`** (a cross-object call that `--wrap` does reach)
+   restores convergence:
+
+| Window | Stock (`0x63:11`, std) | Clamp `init_cap=0` (`0x63:11`, std) |
+|---|---|---|
+| 2038–2129 | `0xff` throughout, 2.9–4.3 | `0x7f`, `0x68:2/3≈0x0d–0x11/0x70`, 2.4–7.7 |
+| 4150–5174 | `0xff` 4150–4800 (std 98–106), then `0xd2→0xaf` | `0x7f` throughout, 2.9–4.0 |
+
+Logs: `coarse_probe.log`, `clamp_aba.log`, `clamp_b1.log` in
+`/tmp/c5_lo_probe/`. **Not shipped:** transitioning from clamped back to stock
+wrapped init at 2130/5175 latches the low coarse bank (`0x63:11=0xff` even at
+2412); a deployable fix needs smooth boundary handling and known-tone
+validation. Clean software-only recovery (verified repeatedly, no power cycle):
+`esptool erase-region 0xf000 0x1000` followed by `./build.sh xiao flash PORT`,
+restoring exact stock baseline (`2412: 0x63:11=0x61, 0x63:27=0x83,
+0x68:2/3=0x0d/76`). Board A is left on default sdr5 firmware with pristine
+`libphy.a` (`verify_boot PASS`).

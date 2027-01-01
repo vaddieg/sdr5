@@ -13,6 +13,40 @@ Every constant below is decoded from RISC-V immediates and `.rodata`; register
 names use the diagnostic `LO? blk cmd reg` convention (`0x63:11` = block 0x63,
 command 1, register 11). For measured behavior see [C5-PHY.md](C5-PHY.md).
 
+### Hardware map and naming convention
+
+| Address | Meaning |
+|---|---|
+| `0x63:0[3]` | hardware VCO cap-search start bit (cleared while writing SDM, set by `phy_restart_cal`) |
+| `0x63:2..5` | 4-byte PLL SDM word, MSB-first across bytes (`0x63:2` = bits 31..24, `0x63:5` = bits 7..0) |
+| `0x63:6[7:6]` | 2-bit VCO cap trim adjusted by `phy_vco_code_cal()` |
+| `0x63:7` | `phy_get_xtal_code()` byte (0x80 at 2402 MHz, else 0) |
+| `0x63:11` | **fine VCO capacitor code** (8-bit, binary-weighted parallel caps; 0xff = max C) |
+| `0x63:12` | constant `0x60` on Board A (bits 5:0 = `0x20`); fixed calibration sanity flag, **not** a coarse-bank readout |
+| `0x63:15[7]` | `phy_wait_rfpll_cal_end_new()` cap-search polarity toggle (`tm7`) |
+| `0x63:21[4:0]` | `phy_get_dcap_degen()` degeneracy capacitor code |
+| `0x63:23[7:4]` | fixed `0xf` (`0x63:23 = 0xf2`) |
+| `0x63:27` | **8-bit VCO init cap** = `phy_get_vco_init_new(freq)` (wraps mod 256) |
+| `0x65:0..4` | band-1 / 5 GHz analog bank; `0x65:2` = `ROM_CAL_TABLE[phy_freq_to_index(freq)]` |
+| `0x66`, `0x67` | ADC / RF front-end bias and rate registers |
+| `0x68:2/3` | **latched coarse VCO capacitor bank** (band 0); hard read-only from host |
+| `0x6a:0[7:4]` | PLL reference divider: 9 (`0x9f`) below 4000 MHz, 12 (`0xcf`) at/above 4000 |
+| `0x6a:1` | `phy_band_i2c_set()` constant `0x7f` |
+| `0x600a001c[6:0]` | calibration-memory channel index (band 0 clamped to 83; band 1 wraps mod 128) |
+| `0x600a0020`, `0x600a0024/28`, `0x600a0030`, `0x600a0040` | calibration-memory read/stride/mode/data window |
+| `0x600a0434`, `0x600a0888`, `0x600a7848` | analog band-select MMIO bits (`phy_band_reg`) |
+| `0x6080e10[0..6]` | ROM calibration byte table indexed by `phy_freq_to_index(freq)` |
+| `0x40000014` | `_rom_eco_version` (= 2 on Board A rev v1.0) |
+| `0x40810e60` | `phy_param` RAM struct (0x438 bytes) |
+| `0x4085faac`, `0x4081eee8` | ROM PHY function table and `g_phyFuns` pointer |
+| `0x4085fc6c` | `phy_rom_phyFuns_eco1` (pointer to ROM function table) |
+
+Descriptive names are used below instead of raw RISC-V register aliases (`a0..a5`,
+`s0..s10`, `t0..t6`): `freq_mhz`, `init_cap`, `fine_cap`, `coarse_bank_cap`,
+`degen_cap`, `sdm_word`, `refdiv`, `cap_trim`, `cal_index`, `loop_gain`,
+`loop_snr`, `search_polarity`, `phy_param`. Where the exact original identifier is
+unknown, the name describes the decoded function.
+
 ## 1. Analog I²C primitives
 
 ```c
@@ -74,16 +108,16 @@ uint8_t phy_get_vco_init_new(uint32_t freq) {
 Wrap points: `500→525`, `1250→1275`, `2037→2038`, `6850→6850/6851` (byte wrap),
 `9900→10000`. The 8-bit result is written directly to `0x63:27` (§5).
 
-## 4. Analog setup per frequency (`phy_set_freq_i2c_new`, `phy_i2c.o`, via ROM ECO3 table)
+## 4. Analog setup per frequency (`phy_set_freq_i2c_new`, `phy_i2c.o`)
 
 ```c
-uint8_t phy_get_dcap_degen(uint32_t freq) { /* 0x63:21[4:0] */
-    int32_t v;
-    if (freq <= 4000)
-        v = (freq < 2439) ? 30 : 16;
+uint8_t phy_get_dcap_degen(uint32_t freq_mhz) { /* 0x63:21[4:0] */
+    int32_t degen_cap;
+    if (freq_mhz <= 4000)
+        degen_cap = (freq_mhz < 2439) ? 30 : 16;
     else
-        v = (int16_t)((5880 - (int32_t)freq) / 36 + 10);
-    return phy_get_data_sat(v, 31, 10);     /* 10 | 31 | v > 31 */
+        degen_cap = (int16_t)((5880 - (int32_t)freq_mhz) / 36 + 10);
+    return phy_get_data_sat(degen_cap, 31, 10); /* 10 | 31 | degen_cap > 31 */
 }
 
 uint8_t phy_get_xtal_code(uint32_t freq) { /* 0x63:7 */
@@ -103,20 +137,21 @@ void phy_set_freq_i2c_new(uint32_t freq) {
 ## 5. PLL SDM word (`phy_rfpll_set_freq`, `phy_write_rfpll_sdm`, `phy_rfpll.o`)
 
 ```c
-/* mode selects denominator from .rodata.CSWTCH.37 = {26, 32, 48};
- * modes outside 1..3 default to 40.  a2 is fractional kHz. */
-uint32_t freq_fp = (uint32_t)((freq_mhz << 18) + ((frac_khz << 18) / 1000));
-uint32_t den = (mode >= 1 && mode <= 3) ? tbl[mode - 1] : 40; /* 26,32,48,40 */
-uint32_t sdm = 0xff000000u;
-if (freq_mhz > 4000) sdm += (freq_fp * 4u) / (3u * den);
-else                 sdm += (freq_fp * 4u) / den;
+/* pll_mode selects denominator from .rodata.CSWTCH.37 = {26, 32, 48};
+ * modes outside 1..3 default to 40.  frac_khz is the fractional kHz offset. */
+uint32_t freq_scaled_18 = (uint32_t)((freq_mhz << 18) + ((frac_khz << 18) / 1000));
+uint32_t sdm_denominator = (pll_mode >= 1 && pll_mode <= 3)
+                         ? pll_mode_denominator[pll_mode - 1] : 40; /* 26,32,48,40 */
+uint32_t sdm_word = 0xff000000u;
+if (freq_mhz > 4000) sdm_word += (freq_scaled_18 * 4u) / (3u * sdm_denominator);
+else                 sdm_word += (freq_scaled_18 * 4u) / sdm_denominator;
 
-/* phy_write_rfpll_sdm(sdm): byte order is reversed across 0x63:2..5 */
-phy_i2c_writeReg_Mask(0x63, 1, 0, 3, 3, 0);     /* clear start bit */
-phy_chip_i2c_writeReg(0x63, 2, (sdm >> 24) & 0xff);
-phy_chip_i2c_writeReg(0x63, 3, (sdm >> 16) & 0xff);
-phy_chip_i2c_writeReg(0x63, 4, (sdm >>  8) & 0xff);
-phy_chip_i2c_writeReg(0x63, 5,  sdm        & 0xff);
+/* phy_write_rfpll_sdm(sdm_word): bytes written MSB-first to 0x63:2..5 */
+phy_i2c_writeReg_Mask(0x63, 1, 0, 3, 3, 0);     /* clear cap-search start bit */
+phy_chip_i2c_writeReg(0x63, 2, (sdm_word >> 24) & 0xff);
+phy_chip_i2c_writeReg(0x63, 3, (sdm_word >> 16) & 0xff);
+phy_chip_i2c_writeReg(0x63, 4, (sdm_word >>  8) & 0xff);
+phy_chip_i2c_writeReg(0x63, 5,  sdm_word        & 0xff);
 ```
 
 `0x63:0` bit 3 is the **hardware VCO capacitor search start** trigger.
@@ -127,16 +162,16 @@ phy_chip_i2c_writeReg(0x63, 5,  sdm        & 0xff);
 This is the single most important function for the blind spots:
 
 ```c
-void phy_wait_rfpll_cal_end_new(uint32_t freq) {
-    uint8_t tm7 = phy_get_tm7();
+void phy_wait_rfpll_cal_end_new(uint32_t freq_mhz) {
+    uint8_t search_polarity = phy_get_tm7();
     for (int tries = 0; tries < 10; tries++) {
-        phy_i2c_writeReg_Mask(0x63, 1, 15, 7, 7, tm7);
+        phy_i2c_writeReg_Mask(0x63, 1, 15, 7, 7, search_polarity);
         phy_restart_cal();
         ets_delay_us(20);
-        uint8_t fine_cap = phy_chip_i2c_readReg(0x63, 11) - 125;
-        if ((uint8_t)fine_cap > 5)          /* i.e. 0x63:11 >= 131 (0x83) */
+        uint8_t fine_cap_margin = phy_chip_i2c_readReg(0x63, 11) - 125;
+        if ((uint8_t)fine_cap_margin > 5)   /* i.e. 0x63:11 >= 131 (0x83) */
             return;                         /* "success" — NO upper bound! */
-        tm7 ^= 1;                           /* toggle hw search polarity */
+        search_polarity = !search_polarity; /* toggle hw search polarity */
     }
     phy_printf("error: pll_cal fail!!!\n");
 }
@@ -154,14 +189,14 @@ Our earlier rejected `wait` patch only changed the lower threshold
 
 ```c
 void phy_vco_code_cal(void) {
-    uint8_t trim = phy_i2c_readReg_Mask(0x63, 6, 7, 6); /* bits [7:6] */
-    for (int i = 0; i < 3; i++) {
-        uint8_t delta = (uint8_t)(phy_i2c_readReg(0x63, 11) - 127);
-        if (delta <= 4) break;              /* near center: done */
-        if (delta > 1) break;               /* converged: done */
-        trim -= 3;                          /* 2..4 LSB high -> reduce cap trim */
-        phy_get_data_sat(phy_abs_temp(trim), 3, 0);
-        phy_i2c_writeReg_Mask(0x63, 6, 7, 6, phy_abs_temp(trim));
+    uint8_t cap_trim = phy_i2c_readReg_Mask(0x63, 6, 7, 6); /* bits [7:6] */
+    for (int tries = 0; tries < 3; tries++) {
+        uint8_t fine_cap_delta = (uint8_t)(phy_chip_i2c_readReg(0x63, 11) - 127);
+        if (fine_cap_delta > 4) break;      /* >4 LSB above center: stop */
+        if (fine_cap_delta > 1) return;     /* 2..4 LSB: converged */
+        cap_trim -= 3;                      /* shift cap trim down */
+        phy_get_data_sat(phy_abs_temp(cap_trim), 3, 0);
+        phy_i2c_writeReg_Mask(0x63, 6, 7, 6, phy_abs_temp(cap_trim));
         phy_restart_cal();
     }
 }
@@ -188,20 +223,21 @@ void phy_set_channel_rfpll_freq_new(uint8_t mode, uint32_t channel, uint32_t off
     phy_reset_ckgen();
 }
 
-void phy_set_rf_freq_offset(uint8_t mode, uint32_t freq, uint32_t off) {
+void phy_set_rf_freq_offset(uint8_t pll_mode, uint32_t freq_mhz, uint32_t offset_khz) {
     uint32_t sdm_word;
-    phy_set_rfpll_freq(mode, freq, off, &sdm_word);
-    if (phy_param[42])               /* freq >= 4001 */
-        phy_ckgen_5g_cal(freq);      /* 0x65:2 = ROM[0x6080e10 + idx] */
-    else if (freq > 2482)
-        phy_freq_mem_change_5g_(&sdm_word);  /* writes calibration slot 83 */
+    phy_set_rfpll_freq(pll_mode, freq_mhz, offset_khz, &sdm_word);
+    if (phy_param[42])                        /* freq_mhz >= 4001 */
+        phy_ckgen_5g_cal(freq_mhz);           /* 0x65:2 = ROM[0x6080e10 + cal_index] */
+    else if (freq_mhz > 2482)
+        phy_freq_mem_change_5g_(&sdm_word);   /* writes calibration slot 83 */
 }
 
-void phy_set_rfpll_freq(uint8_t mode, uint32_t freq, uint32_t off, uint32_t *sdm) {
-    phy_param[357] = (uint16_t)freq;
-    phy_rfpll_set_freq(freq, mode, off, sdm); /* §5 */
-    phy_write_rfpll_sdm(sdm);                 /* 0x63:0 bit3 cleared */
-    phy_set_freq_i2c_new(freq);               /* §4, writes 0x63:27 */
+void phy_set_rfpll_freq(uint8_t pll_mode, uint32_t freq_mhz, uint32_t offset_khz,
+                        uint32_t *sdm_word_out) {
+    phy_param[357] = (uint16_t)freq_mhz;
+    phy_rfpll_set_freq(freq_mhz, pll_mode, offset_khz, sdm_word_out); /* §5 */
+    phy_write_rfpll_sdm(sdm_word_out);        /* 0x63:0 bit3 cleared */
+    phy_set_freq_i2c_new(freq_mhz);           /* §4, writes 0x63:27 */
     phy_restart_cal();                        /* sets 0x63:0 bit3 -> HW search */
     phy_i2c_sdm_en(phy_param[42]);
     ets_delay_us(300);
@@ -254,30 +290,30 @@ coarse bank to be alive:
 
 ```c
 /* freq <= 5399: outer = 1..2, retries = 4; freq >= 5400: outer = 1..3, retries = 2 */
-for (outer = start; outer < max_outer; outer++) {
-    phy_i2c_writeReg_Mask(0x6a, 1, 0, 7, 4, outer);
+for (outer_refdiv = start_refdiv; outer_refdiv < max_refdiv; outer_refdiv++) {
+    phy_i2c_writeReg_Mask(0x6a, 1, 0, 7, 4, outer_refdiv);
     ets_delay_us(10);
     for (retry = 0; retry < max_retry; retry++) {
         phy_restart_cal();
         ets_delay_us(200);
-        uint8_t cap    = phy_chip_i2c_readReg(0x63, 11);
-        uint8_t coarse = phy_i2c_readReg_Mask(0x63, 12, 5, 0);
-        if (cap <= 40 || coarse == 0) goto next_outer;
-        int gain = phy_param[42] ? 50 : 60;
-        phy_get_loop_snr(gain, 0, &phy_param[0x2bc], 0); /* writes phy_param[350] */
-        int metric = (int16_t)phy_param[353];
-        if (metric > 31) gain -= 20;
-        else if (metric <= 21) gain += 20;
-        phy_get_loop_snr(gain, 0, &phy_param[0x2bc], 0);
-        /* success requires positive loop-SNR margin and cap > 40, coarse != 0 */
-        int margin = (int16_t)(phy_param[350] - metric);
-        if (margin > 0) {
-            uint8_t cap2    = phy_chip_i2c_readReg(0x63, 11);
-            uint8_t coarse2 = phy_i2c_readReg_Mask(0x63, 12, 5, 0);
-            if (cap2 > 40 && coarse2 != 0) {
-                phy_param[352] = cap2;     /* +704 */
-                phy_param[353] = coarse2;  /* +706 */
-                phy_param[354] = outer;    /* +708 */
+        uint8_t fine_cap = phy_chip_i2c_readReg(0x63, 11);
+        uint8_t coarse_cap_flag = phy_i2c_readReg_Mask(0x63, 12, 5, 0);
+        if (fine_cap <= 40 || coarse_cap_flag == 0) goto next_outer;
+        int loop_gain = phy_param[42] ? 50 : 60;
+        phy_get_loop_snr(loop_gain, 0, &phy_param[0x2bc], 0); /* writes phy_param[350] */
+        int loop_snr = (int16_t)phy_param[353];
+        if (loop_snr > 31) loop_gain -= 20;
+        else if (loop_snr <= 21) loop_gain += 20;
+        phy_get_loop_snr(loop_gain, 0, &phy_param[0x2bc], 0);
+        /* success requires positive loop-SNR margin and fine_cap > 40, flag != 0 */
+        int snr_margin = (int16_t)(phy_param[350] - loop_snr);
+        if (snr_margin > 0) {
+            uint8_t fine_cap_final = phy_chip_i2c_readReg(0x63, 11);
+            uint8_t coarse_flag_final = phy_i2c_readReg_Mask(0x63, 12, 5, 0);
+            if (fine_cap_final > 40 && coarse_flag_final != 0) {
+                phy_param[352] = fine_cap_final;    /* +704 */
+                phy_param[353] = coarse_flag_final; /* +706 */
+                phy_param[354] = outer_refdiv;      /* +708 */
                 return SUCCESS;
             }
         }
@@ -286,25 +322,28 @@ for (outer = start; outer < max_outer; outer++) {
 return FAIL;
 ```
 
-Notice **`0x63:12[5:0]` (coarse bank status) must be nonzero** — our
-`0x68:2/3` measurements were the *latched* coarse bank; `0x63:12` is the live
-coarse-bank feedback register that `libphy.a` actually tests. This register
-should be added to future blind-spot diagnostics.
+Measured on Board A (`coarse_probe.log`): `0x63:12` is constant **`0x60`**
+(bits 5:0 = `0x20`) across every frequency and band, so `coarse_cap_flag != 0`
+is a fixed calibration-engine sanity check rather than a live coarse-bank
+readout. The variable coarse bank is `0x68:2/3` (band 0) plus `0x63:11` (fine
+cap); `0x68:2/3` stays pinned at `0x06/0x65` for the lower overrun gaps and
+`0x31/0x7f` for the 2750–2824 MHz upper overrun.
 
 ## 11. RF frequency calibration memory (`phy_init.o`, `phy_hw_freq.o`)
 
 ```c
 /* phy_get_freq_init(count=516, mode): generates entries 0..515 for 2400..2915 MHz */
-for (uint16_t i = 0; i < count; i++) {
-    uint16_t f = 2400 + i;
-    uint8_t degen = phy_get_dcap_degen(f) | (phy_param[148] & ~0x20u);
-    uint8_t vco_init = phy_get_vco_init_new(f);
-    uint32_t sdm;
-    phy_rfpll_set_freq(f, mode, phy_param[49], &sdm);
-    uint8_t xtal = phy_get_xtal_code(f);
-    uint8_t rom  = *(const uint8_t *)(0x6080e10u + phy_freq_to_index(f));
-    phy_freq_mem_data(&mem, &sdm, vco_init, degen, xtal, rom, 0, 0);
-    phy_wr_freq_mem(i, &mem);       /* 3 x 32-bit words per entry */
+for (uint16_t entry_index = 0; entry_index < count; entry_index++) {
+    uint16_t freq_mhz = 2400 + entry_index;
+    uint8_t degen_cap = phy_get_dcap_degen(freq_mhz) | (phy_param[148] & ~0x20u);
+    uint8_t init_cap = phy_get_vco_init_new(freq_mhz);
+    uint32_t sdm_word;
+    phy_rfpll_set_freq(freq_mhz, pll_mode, phy_param[49], &sdm_word);
+    uint8_t xtal_code = phy_get_xtal_code(freq_mhz);
+    uint8_t rom_cal_byte = *(const uint8_t *)(0x6080e10u + phy_freq_to_index(freq_mhz));
+    phy_freq_mem_data(&cal_mem_entry, &sdm_word, init_cap, degen_cap,
+                      xtal_code, rom_cal_byte, 0, 0);
+    phy_wr_freq_mem(entry_index, &cal_mem_entry); /* 3 x 32-bit words per entry */
 }
 
 /* phy_freq_chan_en_sw(idx): hardware calibration-memory bank select */
@@ -355,53 +394,84 @@ void phy_pll_cap_mem_update(int8_t delta) {
  * pulse 0x600a0020 bit0, returns 0x600a0040. */
 ```
 
-## 12. ECO3 function-pointer override vector (`phy_init.o`, `phy_get_romfunc_addr`)
+## 12. ROM dispatch and linker-wrap behavior on Board A (ECO2)
+
+Board A reports `_rom_eco_version = 2` (read from ROM address `0x40000014`).
+Decompiled `phy_get_romfunc_addr()` behavior on this chip:
 
 ```c
 void phy_get_romfunc_addr(void) {
-    if ((_rom_eco_version & 15) != 3) {
-        phy_param[0] = (uint32_t)phy_get_romfuncs(); /* ROM fallback table */
+    if ((_rom_eco_version & 15) == 3) {
+        /* ECO3-only path: installs libphy overrides at phy_param + 4..60.
+         * NOT taken on Board A (ECO2). */
+        void **override_slots = (void **)phy_param_addr((unsigned)&phy_param[0]);
+        override_slots[ 5] = (void *)phy_set_freq_i2c_new;
+        override_slots[ 8] = (void *)phy_set_channel_rfpll_freq_new;
+        /* ... other libphy overrides ... */
+        *(void **)0x4081eee8 = override_slots;
         return;
     }
-    void **tbl = (void **)phy_param_addr(0);        /* writable phy_param RAM */
-    tbl[ 1] = phy_i2c_enter_critical;
-    tbl[ 2] = phy_i2c_exit_critical;
-    tbl[ 5] = phy_set_freq_i2c_new;                 /* offset 20 */
-    tbl[ 6] = phy_txcal_debuge_mode_new;            /* offset 24 */
-    tbl[ 7] = phy_set_rx_comp_new;                  /* offset 28 */
-    tbl[ 8] = phy_set_channel_rfpll_freq_new;       /* offset 32 */
-    tbl[ 9] = phy_set_tsens_power;                  /* offset 36 */
-    tbl[10] = phy_get_tsens_value;                  /* offset 40 */
-    tbl[11] = phy_temp_to_power_new;                /* offset 44 */
-    tbl[12] = phy_get_pwdet_offset_new;             /* offset 48 */
-    tbl[13] = phy_wifi_get_tx_tab_new;              /* offset 52 */
-    tbl[15] = phy_bt_get_tx_tab_new;                /* offset 60 */
+    *(void **)0x4081eee8 = phy_get_romfuncs(); /* = &phy_rom_phyFuns_eco1 */
 }
 ```
 
-Because the ECO3 override slots live in `phy_param` (writable RAM), a future
-**runtime hook** could replace a single function pointer (e.g. the
-`phy_set_freq_i2c_new` slot) without patching `libphy.a`, leaving the archive
-pristine and allowing clean revert. Verify the exact `phy_param_addr` runtime
-address and call site before using this.
+Measured memory on Board A:
+- `phy_param = 0x40810e60` (0x438 bytes); `phy_param_addr(x)` returns `x`
+  unchanged (identity on the address passed).
+- `g_phyFuns = 0x4081eee8` holds `0x4085faac` (the ROM PHY function table,
+  entries `0x4000xxxx`); `phy_rom_phyFuns_eco1 = 0x4085fc6c` holds the pointer
+  to that table.
+- **No ECO3 override slots are installed on ECO2**, so patching `phy_param`
+  cannot redirect `phy_set_freq_i2c_new` here.
+
+Linker `--wrap` results (measured, 50 Ω, `/tmp/c5_lo_probe/`):
+- `--wrap=phy_get_vco_init_new` is **ineffective**: the call from
+  `phy_set_freq_i2c_new()` to `phy_get_vco_init_new()` is intra-object inside
+  `phy_i2c.o`, so intra-archive relocations still bind to the local symbol.
+- `--wrap=phy_set_freq_i2c_new` **works**: the call from `phy_rfpll.o` to
+  `phy_i2c.o` is a cross-object undefined reference that GNU ld redirects to
+  `__wrap_phy_set_freq_i2c_new`. A wrapper can reproduce the 5 analog writes
+  with a custom `init_cap` while leaving `libphy.a` byte-for-byte pristine and
+  reverting cleanly on reflash. This is the safe hook used in §14.
 
 ## 13. What this tells us about the blind spots
 
 | Region | Decoded cause |
 |---|---|
-| 2038–2129, 1250–1675, 4150–5174 | `phy_get_vco_init_new()` wraps mod 256 at the band boundaries; required fine-cap code exceeds 255 (LC fits: +20.6 LSB at 2038; ~90+ at 1600; band-1 at 4734 needs ~254 but boot calibration settles only near 5175). `phy_wait_rfpll_cal_end_new()` accepts `0xff` as success (`>=131`, no upper limit), so saturation is silent. |
+| 2038–2129, 1250–1675, 4150–5174 | `phy_get_vco_init_new()` wraps mod 256 at band boundaries; required fine-cap code exceeds 255 (LC fits: +20.6 LSB at 2038; ~90+ at 1600; band-1 at 4734 needs ~254 but boot calibration settles only near 5175). `phy_wait_rfpll_cal_end_new()` accepts `0xff` as success (`>=131`, no upper limit), so saturation is silent. **Confirmed experimentally for 2038–2129 and 4150–5174 in §14.** |
 | 2750–2824 | `phy_freq_chan_en_sw()` caps band-0 calibration index at 83 (2483 MHz) and `phy_freq_mem_change_5g_` overwrites slot 83; `0x63:11` rails at `0x00` with coarse bank pinned at `0x32/0x7f`. |
-| 2825–4000 / >4000 | `phy_freq_start_cal_5g_code()` requires `0x63:11 > 40` **and** `0x63:12[5:0] != 0` plus positive loop-SNR margin, sweeping `0x6a:0` refdiv groups 1–3. Coarse-bank calibration memory is reused across bands via 7-bit index wrap. |
-| Above 6000 (6E, up to 7125) | Same ECO3 cap-search path as 5 GHz, with `phy_ckgen_5g_cal()` ROM byte clamped to index 6 (`freq > 5835`); empirically converges cleanly to ~11500 MHz (§18 of C5-PHY.md). |
+| 2825–4000 / >4000 | `phy_freq_start_cal_5g_code()` requires `0x63:11 > 40` and `0x63:12[5:0] != 0` (constant `0x20` sanity flag, not coarse bank) plus positive loop-SNR margin, sweeping `0x6a:0` refdiv groups 1–3. Coarse-bank calibration memory is reused across bands via 7-bit index wrap. |
+| Above 6000 (6E, up to 7125) | Same cap-search path as 5 GHz, with `phy_ckgen_5g_cal()` ROM byte clamped to index 6 (`freq > 5835`); empirically converges cleanly to ~11500 MHz (§18 of C5-PHY.md). |
 
-**Next diagnostic targets:**
-1. Log `0x63:12[5:0]` (live coarse bank) alongside `0x63:11`, `0x63:27`,
-   `0x68:2/3` during blind-spot sweeps; this is the register
-   `phy_freq_start_cal_5g_code()` actually tests.
-2. Inspect `phy_param[0x41f/0x420]` (boot cap calibration) and
-   `ROM[0x6080e10 + 0..6]` to see the per-band calibration constants.
-3. For reversible cap-bank experiments, prefer `phy_pll_cap_mem_update(delta)`
-   or the ECO3 `phy_param` function-pointer slot over direct `libphy.a`
-   binary patches or raw analog register pokes. Any change must be
-   checksum/IDF-gated, default OFF, and verified with 50 Ω cap convergence,
-   boot/ACK and known-tone tests before claiming unlock.
+## 14. Confirmed init-cap wrap fix (diagnostic-only, not packaged)
+
+Controlled A/B/A experiments with a toggleable `--wrap=phy_set_freq_i2c_new`
+hook that **clamps `init_cap` to 0** instead of allowing the mod-256 wrap
+(`/tmp/c5_lo_probe/clamp_aba.log`, `/tmp/c5_lo_probe/clamp_b1.log`, 50 Ω):
+
+| Window | Stock (A) | Clamped `init_cap=0` (B) |
+|---|---|---|
+| 2038–2129 | `0x63:11=0xff`, `0x63:27` wraps `0xff→0xe1`, `0x68:2/3=06/65`, CAP std 2.9–4.3 | `0x63:11=0x7f`, `0x63:27=0x00`, `0x68:2/3=0x0d–0x11/0x70–0x71`, CAP std 2.4–7.7 |
+| 4150–5174 | `0x63:11=0xff` (4150–4800) then `0xd2→0xaf`, CAP std 8–106 | `0x63:11=0x7f`, `0x63:27=0x00`, CAP std **2.9–4.0** across the full 1025 MHz |
+
+**Interpretation:** both gaps are caused by the init-cap wrap forcing the
+VCO coarse bank to the wrong extreme; preventing the wrap restores fine-cap
+convergence and a quiet 50 Ω noise floor without touching `libphy.a`.
+
+**Boundary hazard (why this is not shipped):** transitioning from clamped
+(init=0, high coarse bank) back to stock wrapped init (`0xe1` at 2130, `0xaa`
+at 5175) latches the low coarse bank (`06/65`) and leaves `0x63:11=0xff`
+even at 2412 — no tuning command or `RCAL` clears it. A deployable fix must
+handle these boundary transitions (e.g. a smooth init-cap ramp or a
+two-stage calibration); further work is needed and no known-tone sensitivity
+check has been performed on the clamped states.
+
+**Clean recovery protocol (no power cycle needed):**
+```sh
+esptool --chip esp32c5 -p PORT erase-region 0xf000 0x1000
+./build.sh xiao flash PORT
+```
+Restores exact baseline (`2412: 0x63:11=0x61, 0x63:27=0x83, 0x68:2/3=0x0d/76`),
+verified repeatedly on Board A. `VCAL 2412` can also restore RX liveness but
+re-measures the boot cap constant into a different state, so the erase+reflash
+above is preferred for returning to stock.
